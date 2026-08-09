@@ -40,6 +40,7 @@ def _json(value: Any) -> str:
 
 def create_communications_schema(conn: sqlite3.Connection) -> None:
     _migrate_legacy_events(conn)
+    _migrate_admin_query_reply_columns(conn)
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS communication_endpoints (
@@ -364,6 +365,25 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             candidate_id TEXT REFERENCES communication_candidates(id),
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS communication_admin_queries (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE REFERENCES communication_events(id),
+            person_id TEXT NOT NULL REFERENCES people(id),
+            endpoint_id TEXT NOT NULL REFERENCES communication_endpoints(id),
+            portal_id TEXT NOT NULL REFERENCES customer_portals(id),
+            intent TEXT NOT NULL CHECK (intent IN (
+                'operating.summary.read', 'disease.reported.read',
+                'visit.coverage.read', 'farm.status.read', 'farm.disease.read'
+            )),
+            input_fingerprint TEXT NOT NULL CHECK (length(input_fingerprint) = 64),
+            arguments_json TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            reply_text TEXT NOT NULL,
+            reply_status TEXT NOT NULL CHECK (reply_status IN ('pending', 'dispatching', 'accepted', 'failed', 'unknown')),
+            provider_message_id TEXT UNIQUE,
+            reply_updated_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS idx_communication_prompts_endpoint_status
             ON communication_prompts(endpoint_id, status);
         CREATE INDEX IF NOT EXISTS idx_communication_interaction_runs_profile
@@ -385,6 +405,10 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_communication_workflow_runs_version_window
             ON communication_workflow_runs(workflow_version_id, weekly_window);
         CREATE INDEX IF NOT EXISTS idx_communication_events_contact ON communication_events(provider, contact_fingerprint);
+        CREATE INDEX IF NOT EXISTS idx_communication_admin_queries_person_created
+            ON communication_admin_queries(person_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_communication_admin_queries_reply
+            ON communication_admin_queries(reply_status, reply_updated_at);
         CREATE TABLE IF NOT EXISTS communication_deliveries (
             id TEXT PRIMARY KEY,
             prompt_id TEXT NOT NULL REFERENCES communication_prompts(id),
@@ -501,6 +525,28 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "communication_outbox", "final_send_reserved_at TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_prompts_logical_action ON communication_prompts(logical_action_key) WHERE logical_action_key IS NOT NULL")
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
+    conn.commit()
+
+
+def _migrate_admin_query_reply_columns(conn: sqlite3.Connection) -> None:
+    """Add reply lifecycle fields to databases created during command rollout."""
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'communication_admin_queries'",
+    ).fetchone()
+    if exists is None:
+        return
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(communication_admin_queries)")}
+    if "reply_status" not in columns:
+        conn.execute(
+            "ALTER TABLE communication_admin_queries ADD COLUMN reply_status TEXT NOT NULL DEFAULT 'pending'",
+        )
+    if "provider_message_id" not in columns:
+        conn.execute("ALTER TABLE communication_admin_queries ADD COLUMN provider_message_id TEXT")
+    if "reply_updated_at" not in columns:
+        conn.execute("ALTER TABLE communication_admin_queries ADD COLUMN reply_updated_at TEXT")
+        conn.execute(
+            "UPDATE communication_admin_queries SET reply_updated_at = created_at WHERE reply_updated_at IS NULL",
+        )
     conn.commit()
 
 
@@ -1516,6 +1562,91 @@ def get_inbound_outcome_for_event(conn: sqlite3.Connection, event_id: str) -> Op
         "SELECT * FROM communication_inbound_outcomes WHERE event_id = ?", (event_id,),
     ).fetchone()
     return dict(row) if row is not None else None
+
+
+def create_admin_query(
+    conn: sqlite3.Connection, *, event_id: str, person_id: str, endpoint_id: str,
+    portal_id: str, intent: str, input_text: str, arguments: Dict[str, str],
+    result: Dict[str, Any], reply_text: str,
+) -> Dict[str, Any]:
+    """Persist one private, replay-safe audit record without keeping raw command text."""
+    if intent not in {
+        "operating.summary.read", "disease.reported.read", "visit.coverage.read",
+        "farm.status.read", "farm.disease.read",
+    }:
+        raise ValueError("unsupported admin query intent")
+    if not isinstance(input_text, str) or not isinstance(reply_text, str) or not reply_text:
+        raise ValueError("admin query input is invalid")
+    existing = get_admin_query_for_event(conn, event_id)
+    if existing is not None:
+        return existing
+    identifier, created_at = _identity()
+    fingerprint = hashlib.sha256(input_text.encode("utf-8")).hexdigest()
+    conn.execute(
+        """INSERT INTO communication_admin_queries
+           (id, event_id, person_id, endpoint_id, portal_id, intent,
+            input_fingerprint, arguments_json, result_json, reply_text,
+            reply_status, provider_message_id, reply_updated_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)""",
+        (
+            identifier, event_id, person_id, endpoint_id, portal_id, intent,
+            fingerprint, _json(arguments), _json(result), reply_text, created_at, created_at,
+        ),
+    )
+    conn.commit()
+    stored = get_admin_query_for_event(conn, event_id)
+    if stored is None:
+        raise RuntimeError("admin query audit was not created")
+    return stored
+
+
+def get_admin_query_for_event(conn: sqlite3.Connection, event_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM communication_admin_queries WHERE event_id = ?", (event_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def pending_admin_query_replies(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT query.*, endpoint.address, endpoint.provider
+           FROM communication_admin_queries query
+           JOIN communication_endpoints endpoint ON endpoint.id = query.endpoint_id
+           WHERE query.reply_status = 'pending' AND endpoint.status = 'active'
+           ORDER BY query.created_at""",
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_admin_query_reply(conn: sqlite3.Connection, query_id: str) -> bool:
+    """Reserve one reply before provider I/O; a crash is never retried blindly."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        changed = conn.execute(
+            """UPDATE communication_admin_queries
+               SET reply_status = 'dispatching', reply_updated_at = ?
+               WHERE id = ? AND reply_status = 'pending'""",
+            (datetime.now(timezone.utc).isoformat(), query_id),
+        ).rowcount
+        conn.commit()
+        return changed == 1
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def finish_admin_query_reply(
+    conn: sqlite3.Connection, query_id: str, status: str, provider_message_id: Optional[str] = None,
+) -> None:
+    if status not in {"accepted", "failed", "unknown"}:
+        raise ValueError("invalid admin query reply status")
+    conn.execute(
+        """UPDATE communication_admin_queries
+           SET reply_status = ?, provider_message_id = ?, reply_updated_at = ?
+           WHERE id = ? AND reply_status = 'dispatching'""",
+        (status, provider_message_id, datetime.now(timezone.utc).isoformat(), query_id),
+    )
+    conn.commit()
 
 
 def candidate_detail(conn: sqlite3.Connection, candidate_id: str) -> Optional[Dict[str, Any]]:

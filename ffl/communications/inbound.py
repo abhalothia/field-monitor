@@ -12,6 +12,7 @@ import json
 from typing import Any, Dict, Optional
 
 from ffl.communications import persistence
+from ffl.communications.commands import execute_admin_read_command
 from ffl.communications.interactions import (
     find_interaction_for_inbound,
     mark_interaction_responded,
@@ -44,6 +45,7 @@ class InboundOutcome:
     kind: str
     interaction_run_id: Optional[str] = None
     candidate_id: Optional[str] = None
+    admin_query_id: Optional[str] = None
 
 
 def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: Dict[str, Any]) -> InboundOutcome:
@@ -58,6 +60,9 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
     previous = persistence.get_inbound_outcome_for_event(conn, event_id)
     if previous is not None:
         return _outcome(previous)
+    previous_admin_query = persistence.get_admin_query_for_event(conn, event_id)
+    if previous_admin_query is not None:
+        return InboundOutcome(event_id=event_id, kind="admin_query", admin_query_id=previous_admin_query["id"])
     existing_candidate = persistence.get_candidate_for_event(conn, event_id)
     if existing_candidate is not None:
         interaction_run_id = _recover_candidate_lifecycle(conn, existing_candidate)
@@ -77,6 +82,30 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
     ]
     if endpoint is None:
         return _review(conn, event_id, "identity_review", "endpoint_unresolved")
+
+    # Owner/admin questions are a separate, typed read surface.  They do not
+    # need a field-interaction token, but they do need a verified endpoint,
+    # exactly one active portal authority, and an allow-listed command shape.
+    # A farmer or worker using identical wording continues through the normal
+    # review-only field route below.
+    admin_query = execute_admin_read_command(
+        conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
+    )
+    if admin_query is not None:
+        stored_query = persistence.create_admin_query(
+            conn,
+            event_id=event_id,
+            person_id=admin_query.actor_person_id,
+            endpoint_id=admin_query.endpoint_id,
+            portal_id=admin_query.portal_id,
+            intent=admin_query.intent,
+            input_text=event.get("text", ""),
+            arguments=admin_query.arguments,
+            result=admin_query.result,
+            reply_text=admin_query.reply_text,
+        )
+        persistence.update_event_status(conn, event_id, "processed")
+        return InboundOutcome(event_id=event_id, kind="admin_query", admin_query_id=stored_query["id"])
 
     interaction = find_interaction_for_inbound(
         conn,

@@ -17,6 +17,7 @@ import httpx
 
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.service import (
+    dispatch_admin_query_replies,
     process_pending_communication_media,
     process_pending_communications,
     reconcile_outbound_messages,
@@ -38,12 +39,16 @@ def run_once(conn, provider, receipt_key: str, alert_sender: Optional[AlertSende
     # any allocation candidate can exist; the worker handles only the sealed
     # receipt and its redacted routing outcome.
     receipts = process_pending_communications(conn, provider, receipt_key)
+    admin_query_replies = dispatch_admin_query_replies(conn, provider)
     media = process_pending_communication_media(conn, provider, receipt_key)
     dispatches = dispatch_due_workflows(conn, provider, datetime.now(timezone.utc))
     reconciled = reconcile_outbound_messages(conn, provider)
     health = persistence.health(conn)
     result = {
         "receipts_processed": receipts,
+        "admin_query_replies_sent": admin_query_replies["accepted"],
+        "admin_query_replies_failed": admin_query_replies["failed"],
+        "admin_query_replies_unknown": admin_query_replies["unknown"],
         "media_retained": media["retained"],
         "media_retryable": media["retryable"],
         "media_failed": media["failed"],

@@ -233,6 +233,48 @@ def process_pending_communications(
     return processed
 
 
+def dispatch_admin_query_replies(conn: sqlite3.Connection, provider: CommunicationsProvider) -> Dict[str, int]:
+    """Send already-audited admin read replies from the private worker.
+
+    The audit row is committed before provider I/O.  A crash or ambiguous
+    provider result becomes ``unknown`` rather than being retried and risking
+    a duplicate answer.  An admin can always issue the query again.
+    """
+    result = {"accepted": 0, "failed": 0, "unknown": 0}
+    for query in persistence.pending_admin_query_replies(conn):
+        if not persistence.claim_admin_query_reply(conn, query["id"]):
+            continue
+        passthrough = "admin-query:" + context_token_digest(query["id"])
+        try:
+            response = provider.send_message(
+                query["address"], query["reply_text"], getattr(provider, "sender_id", None), passthrough,
+            )
+        except ProviderRejectedError:
+            persistence.finish_admin_query_reply(conn, query["id"], "failed")
+            result["failed"] += 1
+        except Exception:
+            persistence.finish_admin_query_reply(conn, query["id"], "unknown")
+            result["unknown"] += 1
+        else:
+            if response.status == "failed":
+                persistence.finish_admin_query_reply(
+                    conn, query["id"], "failed", response.provider_message_id,
+                )
+                result["failed"] += 1
+                continue
+            if response.status == "unknown":
+                persistence.finish_admin_query_reply(
+                    conn, query["id"], "unknown", response.provider_message_id,
+                )
+                result["unknown"] += 1
+                continue
+            persistence.finish_admin_query_reply(
+                conn, query["id"], "accepted", response.provider_message_id,
+            )
+            result["accepted"] += 1
+    return result
+
+
 def process_pending_communication_media(
     conn: sqlite3.Connection, provider: CommunicationsProvider, receipt_key: str,
 ) -> Dict[str, int]:
