@@ -30,7 +30,7 @@ def _connection(request: Request):
 def get_trackwick_metrics(
     request: Request,
     as_of: Optional[str] = None,
-    _manager_id: str = Depends(require_manager),
+    _manager_id: str = Depends(require_operating_read),
 ) -> dict:
     try:
         return trackolap_metrics.dashboard_metrics_for_source(

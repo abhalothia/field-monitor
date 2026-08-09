@@ -5,7 +5,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import { CommandSearch, CommandSearchItem } from "./command-search";
 import { FarmActivityFilter, FarmOrder, FarmStateFilter, MultiFilter, SortMenu } from "./directory-controls";
 
-type View = "home" | "map" | "fields" | "farmers" | "communications" | "actions" | "settings";
+type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "actions" | "settings";
 type Language = "en" | "hi";
 
 type OperatingProfile = {
@@ -203,6 +203,14 @@ type TrackwickBoard = {
   inbox: TrackwickWork[];
   daily_brief?: { as_of: string | null; visits: number; farmers_updated: number; disease_reports: number; open_tasks: number };
   map?: { points: Array<MapPoint>; places?: PlaceOperatingSummary[]; total_points: number; truncated: boolean };
+};
+type TrackwickMetrics = {
+  coverage: { taken_kit: number; visited: number; recent: number; overdue: number; never_visited: number };
+  visits: { filed_on_reporting_day: number; filing_officers: number; active_officers: number; active_officers_without_filed_visit: number };
+  issues: { window_days: number; observation_count: number; by_issue: Array<{ issue_code: string; count: number; highest_severity: "low" | "moderate" | "high" | "critical" | "unknown" }> };
+  pesticides: { event_count: number; off_kit_review_cues: number; events_with_timing_context: number; policy: string };
+  freshness: { status: "available" | "unavailable"; latest_source_updated_at?: string | null; age_hours?: number | null };
+  warnings: string[];
 };
 type DailyBriefReading = { summary: string; attention: string; model: string };
 type FarmerCommunicationCohort = {
@@ -507,6 +515,7 @@ type State = {
   session: ManagerSession | null;
   readiness: PilotReadiness | null;
   trackwick: TrackwickBoard | null;
+  trackwickMetrics: TrackwickMetrics | null;
   agents: AgentBoard | null;
   canonicalFarmers: ReviewedFarmerCard[];
   procurementHistory: ProcurementHistory | null;
@@ -525,6 +534,7 @@ const EMPTY_STATE: State = {
   session: null,
   readiness: null,
   trackwick: null,
+  trackwickMetrics: null,
   agents: null,
   canonicalFarmers: [],
   procurementHistory: null,
@@ -569,7 +579,7 @@ function endExpiredWorkspaceSession() {
 }
 
 type Translation = {
-  home: string; map: string; fields: string; farmers: string; communications: string; actions: string; settings: string;
+  home: string; map: string; insights: string; fields: string; farmers: string; communications: string; actions: string; settings: string;
   refresh: string; updated: string; loading: string; noData: string; open: string;
   fieldMap: string; programmeContext: string; notFieldMap: string; reviewedFields: string;
   people: string; nextMove: string; dataReadiness: string; unlock: string; lock: string;
@@ -581,7 +591,7 @@ type Translation = {
 
 const WORDS: Record<Language, Translation> = {
   en: {
-    home: "Home", map: "Map", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
+    home: "Home", map: "Map", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
     refresh: "Refresh", updated: "Updated", loading: "Reading the operating record…",
     noData: "Nothing has been verified here yet.", open: "Open", fieldMap: "Field map",
     programmeContext: "Programme context", notFieldMap: "This is public programme context, not a farm boundary.",
@@ -593,7 +603,7 @@ const WORDS: Record<Language, Translation> = {
     farmTruth: "Review",
   },
   hi: {
-    home: "होम", map: "नक्शा", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
+    home: "होम", map: "नक्शा", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
     refresh: "ताज़ा करें", updated: "अपडेट", loading: "रिकॉर्ड पढ़ा जा रहा है…",
     noData: "अभी यहां कोई सत्यापित जानकारी नहीं है।", open: "खुला", fieldMap: "खेत का नक्शा",
     programmeContext: "कार्यक्रम संदर्भ", notFieldMap: "यह सार्वजनिक कार्यक्रम संदर्भ है, खेत की सीमा नहीं।",
@@ -609,6 +619,7 @@ const WORDS: Record<Language, Translation> = {
 const NAV: Array<{ view: View; href: string }> = [
   { view: "home", href: "/home" },
   { view: "map", href: "/map" },
+  { view: "insights", href: "/insights" },
   { view: "fields", href: "/farms" },
   { view: "farmers", href: "/farmers" },
   { view: "communications", href: "/campaigns" },
@@ -807,6 +818,7 @@ export function CommandCentre({ view }: { view: View }) {
     const privateResults = hasPrivateAccess
       ? await Promise.allSettled([
           readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
+          readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
           readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
           readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
         ])
@@ -821,8 +833,9 @@ export function CommandCentre({ view }: { view: View }) {
       session,
       readiness: results[5].status === "fulfilled" ? results[5].value.value : current.readiness,
       trackwick: hasPrivateAccess ? (privateResults[0]?.status === "fulfilled" ? privateResults[0].value : current.trackwick) : null,
-      agents: hasPrivateAccess ? (privateResults[2]?.status === "fulfilled" ? privateResults[2].value : current.agents) : null,
-      canonicalFarmers: hasPrivateAccess ? (privateResults[1]?.status === "fulfilled" ? privateResults[1].value : current.canonicalFarmers) : [],
+      trackwickMetrics: hasPrivateAccess ? (privateResults[1]?.status === "fulfilled" ? privateResults[1].value : current.trackwickMetrics) : null,
+      agents: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.agents) : null,
+      canonicalFarmers: hasPrivateAccess ? (privateResults[2]?.status === "fulfilled" ? privateResults[2].value : current.canonicalFarmers) : [],
       procurementHistory: results[6].status === "fulfilled" ? results[6].value.value : current.procurementHistory,
       loading: false,
       needsLaunchLogin: !session?.authenticated && !currentRecordExists,
@@ -982,7 +995,7 @@ export function CommandCentre({ view }: { view: View }) {
       </header>
       {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} /> : null}
 
-      {view === "home" || view === "map" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
+      {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
         <div>
           <p className="eyebrow">{state.profile?.coverage_label || "Fortune Farms"}</p>
           {view === "home" ? <FieldMoment points={state.trackwick?.map?.points || []} /> : <h1>{headingFor(view, t)}</h1>}
@@ -992,6 +1005,7 @@ export function CommandCentre({ view }: { view: View }) {
       {state.error && view !== "home" ? <div className="honest-notice honest-notice-action" role="status"><span>{state.error}</span><button type="button" onClick={() => void load(true)}>Try again</button></div> : state.stale ? <div className="honest-notice honest-notice-stale honest-notice-action" role="status"><span>Showing your last saved view while we reconnect.</span><button type="button" onClick={() => void load(true)}>Refresh</button></div> : null}
       {view === "home" ? <HomeView t={t} state={state} retry={() => void load(true)} reading={dailyBriefReading} /> : null}
       {view === "map" ? <MapView state={state} /> : null}
+      {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} loading={state.loading} /> : null}
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
@@ -1005,7 +1019,7 @@ export function CommandCentre({ view }: { view: View }) {
 }
 
 function headingFor(view: View, t: Translation) {
-  return ({ home: "Today, in the field.", map: "Map", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
+  return ({ home: "Today, in the field.", map: "Map", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
 }
 
 type FieldWeather = { temperature: number; code: number; fetchedAt: number };
@@ -1133,6 +1147,66 @@ function HomeView({ t, state, retry, reading }: { t: Translation; state: State; 
     <div className="home-map-copy"><p className="eyebrow">Fortune Farms</p><h2>{title}</h2><p>{detail}</p><DailyBrief brief={trackwick?.daily_brief} reading={reading} />{hasBoard ? <div className="home-map-metrics"><span><strong>{count(locationCount)}</strong> locations</span><span><strong>{count(trackwick?.counts.farmers)}</strong> farmers</span><span><strong>{count(trackwick?.counts.field_workers)}</strong> field workers</span></div> : null}<Link href="/map" className="primary-action">Open map <span aria-hidden="true">→</span></Link></div>
     {mapIsPreparing ? <MapLoadingState label="Loading field activity" /> : <OperatingMap points={mapPoints} preview />}
   </section>;
+}
+
+function InsightsView({ board, metrics, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; loading: boolean }) {
+  const places = [...(board?.map?.places || [])]
+    .filter((place) => place.metrics.issue_report_count || place.metrics.open_task_count || place.metrics.visit_count)
+    .sort((left, right) => right.metrics.issue_report_count - left.metrics.issue_report_count || right.metrics.open_task_count - left.metrics.open_task_count || right.metrics.visit_count - left.metrics.visit_count || left.place.localeCompare(right.place))
+    .slice(0, 6);
+  const reach = metrics?.coverage;
+  const issues = metrics?.issues;
+  const input = metrics?.pesticides;
+  const reachPercent = reach?.taken_kit ? Math.round(reach.recent / reach.taken_kit * 100) : null;
+  const issueMaximum = Math.max(...(issues?.by_issue.map((issue) => issue.count) || [1]));
+  const leadIssue = issues?.by_issue[0];
+  const freshness = metrics?.freshness;
+  const recentlyReached = reach?.recent || 0;
+  const overdueAfterVisit = reach ? Math.max(0, reach.visited - reach.recent) : 0;
+  const neverVisited = reach?.never_visited || 0;
+  const attentionMoves = [
+    ...(board?.signals || []).map((signal) => ({
+      id: `signal:${signal.id}`,
+      priority: ({ critical: 5, high: 4, moderate: 3, low: 2, unknown: 1 } as const)[signal.declared_severity],
+      tone: signal.declared_severity,
+      title: `${signal.finding_kind === "disease" ? "Disease" : "Pest"} reported`,
+      detail: [signal.farmer_name, dateTime(signal.observed_at)].filter(Boolean).join(" · "),
+      href: "/actions",
+    })),
+    ...(board?.inbox || []).map((work) => ({
+      id: `work:${work.id}`,
+      priority: work.follow_up_at && new Date(work.follow_up_at).valueOf() < Date.now() ? 4 : 2,
+      tone: "open" as const,
+      title: work.label,
+      detail: [work.farmer_name, work.follow_up_at ? `due ${dateTime(work.follow_up_at)}` : work.opened_at ? `opened ${dateTime(work.opened_at)}` : null].filter(Boolean).join(" · "),
+      href: "/farms?activity=open_tasks",
+    })),
+  ].sort((left, right) => right.priority - left.priority || left.title.localeCompare(right.title)).slice(0, 5);
+  const freshnessLabel = freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined
+    ? freshness.age_hours < 1 ? "Source updated within the hour" : `Source updated ${Math.round(freshness.age_hours)}h ago`
+    : board?.source.last_synced_at ? `Source synced ${dateTime(board.source.last_synced_at)}` : "Source freshness is not available";
+  if (!board && loading) return <section className="insights-workspace"><DirectoryLoadingState label="Preparing field insights" /></section>;
+  return <section className="insights-workspace">
+    <header className="insights-heading"><div><p className="eyebrow">Decision view</p><h2>What changed. What matters.</h2><p>Field evidence and operating work—shown with its reporting window and source limits.</p></div><span className={freshness?.status === "available" ? "insight-freshness current" : "insight-freshness"}>{freshnessLabel}</span></header>
+    <section className="insight-card-grid" aria-label="Field operating indicators">
+      <InsightCard eyebrow="Reach · L14" value={reachPercent === null ? "—" : `${reachPercent}%`} detail={reach ? `${count(reach.recent)} recently visited of ${count(reach.taken_kit)} eligible farmers` : "Visit coverage will appear after published records are available."} href="/map?show=visited_l7d" foot={reach ? `${count(reach.overdue)} overdue · ${count(reach.never_visited)} never visited` : undefined} tone="reach" />
+      <InsightCard eyebrow={`Field signals · L${issues?.window_days || 7}`} value={issues ? count(issues.observation_count) : "—"} detail={leadIssue ? `${leadIssue.issue_code.replaceAll("_", " ")} leads the reported observations` : "No dated disease or pest observations in this window."} href="/actions" foot={leadIssue ? `${leadIssue.highest_severity} highest reported severity` : "Signals are observations, not a diagnosis."} tone="signal" />
+      <InsightCard eyebrow="Open work" value={board ? count(board.counts.open_work) : "—"} detail={board?.counts.open_work ? "Tasks currently needing follow-through." : "No open field work is currently reported."} href="/farms?activity=open_tasks" foot={board ? `${count(board.counts.reported_visits)} reported visits · ${count(board.counts.field_workers)} field workers` : undefined} tone="work" />
+      <InsightCard eyebrow="Input review" value={input ? count(input.event_count) : "—"} detail={input ? `${count(input.off_kit_review_cues)} event${input.off_kit_review_cues === 1 ? "" : "s"} flagged for review` : "Reported input records will appear here."} href="/map?lens=compliance" foot="Review cue only—not a compliance verdict." tone="input" />
+    </section>
+    <section className="insight-layout">
+      <article className="insight-panel insight-signal-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Field watch</p><h3>Reported signals by issue</h3></div><Link href="/actions" className="text-link">Open queue <span aria-hidden="true">→</span></Link></div>{issues?.by_issue.length ? <ol className="issue-bars">{issues.by_issue.slice(0, 5).map((issue) => <li key={issue.issue_code}><div><span>{issue.issue_code.replaceAll("_", " ")}</span><b className={`severity ${issue.highest_severity}`}>{issue.highest_severity}</b><strong>{count(issue.count)}</strong></div><i><em style={{ width: `${Math.max(8, issue.count / issueMaximum * 100)}%` }} /></i></li>)}</ol> : <p className="insight-empty">No dated disease or pest observations are available for this reporting window.</p>}<p className="insight-method">Counts are dated field observations in the latest {issues?.window_days || 7} days—not disease prevalence.</p></article>
+      <article className="insight-panel insight-attention-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Where to act</p><h3>Place watchlist</h3></div><Link href="/map?lens=active" className="text-link">Open map <span aria-hidden="true">→</span></Link></div>{places.length ? <div className="insight-table-wrap"><table className="insight-table"><thead><tr><th>Place</th><th>Visits</th><th>Signals</th><th>Open work</th><th>Last activity</th></tr></thead><tbody>{places.map((place) => <tr key={place.id}><th><Link href={`/map?query=${encodeURIComponent(place.place)}`}>{place.place}</Link></th><td>{count(place.metrics.visit_count)}</td><td className={place.metrics.issue_report_count ? "attention" : undefined}>{count(place.metrics.issue_report_count)}</td><td className={place.metrics.open_task_count ? "attention" : undefined}>{count(place.metrics.open_task_count)}</td><td>{updatedAgo(place.metrics.latest_activity_at)}</td></tr>)}</tbody></table></div> : <p className="insight-empty">Place-level trends will appear once field activity is connected to a reported place.</p>}<p className="insight-method">Places are ranked by reported signals, then open work, then visit activity.</p></article>
+    </section>
+    <section className="insight-layout insight-follow-through">
+      <article className="insight-panel insight-coverage-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage gap</p><h3>Who still needs a visit?</h3></div><Link href="/map?show=visited_l7d" className="text-link">Open visits <span aria-hidden="true">→</span></Link></div>{reach?.taken_kit ? <><div className="coverage-strip" aria-label={`${count(recentlyReached)} recently visited, ${count(overdueAfterVisit)} overdue after a prior visit, and ${count(neverVisited)} never visited`}><i className="recent" style={{ flex: recentlyReached }} /><i className="overdue" style={{ flex: overdueAfterVisit }} /><i className="never" style={{ flex: neverVisited }} /></div><dl className="coverage-facts"><div><dt>Recently visited</dt><dd>{count(recentlyReached)}</dd></div><div><dt>Overdue</dt><dd>{count(overdueAfterVisit)}</dd></div><div><dt>Never visited</dt><dd>{count(neverVisited)}</dd></div></dl></> : <p className="insight-empty">Visit coverage appears after eligible farmers and valid visits are published.</p>}<p className="insight-method">Eligible farmers are tracked against a valid visit in the last 14 days.</p></article>
+      <article className="insight-panel insight-next-moves"><div className="insight-panel-heading"><div><p className="eyebrow">Follow through</p><h3>Next moves</h3></div><Link href="/actions" className="text-link">Open agents <span aria-hidden="true">→</span></Link></div>{attentionMoves.length ? <ol className="insight-moves">{attentionMoves.map((item) => <li key={item.id}><span className={`severity ${item.tone}`}>{item.tone === "open" ? "open work" : item.tone}</span><div><strong>{item.title}</strong><p>{item.detail || "Field follow-through is needed."}</p></div><Link href={item.href} aria-label={`Open ${item.title}`}>→</Link></li>)}</ol> : <p className="insight-empty">No open work or reported field signals need follow-through right now.</p>}<p className="insight-method">Signals are ranked by reported severity; overdue work comes next.</p></article>
+    </section>
+  </section>;
+}
+
+function InsightCard({ eyebrow, value, detail, href, foot, tone }: { eyebrow: string; value: string; detail: string; href: string; foot?: string; tone: "reach" | "signal" | "work" | "input" }) {
+  return <Link href={href} className={`insight-card ${tone}`}><p>{eyebrow}</p><strong>{value}</strong><span>{detail}</span>{foot ? <small>{foot}</small> : null}</Link>;
 }
 
 function DailyBrief({ brief, reading }: { brief?: TrackwickBoard["daily_brief"]; reading: DailyBriefReading | null }) {
@@ -1358,7 +1432,7 @@ function CachedMapFallback({ points, mode, onSelect }: { points: MapPoint[]; mod
 
 function MapView({ state }: { state: State }) {
   const mapQuery = () => typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(() => mapQuery().get("query") || "");
   const [kind, setKind] = useState<"all" | MapSubjectKind>(() => {
     const value = mapQuery().get("view");
     return value === "reported_farm" || value === "farmer" || value === "field_worker" ? value : "all";

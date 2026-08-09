@@ -14,12 +14,14 @@ def test_trackwick_routes_are_manager_only_and_never_return_connection_details(t
 
         denied = client.get("/api/v1/trackwick/health")
         board_denied = client.get("/api/v1/trackwick/board")
+        metrics_denied = client.get("/api/v1/trackwick/metrics")
         metrics = client.get("/api/v1/trackwick/metrics", headers={"X-FFL-Manager-Token": "manager-secret"})
         health = client.get("/api/v1/trackwick/health", headers={"X-FFL-Manager-Token": "manager-secret"})
         board = client.get("/api/v1/trackwick/board", headers={"X-FFL-Manager-Token": "manager-secret"})
 
     assert denied.status_code == 403
     assert board_denied.status_code == 403
+    assert metrics_denied.status_code == 403
     assert metrics.status_code == 200
     assert health.status_code == 200
     assert board.status_code == 200
