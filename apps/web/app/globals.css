@@ -305,6 +305,16 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
 .insights-heading > div > p:not(.eyebrow) { max-width: 59ch; color: var(--muted); font-size: .8rem; line-height: 1.5; }
 .insight-freshness { flex: 0 0 auto; border: 1px solid rgba(20, 61, 45, .16); border-radius: 999px; color: var(--muted); font-family: "DM Mono", monospace; font-size: .56rem; letter-spacing: .035em; padding: 9px 11px; text-transform: uppercase; }
 .insight-freshness.current { border-color: rgba(42, 108, 72, .24); background: rgba(220, 231, 211, .56); color: #356546; }
+.owner-control { display: grid; grid-template-columns: minmax(260px, .82fr) minmax(480px, 1.18fr); gap: 30px; border: 1px solid rgba(20, 61, 45, .24); background: linear-gradient(112deg, rgba(220, 231, 211, .72), rgba(250, 247, 236, .85)); padding: 22px; }
+.owner-control .eyebrow { margin: 0 0 6px; }
+.owner-control h3 { margin: 0 0 8px; font-family: "DM Serif Display", Georgia, serif; font-size: 1.66rem; font-weight: 400; letter-spacing: -.045em; line-height: 1; }
+.owner-control > div > p:not(.eyebrow) { color: var(--ink-soft); font-size: .7rem; line-height: 1.48; margin: 0; }
+.owner-control dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; }
+.owner-control dl > div { display: grid; align-content: start; gap: 5px; border-left: 1px solid rgba(20, 61, 45, .16); padding: 4px 18px; }
+.owner-control dl > div:first-child { border-left: 0; }
+.owner-control dt, .owner-control span { color: var(--muted); font-family: "DM Mono", monospace; font-size: .52rem; letter-spacing: .035em; text-transform: uppercase; }
+.owner-control dd { color: var(--ink); font-family: "DM Serif Display", Georgia, serif; font-size: 2rem; font-weight: 400; letter-spacing: -.055em; line-height: 1; margin: 5px 0 2px; }
+.owner-control span { line-height: 1.35; text-transform: none; }
 .insight-card-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--line); background: rgba(250, 247, 236, .75); }
 .insight-card { position: relative; display: grid; min-height: 220px; align-content: start; gap: 8px; border-left: 1px solid var(--line); color: var(--ink); padding: 20px; transition: background .16s ease, transform .16s ease; }
 .insight-card:first-child { border-left: 0; }
@@ -317,6 +327,7 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
 .insight-card.work > strong { color: #a07329; }
 .insight-card.input > strong { color: #617163; }
 .insight-layout { display: grid; grid-template-columns: minmax(300px, .85fr) minmax(450px, 1.15fr); gap: 18px; }
+.insight-rhythm-layout { grid-template-columns: minmax(480px, 1.18fr) minmax(300px, .82fr); }
 .insight-panel { min-width: 0; border: 1px solid var(--line); background: rgba(250, 247, 236, .75); padding: 22px; }
 .insight-panel-heading { display: flex; align-items: start; justify-content: space-between; gap: 12px; border-bottom: 1px solid rgba(20, 61, 45, .14); padding-bottom: 15px; }
 .insight-panel-heading .eyebrow { margin: 0 0 6px; }
@@ -339,6 +350,14 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
 .insight-table td:last-child { padding-right: 0; color: var(--muted); }
 .insight-table tbody th { max-width: 185px; overflow: hidden; color: var(--ink-soft); font-size: .7rem; text-overflow: ellipsis; }
 .insight-table tbody th a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.rhythm-table tbody td { color: var(--ink-soft); font-family: "DM Mono", monospace; font-size: .62rem; }
+.queue-aging { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 24px 0 16px; }
+.queue-aging > div { display: grid; gap: 5px; border-left: 1px solid rgba(20, 61, 45, .13); padding-left: 11px; }
+.queue-aging > div:first-child { border-left: 0; padding-left: 0; }
+.queue-aging dt { color: var(--muted); font-family: "DM Mono", monospace; font-size: .5rem; letter-spacing: .035em; text-transform: uppercase; }
+.queue-aging dd { color: var(--ink); font-family: "DM Serif Display", Georgia, serif; font-size: 1.7rem; letter-spacing: -.05em; line-height: 1; margin: 0; }
+.queue-aging > div:last-child dd { color: #a24c3f; }
+.queue-callout { border-left: 2px solid rgba(166, 122, 45, .62); color: var(--ink-soft); font-size: .7rem; line-height: 1.45; margin: 0 0 18px; padding-left: 10px; }
 .insight-follow-through { grid-template-columns: minmax(300px, .85fr) minmax(450px, 1.15fr); }
 .coverage-strip { display: flex; min-width: 0; height: 18px; overflow: hidden; border-radius: 999px; background: rgba(20, 61, 45, .1); margin: 26px 0 18px; }
 .coverage-strip i { min-width: 0; transition: flex .2s ease; }
@@ -740,6 +759,7 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
   .insight-card:nth-child(3) { border-left: 0; border-top: 1px solid var(--line); }
   .insight-card:nth-child(4) { border-top: 1px solid var(--line); }
   .insights-heading { align-items: start; flex-direction: column; }
+  .owner-control { grid-template-columns: 1fr; gap: 20px; }
   .mobile-nav a { display: grid; min-height: 54px; place-items: center; color: #627361; font-size: .61rem; font-weight: 800; text-align: center; }
   .mobile-nav a.active { background: var(--ink); color: #fff9ec; }
   .communication-heading, .communication-list-heading { align-items: start; flex-direction: column; }
@@ -780,6 +800,10 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
   .insight-card, .insight-card:nth-child(3), .insight-card:nth-child(4) { min-height: 174px; border-top: 1px solid var(--line); border-left: 0; }
   .insight-card:first-child { border-top: 0; }
   .insight-table th, .insight-table td { padding: 10px 6px; }
+  .owner-control { padding: 18px; }
+  .owner-control dl { grid-template-columns: 1fr; gap: 10px; }
+  .owner-control dl > div, .owner-control dl > div:first-child { border-top: 1px solid rgba(20, 61, 45, .14); border-left: 0; padding: 10px 0 0; }
+  .owner-control dl > div:first-child { border-top: 0; padding-top: 0; }
   .person-row { align-items: flex-start; flex-wrap: wrap; }
   .person-row .profile-open, .person-row .profile-locked { flex-basis: calc(100% - 46px); margin-left: 46px; }
   .profile-facts > div { grid-template-columns: 1fr; gap: 4px; }

@@ -80,6 +80,14 @@ def get_command_centre_board(request: Request, _manager_id: str = Depends(requir
     )
 
 
+@router.get("/po-rhythm")
+def get_po_rhythm(request: Request, _manager_id: str = Depends(require_operating_read)) -> dict:
+    """Aggregate PO cadence and source queue facts for the owner decision view."""
+    return trackwick_board.po_rhythm_for_source(
+        _connection(request), source_key=trackwick_ingest.SOURCE_KEY
+    )
+
+
 @router.get("/daily-brief-reading")
 def get_daily_brief_reading(request: Request, _manager_id: str = Depends(require_operating_read)) -> dict:
     """Return the optional AI wording without delaying the operating board."""

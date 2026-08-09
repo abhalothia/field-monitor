@@ -10,7 +10,9 @@ provider IDs, raw forms, and addresses never leave the private source lane.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
 import json
+from statistics import median
 from typing import Any, Iterable, Mapping, Optional
 
 from ffl.persistence import repository
@@ -22,6 +24,7 @@ _OPEN_TASK_STATUSES = {"pending", "in_progress"}
 _MAP_POINT_LIMIT = 4_000
 _SIGNAL_LIMIT = 3_000
 _SAFE_SOURCE_WORK_LABEL = "Field work"
+_RHYTHM_WINDOW_DAYS = 21
 
 
 def manager_board_for_source(conn, *, source_key: str = SOURCE_KEY) -> dict[str, Any]:
@@ -251,6 +254,187 @@ def command_centre_board_for_source(conn, *, source_key: str = SOURCE_KEY) -> di
         },
         "limitations": ["Reported farm candidates require Fortune review before they become canonical farms.", "Photo counts are references only; image files and links remain private."],
     }
+
+
+def po_rhythm_for_source(conn, *, source_key: str = SOURCE_KEY) -> dict[str, Any]:
+    """Return a small, aggregate PO operating rhythm and source-queue truth.
+
+    This deliberately does *not* score people.  A visit count has no meaning
+    without territory, route, visit type, and evidence quality.  The read model
+    therefore exposes the observed cadence and its completeness so an operator
+    can investigate exceptions rather than infer individual performance.
+    """
+    source = repository.get_source_registry_by_key(conn, source_key)
+    empty = {
+        "window": {"days": _RHYTHM_WINDOW_DAYS, "from": None, "through": None, "basis": "latest reported field day"},
+        "workers": [],
+        "queue": _empty_queue_truth(),
+        "limitations": ["PO rhythm is observed source activity, not a performance score."],
+    }
+    if source is None or not source_relation_exists(conn, "trackwick_tasks"):
+        return empty
+
+    workers = conn.execute(
+        """SELECT id, display_name FROM trackwick_parties
+           WHERE source_id = ? AND party_kind = 'field_worker'
+             AND data_quality_status = 'valid'""",
+        (source.id,),
+    ).fetchall()
+    visits = []
+    if source_relation_exists(conn, "trackwick_visits"):
+        visits = conn.execute(
+            """SELECT task.field_worker_party_id, visit.observed_at
+               FROM trackwick_visits AS visit
+               JOIN trackwick_tasks AS task ON task.id = visit.task_id
+               WHERE visit.source_id = ? AND visit.data_quality_status = 'valid'
+                 AND task.data_quality_status = 'valid'
+                 AND task.field_worker_party_id IS NOT NULL""",
+            (source.id,),
+        ).fetchall()
+    worker_days = []
+    if source_relation_exists(conn, "trackwick_worker_days"):
+        worker_days = conn.execute(
+            """SELECT field_worker_party_id, observed_on, attendance_status,
+                      reported_start_time, reported_total_time
+               FROM trackwick_worker_days
+               WHERE source_id = ? AND data_quality_status = 'valid'""",
+            (source.id,),
+        ).fetchall()
+
+    observed_days = [
+        parsed for row in visits + worker_days
+        if (parsed := _reported_day(row["observed_at"] if "observed_at" in row.keys() else row["observed_on"])) is not None
+    ]
+    if not observed_days:
+        return empty
+    through = max(observed_days)
+    start = through - timedelta(days=_RHYTHM_WINDOW_DAYS - 1)
+    visits_by_worker: dict[str, list[date]] = defaultdict(list)
+    for row in visits:
+        observed_on = _reported_day(row["observed_at"])
+        worker_id = row["field_worker_party_id"]
+        if observed_on is not None and worker_id and start <= observed_on <= through:
+            visits_by_worker[str(worker_id)].append(observed_on)
+    days_by_worker: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in worker_days:
+        observed_on = _reported_day(row["observed_on"])
+        worker_id = row["field_worker_party_id"]
+        if observed_on is not None and worker_id and start <= observed_on <= through:
+            days_by_worker[str(worker_id)].append(row)
+
+    rows = []
+    for worker in workers:
+        worker_id = str(worker["id"])
+        worker_visits = visits_by_worker.get(worker_id, [])
+        active_days = len(set(worker_visits))
+        worker_attendance = days_by_worker.get(worker_id, [])
+        spans = [minutes for row in worker_attendance if (minutes := _duration_minutes(row["reported_total_time"])) is not None]
+        starts = [minutes for row in worker_attendance if (minutes := _clock_minutes(row["reported_start_time"])) is not None]
+        rows.append({
+            "id": worker_id,
+            "name": str(worker["display_name"] or "Field worker"),
+            "reported_visits": len(worker_visits),
+            "days_with_visits": active_days,
+            "visits_per_active_day": round(len(worker_visits) / active_days, 1) if active_days else None,
+            "reported_present_days": sum(row["attendance_status"] == "present" for row in worker_attendance),
+            "median_reported_field_minutes": round(median(spans)) if spans else None,
+            "field_span_days": len(spans),
+            "median_reported_start_minutes": round(median(starts)) if starts else None,
+            "start_time_days": len(starts),
+        })
+    rows.sort(key=lambda row: (-row["reported_visits"], -row["days_with_visits"], row["name"]))
+    queue = _queue_truth(conn, source.id, through)
+    return {
+        "window": {"days": _RHYTHM_WINDOW_DAYS, "from": start.isoformat(), "through": through.isoformat(), "basis": "latest reported field day"},
+        "workers": rows,
+        "queue": queue,
+        "limitations": [
+            "Visits per active day is observed visit filing cadence, not a performance score.",
+            "Field span is the median of reported attendance duration only; missing duration is shown separately.",
+            "Open work means TrackWick tasks still marked pending or in progress, not necessarily a due appointment.",
+        ],
+    }
+
+
+def _empty_queue_truth() -> dict[str, Any]:
+    return {
+        "open_count": 0,
+        "aging": {"zero_to_seven_days": 0, "eight_to_thirty_days": 0, "over_thirty_days": 0, "unknown_opened_at": 0},
+        "follow_up_dated_count": 0,
+    }
+
+
+def _queue_truth(conn, source_id: str, through: date) -> dict[str, Any]:
+    rows = conn.execute(
+        """SELECT provider_created_at, provider_follow_up_at FROM trackwick_tasks
+           WHERE source_id = ? AND data_quality_status = 'valid'
+             AND task_status IN ('pending', 'in_progress')""",
+        (source_id,),
+    ).fetchall()
+    aging = {"zero_to_seven_days": 0, "eight_to_thirty_days": 0, "over_thirty_days": 0, "unknown_opened_at": 0}
+    for row in rows:
+        opened_on = _reported_day(row["provider_created_at"])
+        if opened_on is None or opened_on > through:
+            aging["unknown_opened_at"] += 1
+            continue
+        age = (through - opened_on).days
+        if age <= 7:
+            aging["zero_to_seven_days"] += 1
+        elif age <= 30:
+            aging["eight_to_thirty_days"] += 1
+        else:
+            aging["over_thirty_days"] += 1
+    return {
+        "open_count": len(rows),
+        "aging": aging,
+        "follow_up_dated_count": sum(row["provider_follow_up_at"] is not None for row in rows),
+    }
+
+
+def _reported_day(value: Any) -> Optional[date]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    candidate = value.strip()
+    try:
+        return date.fromisoformat(candidate[:10])
+    except ValueError:
+        return None
+
+
+def _duration_minutes(value: Any) -> Optional[int]:
+    """Parse provider duration formats conservatively; unknown formats remain absent."""
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().lower().replace("hours", "h").replace("hour", "h")
+    if parts.endswith("h"):
+        try:
+            minutes = round(float(parts[:-1].strip()) * 60)
+            return minutes if minutes >= 0 else None
+        except ValueError:
+            return None
+    fields = parts.split(":")
+    if len(fields) not in {2, 3}:
+        return None
+    try:
+        hours, minutes = int(fields[0]), int(fields[1])
+    except ValueError:
+        return None
+    if hours < 0 or not 0 <= minutes < 60:
+        return None
+    return hours * 60 + minutes
+
+
+def _clock_minutes(value: Any) -> Optional[int]:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip().lower().replace(".", "")
+    for pattern in ("%H:%M", "%I:%M %p", "%I:%M%p"):
+        try:
+            parsed = datetime.strptime(candidate, pattern)
+            return parsed.hour * 60 + parsed.minute
+        except ValueError:
+            continue
+    return None
 
 
 def _empty_daily_brief() -> dict[str, Any]:

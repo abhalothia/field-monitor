@@ -209,8 +209,30 @@ type TrackwickMetrics = {
   visits: { filed_on_reporting_day: number; filing_officers: number; active_officers: number; active_officers_without_filed_visit: number };
   issues: { window_days: number; observation_count: number; by_issue: Array<{ issue_code: string; count: number; highest_severity: "low" | "moderate" | "high" | "critical" | "unknown" }> };
   pesticides: { event_count: number; off_kit_review_cues: number; events_with_timing_context: number; policy: string };
+  outcomes?: { purchase_share?: { availability: "available" | "not_connected"; share_percent?: number | null; season_code?: string | null; basis?: string; limitation?: string } };
   freshness: { status: "available" | "unavailable"; latest_source_updated_at?: string | null; age_hours?: number | null };
   warnings: string[];
+};
+type PoRhythm = {
+  window: { days: number; from: string | null; through: string | null; basis: string };
+  workers: Array<{
+    id: string;
+    name: string;
+    reported_visits: number;
+    days_with_visits: number;
+    visits_per_active_day: number | null;
+    reported_present_days: number;
+    median_reported_field_minutes: number | null;
+    field_span_days: number;
+    median_reported_start_minutes: number | null;
+    start_time_days: number;
+  }>;
+  queue: {
+    open_count: number;
+    aging: { zero_to_seven_days: number; eight_to_thirty_days: number; over_thirty_days: number; unknown_opened_at: number };
+    follow_up_dated_count: number;
+  };
+  limitations: string[];
 };
 type DailyBriefReading = { summary: string; attention: string; model: string };
 type FarmerCommunicationCohort = {
@@ -516,6 +538,7 @@ type State = {
   readiness: PilotReadiness | null;
   trackwick: TrackwickBoard | null;
   trackwickMetrics: TrackwickMetrics | null;
+  poRhythm: PoRhythm | null;
   agents: AgentBoard | null;
   canonicalFarmers: ReviewedFarmerCard[];
   procurementHistory: ProcurementHistory | null;
@@ -535,6 +558,7 @@ const EMPTY_STATE: State = {
   readiness: null,
   trackwick: null,
   trackwickMetrics: null,
+  poRhythm: null,
   agents: null,
   canonicalFarmers: [],
   procurementHistory: null,
@@ -641,6 +665,20 @@ async function readJson<T>(url: string, init?: RequestInit): Promise<{ value: T;
 
 function count(value?: number) {
   return new Intl.NumberFormat("en-IN").format(value || 0);
+}
+
+function fieldSpan(minutes?: number | null) {
+  if (minutes === null || minutes === undefined) return "—";
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return remainder ? `${hours}h ${remainder}m` : `${hours}h`;
+}
+
+function clockTime(minutes?: number | null) {
+  if (minutes === null || minutes === undefined) return "—";
+  const hour = Math.floor(minutes / 60) % 24;
+  const minute = minutes % 60;
+  return `${hour % 12 || 12}:${String(minute).padStart(2, "0")} ${hour >= 12 ? "pm" : "am"}`;
 }
 
 function personName(value: string) {
@@ -819,6 +857,7 @@ export function CommandCentre({ view }: { view: View }) {
       ? await Promise.allSettled([
           readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
           readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
+          readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
           readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
           readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
         ])
@@ -834,8 +873,9 @@ export function CommandCentre({ view }: { view: View }) {
       readiness: results[5].status === "fulfilled" ? results[5].value.value : current.readiness,
       trackwick: hasPrivateAccess ? (privateResults[0]?.status === "fulfilled" ? privateResults[0].value : current.trackwick) : null,
       trackwickMetrics: hasPrivateAccess ? (privateResults[1]?.status === "fulfilled" ? privateResults[1].value : current.trackwickMetrics) : null,
-      agents: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.agents) : null,
-      canonicalFarmers: hasPrivateAccess ? (privateResults[2]?.status === "fulfilled" ? privateResults[2].value : current.canonicalFarmers) : [],
+      poRhythm: hasPrivateAccess ? (privateResults[2]?.status === "fulfilled" ? privateResults[2].value : current.poRhythm) : null,
+      agents: hasPrivateAccess ? (privateResults[4]?.status === "fulfilled" ? privateResults[4].value : current.agents) : null,
+      canonicalFarmers: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.canonicalFarmers) : [],
       procurementHistory: results[6].status === "fulfilled" ? results[6].value.value : current.procurementHistory,
       loading: false,
       needsLaunchLogin: !session?.authenticated && !currentRecordExists,
@@ -1005,7 +1045,7 @@ export function CommandCentre({ view }: { view: View }) {
       {state.error && view !== "home" ? <div className="honest-notice honest-notice-action" role="status"><span>{state.error}</span><button type="button" onClick={() => void load(true)}>Try again</button></div> : state.stale ? <div className="honest-notice honest-notice-stale honest-notice-action" role="status"><span>Showing your last saved view while we reconnect.</span><button type="button" onClick={() => void load(true)}>Refresh</button></div> : null}
       {view === "home" ? <HomeView t={t} state={state} retry={() => void load(true)} reading={dailyBriefReading} /> : null}
       {view === "map" ? <MapView state={state} /> : null}
-      {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} loading={state.loading} /> : null}
+      {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} rhythm={state.poRhythm} portfolio={state.portfolio} loading={state.loading} /> : null}
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
@@ -1149,7 +1189,7 @@ function HomeView({ t, state, retry, reading }: { t: Translation; state: State; 
   </section>;
 }
 
-function InsightsView({ board, metrics, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; loading: boolean }) {
+function InsightsView({ board, metrics, rhythm, portfolio, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; rhythm: PoRhythm | null; portfolio: Portfolio | null; loading: boolean }) {
   const places = [...(board?.map?.places || [])]
     .filter((place) => place.metrics.issue_report_count || place.metrics.open_task_count || place.metrics.visit_count)
     .sort((left, right) => right.metrics.issue_report_count - left.metrics.issue_report_count || right.metrics.open_task_count - left.metrics.open_task_count || right.metrics.visit_count - left.metrics.visit_count || left.place.localeCompare(right.place))
@@ -1161,10 +1201,27 @@ function InsightsView({ board, metrics, loading }: { board: TrackwickBoard | nul
   const issueMaximum = Math.max(...(issues?.by_issue.map((issue) => issue.count) || [1]));
   const leadIssue = issues?.by_issue[0];
   const freshness = metrics?.freshness;
+  const ownerLedger = portfolio?.risk_action_ledger.items || [];
+  const priorityOwnerActions = ownerLedger.filter((item) => item.severity === "critical" || item.severity === "high");
+  const purchaseCapture = metrics?.outcomes?.purchase_share;
+  const purchaseCaptureLabel = purchaseCapture?.availability === "available" && purchaseCapture.share_percent !== null && purchaseCapture.share_percent !== undefined
+    ? `${purchaseCapture.share_percent}%`
+    : "Not linked";
   const recentlyReached = reach?.recent || 0;
   const overdueAfterVisit = reach ? Math.max(0, reach.visited - reach.recent) : 0;
   const neverVisited = reach?.never_visited || 0;
+  const queue = rhythm?.queue;
+  const queueAged = queue ? queue.aging.eight_to_thirty_days + queue.aging.over_thirty_days : 0;
+  const rhythmWindow = rhythm?.window;
   const attentionMoves = [
+    ...ownerLedger.map((item) => ({
+      id: `ledger:${item.entity.type}:${item.entity.id}`,
+      priority: ({ critical: 8, high: 7, medium: 6, low: 5, info: 4 } as Record<string, number>)[item.severity] || 4,
+      tone: item.severity,
+      title: item.title,
+      detail: [item.action.replaceAll("_", " "), item.due_at ? `due ${dateTime(item.due_at)}` : item.observed_at ? `reported ${dateTime(item.observed_at)}` : null, item.proof_required ? "proof required" : null].filter(Boolean).join(" · "),
+      href: "/actions",
+    })),
     ...(board?.signals || []).map((signal) => ({
       id: `signal:${signal.id}`,
       priority: ({ critical: 5, high: 4, moderate: 3, low: 2, unknown: 1 } as const)[signal.declared_severity],
@@ -1188,19 +1245,24 @@ function InsightsView({ board, metrics, loading }: { board: TrackwickBoard | nul
   if (!board && loading) return <section className="insights-workspace"><DirectoryLoadingState label="Preparing field insights" /></section>;
   return <section className="insights-workspace">
     <header className="insights-heading"><div><p className="eyebrow">Decision view</p><h2>What changed. What matters.</h2><p>Field evidence and operating work—shown with its reporting window and source limits.</p></div><span className={freshness?.status === "available" ? "insight-freshness current" : "insight-freshness"}>{freshnessLabel}</span></header>
+    <section className="owner-control" aria-label="Owner control summary"><div><p className="eyebrow">Owner control</p><h3>Programme decisions, not just field activity.</h3><p>The control layer keeps Fortune’s source signals, reviewed operating record, and purchase proof separate until the evidence is actually linked.</p></div><dl><div><dt>Priority decisions</dt><dd>{count(priorityOwnerActions.length)}</dd><span>Critical or high ledger items</span></div><div><dt>Active scope</dt><dd>{portfolio ? count(portfolio.scope.active_farms.count) : "—"}</dd><span>{portfolio ? `${count(portfolio.scope.active_allocations.count)} active crop allocations` : "Reviewed scope is loading"}</span></div><div><dt>Purchase capture</dt><dd>{purchaseCaptureLabel}</dd><span>{purchaseCapture?.availability === "available" ? `Linked harvest capture${purchaseCapture.season_code ? ` · ${purchaseCapture.season_code}` : ""}` : "Needs one linked season snapshot"}</span></div></dl></section>
     <section className="insight-card-grid" aria-label="Field operating indicators">
       <InsightCard eyebrow="Reach · L14" value={reachPercent === null ? "—" : `${reachPercent}%`} detail={reach ? `${count(reach.recent)} recently visited of ${count(reach.taken_kit)} eligible farmers` : "Visit coverage will appear after published records are available."} href="/map?show=visited_l7d" foot={reach ? `${count(reach.overdue)} overdue · ${count(reach.never_visited)} never visited` : undefined} tone="reach" />
       <InsightCard eyebrow={`Field signals · L${issues?.window_days || 7}`} value={issues ? count(issues.observation_count) : "—"} detail={leadIssue ? `${leadIssue.issue_code.replaceAll("_", " ")} leads the reported observations` : "No dated disease or pest observations in this window."} href="/actions" foot={leadIssue ? `${leadIssue.highest_severity} highest reported severity` : "Signals are observations, not a diagnosis."} tone="signal" />
-      <InsightCard eyebrow="Open work" value={board ? count(board.counts.open_work) : "—"} detail={board?.counts.open_work ? "Tasks currently needing follow-through." : "No open field work is currently reported."} href="/farms?activity=open_tasks" foot={board ? `${count(board.counts.reported_visits)} reported visits · ${count(board.counts.field_workers)} field workers` : undefined} tone="work" />
+      <InsightCard eyebrow="Open task status" value={queue ? count(queue.open_count) : "—"} detail={queue ? "TrackWick tasks still pending or in progress." : "Source task status will appear here."} href="/farms?activity=open_tasks" foot={queue ? `${count(queueAged)} older than 7 days · ${count(queue.follow_up_dated_count)} with follow-up date` : undefined} tone="work" />
       <InsightCard eyebrow="Input review" value={input ? count(input.event_count) : "—"} detail={input ? `${count(input.off_kit_review_cues)} event${input.off_kit_review_cues === 1 ? "" : "s"} flagged for review` : "Reported input records will appear here."} href="/map?lens=compliance" foot="Review cue only—not a compliance verdict." tone="input" />
     </section>
     <section className="insight-layout">
       <article className="insight-panel insight-signal-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Field watch</p><h3>Reported signals by issue</h3></div><Link href="/actions" className="text-link">Open queue <span aria-hidden="true">→</span></Link></div>{issues?.by_issue.length ? <ol className="issue-bars">{issues.by_issue.slice(0, 5).map((issue) => <li key={issue.issue_code}><div><span>{issue.issue_code.replaceAll("_", " ")}</span><b className={`severity ${issue.highest_severity}`}>{issue.highest_severity}</b><strong>{count(issue.count)}</strong></div><i><em style={{ width: `${Math.max(8, issue.count / issueMaximum * 100)}%` }} /></i></li>)}</ol> : <p className="insight-empty">No dated disease or pest observations are available for this reporting window.</p>}<p className="insight-method">Counts are dated field observations in the latest {issues?.window_days || 7} days—not disease prevalence.</p></article>
       <article className="insight-panel insight-attention-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Where to act</p><h3>Place watchlist</h3></div><Link href="/map?lens=active" className="text-link">Open map <span aria-hidden="true">→</span></Link></div>{places.length ? <div className="insight-table-wrap"><table className="insight-table"><thead><tr><th>Place</th><th>Visits</th><th>Signals</th><th>Open work</th><th>Last activity</th></tr></thead><tbody>{places.map((place) => <tr key={place.id}><th><Link href={`/map?query=${encodeURIComponent(place.place)}`}>{place.place}</Link></th><td>{count(place.metrics.visit_count)}</td><td className={place.metrics.issue_report_count ? "attention" : undefined}>{count(place.metrics.issue_report_count)}</td><td className={place.metrics.open_task_count ? "attention" : undefined}>{count(place.metrics.open_task_count)}</td><td>{updatedAgo(place.metrics.latest_activity_at)}</td></tr>)}</tbody></table></div> : <p className="insight-empty">Place-level trends will appear once field activity is connected to a reported place.</p>}<p className="insight-method">Places are ranked by reported signals, then open work, then visit activity.</p></article>
     </section>
+    <section className="insight-layout insight-rhythm-layout">
+      <article className="insight-panel insight-rhythm-panel"><div className="insight-panel-heading"><div><p className="eyebrow">PO rhythm · {rhythmWindow ? `L${rhythmWindow.days}` : "source"}</p><h3>How field coverage is moving</h3></div><Link href="/map" className="text-link">Open field map <span aria-hidden="true">→</span></Link></div>{rhythm?.workers.length ? <div className="insight-table-wrap"><table className="insight-table rhythm-table"><thead><tr><th>PO</th><th>Visits / day</th><th>Visit days</th><th>Median span</th><th>Median start</th></tr></thead><tbody>{rhythm.workers.slice(0, 8).map((worker) => <tr key={worker.id}><th>{worker.name}</th><td>{worker.visits_per_active_day === null ? "—" : worker.visits_per_active_day}</td><td>{count(worker.days_with_visits)}</td><td>{fieldSpan(worker.median_reported_field_minutes)}</td><td>{clockTime(worker.median_reported_start_minutes)}</td></tr>)}</tbody></table></div> : <p className="insight-empty">PO cadence appears once linked visit and attendance records are published.</p>}<p className="insight-method">{rhythmWindow?.from && rhythmWindow?.through ? `${rhythmWindow.from} to ${rhythmWindow.through} · ` : ""}Observed filing cadence and reported attendance—not a performance score. Field span is available for the days where TrackWick supplied a duration.</p></article>
+      <article className="insight-panel insight-queue-truth"><div className="insight-panel-heading"><div><p className="eyebrow">Queue truth</p><h3>Is open work actually current?</h3></div><Link href="/farms?activity=open_tasks" className="text-link">Inspect work <span aria-hidden="true">→</span></Link></div>{queue ? <><dl className="queue-aging"><div><dt>0–7 days</dt><dd>{count(queue.aging.zero_to_seven_days)}</dd></div><div><dt>8–30 days</dt><dd>{count(queue.aging.eight_to_thirty_days)}</dd></div><div><dt>30+ days</dt><dd>{count(queue.aging.over_thirty_days)}</dd></div></dl><p className="queue-callout">{queue.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} open tasks have a follow-up date.` : "No open tasks have a follow-up date."}</p></> : <p className="insight-empty">Task aging appears after TrackWick work status is published.</p>}<p className="insight-method">This is a source-status queue: pending/in-progress does not prove a task is due, assigned, or capacity demand. Validate lifecycle before using it for resourcing.</p></article>
+    </section>
     <section className="insight-layout insight-follow-through">
       <article className="insight-panel insight-coverage-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage gap</p><h3>Who still needs a visit?</h3></div><Link href="/map?show=visited_l7d" className="text-link">Open visits <span aria-hidden="true">→</span></Link></div>{reach?.taken_kit ? <><div className="coverage-strip" aria-label={`${count(recentlyReached)} recently visited, ${count(overdueAfterVisit)} overdue after a prior visit, and ${count(neverVisited)} never visited`}><i className="recent" style={{ flex: recentlyReached }} /><i className="overdue" style={{ flex: overdueAfterVisit }} /><i className="never" style={{ flex: neverVisited }} /></div><dl className="coverage-facts"><div><dt>Recently visited</dt><dd>{count(recentlyReached)}</dd></div><div><dt>Overdue</dt><dd>{count(overdueAfterVisit)}</dd></div><div><dt>Never visited</dt><dd>{count(neverVisited)}</dd></div></dl></> : <p className="insight-empty">Visit coverage appears after eligible farmers and valid visits are published.</p>}<p className="insight-method">Eligible farmers are tracked against a valid visit in the last 14 days.</p></article>
-      <article className="insight-panel insight-next-moves"><div className="insight-panel-heading"><div><p className="eyebrow">Follow through</p><h3>Next moves</h3></div><Link href="/actions" className="text-link">Open agents <span aria-hidden="true">→</span></Link></div>{attentionMoves.length ? <ol className="insight-moves">{attentionMoves.map((item) => <li key={item.id}><span className={`severity ${item.tone}`}>{item.tone === "open" ? "open work" : item.tone}</span><div><strong>{item.title}</strong><p>{item.detail || "Field follow-through is needed."}</p></div><Link href={item.href} aria-label={`Open ${item.title}`}>→</Link></li>)}</ol> : <p className="insight-empty">No open work or reported field signals need follow-through right now.</p>}<p className="insight-method">Signals are ranked by reported severity; overdue work comes next.</p></article>
+      <article className="insight-panel insight-next-moves"><div className="insight-panel-heading"><div><p className="eyebrow">Follow through</p><h3>Next moves</h3></div><Link href="/actions" className="text-link">Open actions <span aria-hidden="true">→</span></Link></div>{attentionMoves.length ? <ol className="insight-moves">{attentionMoves.map((item) => <li key={item.id}><span className={`severity ${item.tone}`}>{item.tone === "open" ? "open work" : item.tone}</span><div><strong>{item.title}</strong><p>{item.detail || "Field follow-through is needed."}</p></div><Link href={item.href} aria-label={`Open ${item.title}`}>→</Link></li>)}</ol> : <p className="insight-empty">No open work or reported field signals need follow-through right now.</p>}<p className="insight-method">Canonical owner decisions lead this queue, followed by reported severity and overdue work.</p></article>
     </section>
   </section>;
 }
