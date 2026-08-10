@@ -619,7 +619,7 @@ type Translation = {
 
 const WORDS: Record<Language, Translation> = {
   en: {
-    home: "Home", map: "Map", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
+    home: "Today", map: "Field", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
     refresh: "Refresh", updated: "Updated", loading: "Reading the operating record…",
     noData: "Nothing has been verified here yet.", open: "Open", fieldMap: "Field map",
     programmeContext: "Programme context", notFieldMap: "This is public programme context, not a farm boundary.",
@@ -631,7 +631,7 @@ const WORDS: Record<Language, Translation> = {
     farmTruth: "Review",
   },
   hi: {
-    home: "होम", map: "नक्शा", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
+    home: "आज", map: "फील्ड", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
     refresh: "ताज़ा करें", updated: "अपडेट", loading: "रिकॉर्ड पढ़ा जा रहा है…",
     noData: "अभी यहां कोई सत्यापित जानकारी नहीं है।", open: "खुला", fieldMap: "खेत का नक्शा",
     programmeContext: "कार्यक्रम संदर्भ", notFieldMap: "यह सार्वजनिक कार्यक्रम संदर्भ है, खेत की सीमा नहीं।",
@@ -647,12 +647,9 @@ const WORDS: Record<Language, Translation> = {
 const NAV: Array<{ view: View; href: string }> = [
   { view: "home", href: "/home" },
   { view: "map", href: "/map" },
-  { view: "insights", href: "/insights" },
-  { view: "fields", href: "/farms" },
   { view: "farmers", href: "/farmers" },
+  { view: "insights", href: "/insights" },
   { view: "communications", href: "/campaigns" },
-  { view: "actions", href: "/actions" },
-  { view: "settings", href: "/settings" },
 ];
 
 async function readJson<T>(url: string, init?: RequestInit): Promise<{ value: T; response: Response }> {
@@ -923,7 +920,7 @@ export function CommandCentre({ view }: { view: View }) {
 
   useEffect(() => {
     function openSearch(event: KeyboardEvent) {
-      if (!(event.metaKey || event.ctrlKey) || !["f", "k"].includes(event.key.toLowerCase())) return;
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
       event.preventDefault();
       setNotificationMenuOpen(false);
       setProfileMenuOpen(false);
@@ -1038,7 +1035,7 @@ export function CommandCentre({ view }: { view: View }) {
         </nav>
         <div className="command-tools" ref={commandToolsRef}>
           <button type="button" className="tool-icon language-toggle" onClick={() => setLanguage((current) => current === "en" ? "hi" : "en")} aria-label="Switch interface language">{language === "en" ? t.hindi : t.english}</button>
-          <button type="button" className="tool-icon" onClick={() => { setNotificationMenuOpen(false); setProfileMenuOpen(false); setSearchOpen(true); }} aria-label="Search farms, farmers, and workers" title="Search (⌘F)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg></button>
+          <button type="button" className="command-trigger" onClick={() => { setNotificationMenuOpen(false); setProfileMenuOpen(false); setSearchOpen(true); }} aria-label="Open command centre" title="Command centre (⌘K)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><span>Find or ask</span><kbd>⌘K</kbd></button>
           <div className="notification-menu"><button type="button" className="tool-icon notification-toggle" onClick={() => { setNotificationMenuOpen((current) => !current); setProfileMenuOpen(false); }} aria-expanded={notificationMenuOpen} aria-controls="notification-panel" aria-label={notificationItems.length ? `Notifications: ${notificationItems.length} items need attention` : "Notifications"} title="Notifications"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>{notificationItems.length ? <span className="notification-dot" aria-hidden="true" /> : null}</button>{notificationMenuOpen ? <NotificationDropdown items={notificationItems} close={() => setNotificationMenuOpen(false)} /> : null}</div>
           <div className="profile-menu"><button type="button" className="profile-avatar" onClick={() => { setProfileMenuOpen((current) => !current); setNotificationMenuOpen(false); }} aria-expanded={profileMenuOpen} aria-controls="profile-panel" aria-label="Fortune Farms menu"><img src="/favicon.png" alt="" /></button>{profileMenuOpen ? <div id="profile-panel" className="profile-dropdown"><div className="menu-heading"><strong>Fortune Farms</strong><span>Signed in</span></div><Link href="/settings" onClick={() => setProfileMenuOpen(false)}>Settings</Link><button type="button" onClick={() => void endManagerSession()} disabled={managerBusy}>{managerBusy ? "Logging out…" : "Log out"}</button></div> : null}</div>
         </div>
@@ -1070,7 +1067,7 @@ export function CommandCentre({ view }: { view: View }) {
 }
 
 function headingFor(view: View, t: Translation) {
-  return ({ home: "Today, in the field.", map: "Map", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
+  return ({ home: "Today, in the field.", map: "Field", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
 }
 
 type FieldWeather = { temperature: number; code: number; fetchedAt: number };
@@ -1234,10 +1231,11 @@ function chooseOwnerPulse(candidates: OwnerPulseItem[], memory: OwnerPulseMemory
 
 function commandSearchItems(state: State): CommandSearchItem[] {
   const all: CommandSearchItem[] = [
-    ...(state.trackwick?.farms || []).map((farm) => ({ id: farm.id, kind: "farm" as const, name: farm.place, detail: farm.farmer_name, href: `/farms?reported_farm=${encodeURIComponent(farm.id)}` })),
-    ...(state.trackwick?.farmers || []).map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: personName(farmer.name), detail: `${count(farmer.farm_candidates)} reported registrations · ${count(farmer.open_work)} open tasks`, href: `/farmers?person=${encodeURIComponent(farmer.id)}` })),
-    ...(state.trackwick?.field_workers || []).map((worker) => ({ id: worker.id, kind: "field_worker" as const, name: worker.name, detail: `${count(worker.reported_farmer_reach)} farmers assigned · ${count(worker.open_work)} open tasks`, href: `/farmers?worker=${encodeURIComponent(worker.id)}` })),
-    ...state.canonicalFarmers.map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: farmer.name, detail: `${count(farmer.assignment_count)} farms`, href: `/farmers?person=${encodeURIComponent(farmer.id)}` })),
+    ...(state.trackwick?.farms || []).map((farm) => ({ id: farm.id, kind: "farm" as const, name: farm.place, detail: farm.farmer_name, href: `/farms?reported_farm=${encodeURIComponent(farm.id)}`, keywords: [farm.farmer_name, farm.place] })),
+    ...(state.trackwick?.farmers || []).map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: personName(farmer.name), detail: `${count(farmer.farm_candidates)} reported registrations · ${count(farmer.open_work)} open tasks`, href: `/farmers?person=${encodeURIComponent(farmer.id)}`, keywords: [farmer.name, farmer.tag || ""] })),
+    ...(state.trackwick?.field_workers || []).map((worker) => ({ id: worker.id, kind: "field_worker" as const, name: worker.name, detail: `${count(worker.reported_farmer_reach)} farmers assigned · ${count(worker.open_work)} open tasks`, href: `/farmers?worker=${encodeURIComponent(worker.id)}`, keywords: ["worker", "po", "field team"] })),
+    ...state.canonicalFarmers.map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: farmer.name, detail: `${count(farmer.assignment_count)} farms`, href: `/farmers?person=${encodeURIComponent(farmer.id)}`, keywords: ["reviewed", "farmer"] })),
+    ...(state.trackwick?.map?.places || []).map((place) => ({ id: place.id, kind: "place" as const, name: place.place, detail: `${count(place.metrics.reported_farm_count)} reported farms · ${count(place.metrics.visit_count)} visits`, href: `/map?query=${encodeURIComponent(place.place)}`, keywords: ["village", "place", place.place] })),
   ];
   const seen = new Set<string>();
   return all.filter((item) => {

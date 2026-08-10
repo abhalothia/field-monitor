@@ -1,38 +1,86 @@
 "use client";
 
+import { Command } from "cmdk";
+import Fuse from "fuse.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-/** A safe, already-cached operating record that can be opened from command search. */
+/** A safe, already-cached operating record that can be opened from Command–K. */
 export type CommandSearchItem = {
   id: string;
-  kind: "farm" | "farmer" | "field_worker";
+  kind: "farm" | "farmer" | "field_worker" | "place";
   name: string;
   detail: string;
   href: string;
+  keywords?: string[];
 };
 
-/** Cache-first global search. It intentionally never asks the network while a person types. */
+type CommandDestination = {
+  id: string;
+  group: "Go" | "Explore" | "Find";
+  kind: string;
+  name: string;
+  detail: string;
+  href: string;
+  keywords: string[];
+};
+
+const DESTINATIONS: CommandDestination[] = [
+  { id: "go:today", group: "Go", kind: "Page", name: "Today", detail: "Owner pulse and latest field day", href: "/home", keywords: ["home", "overview", "brief"] },
+  { id: "go:field", group: "Go", kind: "Page", name: "Field", detail: "Map, activity, and coverage", href: "/map", keywords: ["map", "field", "locations"] },
+  { id: "go:farmers", group: "Go", kind: "Page", name: "Farmers", detail: "People in the field network", href: "/farmers", keywords: ["farmers", "workers", "people"] },
+  { id: "go:insights", group: "Go", kind: "Page", name: "Insights", detail: "Coverage, PO rhythm, and data truth", href: "/insights", keywords: ["insights", "metrics", "po", "queue"] },
+  { id: "go:campaigns", group: "Go", kind: "Page", name: "Campaigns", detail: "Prepared field audiences", href: "/campaigns", keywords: ["campaigns", "communications", "outreach"] },
+  { id: "explore:disease", group: "Explore", kind: "Filter", name: "Disease-reported field activity", detail: "Open the disease lens", href: "/map?lens=disease&show=disease", keywords: ["disease", "pest", "issue", "signal"] },
+  { id: "explore:clear", group: "Explore", kind: "Filter", name: "No-disease field checks", detail: "Open clear field observations", href: "/map?lens=disease&show=no_disease", keywords: ["no disease", "clear", "healthy", "checked"] },
+  { id: "explore:visits", group: "Explore", kind: "Filter", name: "Farmer visits in the last 7 days", detail: "Open recent visit activity", href: "/map?show=visited_l7d&view=farmer", keywords: ["visits", "visited", "recent", "l7d"] },
+  { id: "explore:open-work", group: "Explore", kind: "Filter", name: "Source tasks still open", detail: "Pending or in-progress source status", href: "/farms?activity=open_tasks", keywords: ["open work", "open tasks", "queue", "pending"] },
+  { id: "explore:signal-quality", group: "Explore", kind: "Filter", name: "Signal quality and severity", detail: "Inspect what can be risk-ranked", href: "/insights", keywords: ["severity", "quality", "unknown", "signal"] },
+];
+
+/** Cache-first, keyboard-first command routing. It never asks the network while a person types. */
 export function CommandSearch({ items, close, refresh }: {
   items: CommandSearchItem[];
   close: () => void;
   refresh: () => void;
 }) {
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const needle = query.trim().toLowerCase();
+  const records = useMemo<CommandDestination[]>(() => items.map((item) => ({
+    id: `${item.kind}:${item.id}`, group: "Find", kind: item.kind === "field_worker" ? "Field worker" : item.kind,
+    name: item.name, detail: item.detail, href: item.href, keywords: item.keywords || [],
+  })), [items]);
+  const all = useMemo(() => [...DESTINATIONS, ...records], [records]);
+  const search = useMemo(() => new Fuse(all, {
+    keys: [{ name: "name", weight: .62 }, { name: "keywords", weight: .24 }, { name: "detail", weight: .14 }],
+    includeScore: true, threshold: .34, ignoreLocation: true, minMatchCharLength: 2,
+  }), [all]);
+  const needle = query.trim();
   const results = useMemo(() => {
-    if (!needle) return [];
-    return items.filter((item) => [item.name, item.detail].join(" ").toLowerCase().includes(needle)).slice(0, 12);
-  }, [items, needle]);
+    if (!needle) return DESTINATIONS;
+    return directFieldCommand(needle, items).concat(search.search(needle).map((result) => result.item))
+      .filter((item, index, list) => list.findIndex((candidate) => candidate.id === item.id) === index)
+      .slice(0, 12);
+  }, [items, needle, search]);
+  const groups = useMemo(() => (["Go", "Explore", "Find"] as const).map((group) => ({ group, items: results.filter((item) => item.group === group) })).filter((entry) => entry.items.length), [results]);
   useEffect(() => { inputRef.current?.focus(); }, []);
-  useEffect(() => { setActiveIndex(0); }, [query]);
-  function move(result: CommandSearchItem) { window.location.assign(result.href); }
-  return <div className="global-search-backdrop" role="presentation" onMouseDown={close}>
-    <section className="global-search" role="dialog" aria-modal="true" aria-label="Search operating records" onMouseDown={(event) => event.stopPropagation()}>
-      <div className="global-search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><input ref={inputRef} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); close(); } if (event.key === "ArrowDown" && results.length) { event.preventDefault(); setActiveIndex((current) => Math.min(current + 1, results.length - 1)); } if (event.key === "ArrowUp" && results.length) { event.preventDefault(); setActiveIndex((current) => Math.max(current - 1, 0)); } if (event.key === "Enter" && results[activeIndex]) { event.preventDefault(); move(results[activeIndex]); } }} placeholder="Search farms, farmers, workers…" /></div>
-      {needle ? <div className="global-search-results">{results.length ? results.map((result, index) => <button type="button" className={index === activeIndex ? "active" : ""} key={`${result.kind}:${result.id}`} onMouseEnter={() => setActiveIndex(index)} onClick={() => move(result)}><span className="global-search-kind">{result.kind === "field_worker" ? "Worker" : result.kind}</span><strong>{result.name}</strong><small>{result.detail}</small></button>) : <p className="empty-copy">No saved record matches that search.</p>}</div> : <div className="global-search-empty"><span>⌘F</span><p>Search is instant because it uses the operating record already on this device.</p></div>}
-      <footer><button type="button" onClick={refresh}>Refresh now</button><span>↑↓ move · Enter open · Esc close</span></footer>
-    </section>
-  </div>;
+  function move(href: string) { close(); window.location.assign(href); }
+  return <Command.Dialog open onOpenChange={(open) => { if (!open) close(); }} label="Command centre" className="global-search-backdrop">
+    <Command className="global-search" shouldFilter={false} loop>
+      <div className="global-search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><Command.Input ref={inputRef} value={query} onValueChange={setQuery} placeholder="Find a farmer, place, or field question…" /></div>
+      <Command.List className="global-search-results">
+        {groups.map(({ group, items: groupItems }) => <Command.Group key={group} heading={group}>{groupItems.map((item) => <Command.Item key={item.id} value={item.id} onSelect={() => move(item.href)}><span className="global-search-kind">{item.kind}</span><strong>{item.name}</strong><small>{item.detail}</small></Command.Item>)}</Command.Group>)}
+        {needle && !results.length ? <Command.Empty>No trusted destination matches that yet.</Command.Empty> : null}
+      </Command.List>
+      <footer><button type="button" onClick={refresh}>Refresh record</button><span>↑↓ move · Enter open · Esc close</span></footer>
+    </Command>
+  </Command.Dialog>;
+}
+
+function directFieldCommand(query: string, items: CommandSearchItem[]): CommandDestination[] {
+  const text = query.toLocaleLowerCase();
+  const place = items.find((item) => item.kind === "place" && text.includes(item.name.toLocaleLowerCase()));
+  if (!place) return [];
+  if (/disease|pest|issue|signal/.test(text)) return [{ id: `direct:disease:${place.id}`, group: "Explore", kind: "Filter", name: `Disease activity in ${place.name}`, detail: "Open the disease lens at this place", href: `/map?lens=disease&show=disease&query=${encodeURIComponent(place.name)}`, keywords: [] }];
+  if (/visit|visited|recent|l7d/.test(text)) return [{ id: `direct:visit:${place.id}`, group: "Explore", kind: "Filter", name: `Recent visits in ${place.name}`, detail: "Open farmer visit activity at this place", href: `/map?show=visited_l7d&view=farmer&query=${encodeURIComponent(place.name)}`, keywords: [] }];
+  return [{ id: `direct:place:${place.id}`, group: "Find", kind: "Place", name: `Open ${place.name} on the field map`, detail: "Filter the map to this place", href: `/map?query=${encodeURIComponent(place.name)}`, keywords: [] }];
 }
