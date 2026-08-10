@@ -234,6 +234,7 @@ type PoRhythm = {
   };
   limitations: string[];
 };
+type OwnerPulseItem = { id: string; eyebrow: string; headline: string; detail?: string; href: string; tone: "risk" | "coverage" | "signal" | "truth" | "freshness" | "proof" };
 type DailyBriefReading = { summary: string; attention: string; model: string };
 type FarmerCommunicationCohort = {
   key: "all_reported_farmers" | "disease_reported" | "missing_transplant_date" | "no_reported_visit" | "first_spray" | "second_spray" | "second_spray_vayego";
@@ -895,6 +896,12 @@ export function CommandCentre({ view }: { view: View }) {
   useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
+    if (!state.session?.authenticated) return;
+    const hourly = window.setInterval(() => { void load(true); }, 60 * 60 * 1000);
+    return () => window.clearInterval(hourly);
+  }, [load, state.session?.authenticated]);
+
+  useEffect(() => {
     let lastRevalidation = 0;
     const revalidate = () => {
       if (document.visibilityState === "hidden" || Date.now() - lastRevalidation < 30_000) return;
@@ -1034,6 +1041,7 @@ export function CommandCentre({ view }: { view: View }) {
         </div>
       </header>
       {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} /> : null}
+      <OwnerPulse state={state} />
 
       {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
         <div>
@@ -1136,6 +1144,39 @@ function weatherLabel(code: number) {
   return "Thunderstorms";
 }
 
+function OwnerPulse({ state }: { state: State }) {
+  const items = useMemo(() => ownerPulseItems(state), [state]);
+  const [active, setActive] = useState(0);
+  useEffect(() => {
+    setActive(0);
+  }, [items.map((item) => item.id).join(":")]);
+  useEffect(() => {
+    if (items.length < 2) return;
+    const rotation = window.setInterval(() => setActive((current) => (current + 1) % items.length), 9_000);
+    return () => window.clearInterval(rotation);
+  }, [items.length]);
+  if (!state.session?.authenticated || !items.length) return null;
+  const item = items[active % items.length];
+  return <aside className={`owner-pulse ${item.tone}`} aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">◈</span><p>{item.eyebrow}</p><Link href={item.href} aria-live="polite"><strong>{item.headline}</strong>{item.detail ? <span>{item.detail}</span> : null}</Link><div className="owner-pulse-steps" aria-label={`${active + 1} of ${items.length} salient updates`}>{items.map((pulse, index) => <i key={pulse.id} className={index === active ? "active" : ""} />)}</div></aside>;
+}
+
+function ownerPulseItems(state: State): OwnerPulseItem[] {
+  const candidates: Array<OwnerPulseItem & { priority: number }> = [];
+  const priorityDecision = state.portfolio?.risk_action_ledger.items.find((item) => item.severity === "critical" || item.severity === "high");
+  if (priorityDecision) candidates.push({ id: `decision:${priorityDecision.entity.type}:${priorityDecision.entity.id}`, eyebrow: "Owner decision", headline: priorityDecision.title, detail: "Canonical action needs a decision", href: "/actions", tone: "risk", priority: 100 });
+  const reach = state.trackwickMetrics?.coverage;
+  if (reach?.overdue) candidates.push({ id: "coverage:overdue", eyebrow: "Coverage", headline: `${count(reach.overdue)} farmers missed the 14-day visit window`, detail: `${count(reach.recent)} of ${count(reach.taken_kit)} recently reached`, href: "/map?show=visited_l7d", tone: "coverage", priority: 90 });
+  const queue = state.poRhythm?.queue;
+  const agedWork = queue ? queue.aging.eight_to_thirty_days + queue.aging.over_thirty_days : 0;
+  if (agedWork) candidates.push({ id: "queue:aged", eyebrow: "Queue truth", headline: `${count(agedWork)} source tasks are open for more than 7 days`, detail: queue?.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} have a follow-up date` : "None have a follow-up date", href: "/farms?activity=open_tasks", tone: "truth", priority: 80 });
+  const leadSignal = state.trackwickMetrics?.issues.by_issue[0];
+  if (leadSignal) candidates.push({ id: `signal:${leadSignal.issue_code}`, eyebrow: "Field signal · L7", headline: `${count(leadSignal.count)} ${leadSignal.issue_code.replaceAll("_", " ")} observations`, detail: "Observation count—not prevalence or diagnosis", href: "/actions", tone: "signal", priority: 70 });
+  const freshness = state.trackwickMetrics?.freshness;
+  if (freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined && freshness.age_hours >= 24) candidates.push({ id: "source:freshness", eyebrow: "Data freshness", headline: `Field source is ${Math.round(freshness.age_hours)} hours behind`, detail: "Use the latest reported field day, not live assumptions", href: "/insights", tone: "freshness", priority: 60 });
+  if (state.trackwickMetrics?.outcomes?.purchase_share?.availability === "not_connected") candidates.push({ id: "outcome:purchase", eyebrow: "Business proof", headline: "Purchase capture is not linked yet", detail: "Activity cannot be called commercial value yet", href: "/insights", tone: "proof", priority: 50 });
+  return candidates.sort((left, right) => right.priority - left.priority).slice(0, 3);
+}
+
 function commandSearchItems(state: State): CommandSearchItem[] {
   const all: CommandSearchItem[] = [
     ...(state.trackwick?.farms || []).map((farm) => ({ id: farm.id, kind: "farm" as const, name: farm.place, detail: farm.farmer_name, href: `/farms?reported_farm=${encodeURIComponent(farm.id)}` })),
@@ -1213,32 +1254,6 @@ function InsightsView({ board, metrics, rhythm, portfolio, loading }: { board: T
   const queue = rhythm?.queue;
   const queueAged = queue ? queue.aging.eight_to_thirty_days + queue.aging.over_thirty_days : 0;
   const rhythmWindow = rhythm?.window;
-  const attentionMoves = [
-    ...ownerLedger.map((item) => ({
-      id: `ledger:${item.entity.type}:${item.entity.id}`,
-      priority: ({ critical: 8, high: 7, medium: 6, low: 5, info: 4 } as Record<string, number>)[item.severity] || 4,
-      tone: item.severity,
-      title: item.title,
-      detail: [item.action.replaceAll("_", " "), item.due_at ? `due ${dateTime(item.due_at)}` : item.observed_at ? `reported ${dateTime(item.observed_at)}` : null, item.proof_required ? "proof required" : null].filter(Boolean).join(" · "),
-      href: "/actions",
-    })),
-    ...(board?.signals || []).map((signal) => ({
-      id: `signal:${signal.id}`,
-      priority: ({ critical: 5, high: 4, moderate: 3, low: 2, unknown: 1 } as const)[signal.declared_severity],
-      tone: signal.declared_severity,
-      title: `${signal.finding_kind === "disease" ? "Disease" : "Pest"} reported`,
-      detail: [signal.farmer_name, dateTime(signal.observed_at)].filter(Boolean).join(" · "),
-      href: "/actions",
-    })),
-    ...(board?.inbox || []).map((work) => ({
-      id: `work:${work.id}`,
-      priority: work.follow_up_at && new Date(work.follow_up_at).valueOf() < Date.now() ? 4 : 2,
-      tone: "open" as const,
-      title: work.label,
-      detail: [work.farmer_name, work.follow_up_at ? `due ${dateTime(work.follow_up_at)}` : work.opened_at ? `opened ${dateTime(work.opened_at)}` : null].filter(Boolean).join(" · "),
-      href: "/farms?activity=open_tasks",
-    })),
-  ].sort((left, right) => right.priority - left.priority || left.title.localeCompare(right.title)).slice(0, 5);
   const freshnessLabel = freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined
     ? freshness.age_hours < 1 ? "Source updated within the hour" : `Source updated ${Math.round(freshness.age_hours)}h ago`
     : board?.source.last_synced_at ? `Source synced ${dateTime(board.source.last_synced_at)}` : "Source freshness is not available";
@@ -1262,7 +1277,6 @@ function InsightsView({ board, metrics, rhythm, portfolio, loading }: { board: T
     </section>
     <section className="insight-layout insight-follow-through">
       <article className="insight-panel insight-coverage-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage gap</p><h3>Who still needs a visit?</h3></div><Link href="/map?show=visited_l7d" className="text-link">Open visits <span aria-hidden="true">→</span></Link></div>{reach?.taken_kit ? <><div className="coverage-strip" aria-label={`${count(recentlyReached)} recently visited, ${count(overdueAfterVisit)} overdue after a prior visit, and ${count(neverVisited)} never visited`}><i className="recent" style={{ flex: recentlyReached }} /><i className="overdue" style={{ flex: overdueAfterVisit }} /><i className="never" style={{ flex: neverVisited }} /></div><dl className="coverage-facts"><div><dt>Recently visited</dt><dd>{count(recentlyReached)}</dd></div><div><dt>Overdue</dt><dd>{count(overdueAfterVisit)}</dd></div><div><dt>Never visited</dt><dd>{count(neverVisited)}</dd></div></dl></> : <p className="insight-empty">Visit coverage appears after eligible farmers and valid visits are published.</p>}<p className="insight-method">Eligible farmers are tracked against a valid visit in the last 14 days.</p></article>
-      <article className="insight-panel insight-next-moves"><div className="insight-panel-heading"><div><p className="eyebrow">Follow through</p><h3>Next moves</h3></div><Link href="/actions" className="text-link">Open actions <span aria-hidden="true">→</span></Link></div>{attentionMoves.length ? <ol className="insight-moves">{attentionMoves.map((item) => <li key={item.id}><span className={`severity ${item.tone}`}>{item.tone === "open" ? "open work" : item.tone}</span><div><strong>{item.title}</strong><p>{item.detail || "Field follow-through is needed."}</p></div><Link href={item.href} aria-label={`Open ${item.title}`}>→</Link></li>)}</ol> : <p className="insight-empty">No open work or reported field signals need follow-through right now.</p>}<p className="insight-method">Canonical owner decisions lead this queue, followed by reported severity and overdue work.</p></article>
     </section>
   </section>;
 }
