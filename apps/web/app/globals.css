@@ -432,10 +432,10 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
 .map-mode-switcher { position: absolute; z-index: 650; top: 15px; right: 17px; display: grid; gap: 5px; max-width: calc(100% - 34px); padding: 7px 9px; border: 1px solid rgba(20, 61, 45, .16); background: rgba(255, 251, 239, .9); box-shadow: 0 5px 14px rgba(45, 55, 35, .06); }
 .map-mode-switcher > span { color: #71806d; font-family: "DM Mono", monospace; font-size: .53rem; letter-spacing: .05em; text-transform: uppercase; }
 .map-mode-switcher > div { display: flex; }
-.map-mode-switcher a { border: 1px solid rgba(20, 61, 45, .2); border-right: 0; color: var(--ink-soft); font-family: "DM Mono", monospace; font-size: .58rem; letter-spacing: .015em; line-height: 1; padding: 7px 8px; text-decoration: none; }
-.map-mode-switcher a:last-child { border-right: 1px solid rgba(20, 61, 45, .2); }
-.map-mode-switcher a.active { background: var(--ink); border-color: var(--ink); color: #fffaf0; }
-.map-mode-switcher a:focus-visible { outline: 2px solid #a67a2d; outline-offset: 2px; }
+.map-mode-switcher button { border: 1px solid rgba(20, 61, 45, .2); border-right: 0; background: transparent; color: var(--ink-soft); cursor: pointer; font-family: "DM Mono", monospace; font-size: .58rem; letter-spacing: .015em; line-height: 1; padding: 7px 8px; }
+.map-mode-switcher button:last-child { border-right: 1px solid rgba(20, 61, 45, .2); }
+.map-mode-switcher button.active { background: var(--ink); border-color: var(--ink); color: #fffaf0; }
+.map-mode-switcher button:focus-visible { outline: 2px solid #a67a2d; outline-offset: 2px; }
 .map-legend { position: absolute; z-index: 650; bottom: 15px; left: 17px; display: flex; flex-wrap: wrap; gap: 8px 10px; max-width: min(430px, calc(100% - 34px)); padding: 7px 9px; border: 1px solid rgba(20, 61, 45, .16); background: rgba(255, 251, 239, .84); box-shadow: 0 5px 14px rgba(45, 55, 35, .06); }
 .map-legend span { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-soft); font-family: "DM Mono", monospace; font-size: .53rem; letter-spacing: .025em; text-transform: uppercase; }
 .map-legend i { width: 8px; height: 8px; border: 1px solid; border-radius: 50%; background: currentColor; }

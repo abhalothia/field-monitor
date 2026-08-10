@@ -1,5 +1,5 @@
-import { CommandCentre } from "../../components/command-centre";
+import { redirect } from "next/navigation";
 
 export default function CommunicationsPage() {
-  return <CommandCentre view="communications" />;
+  redirect("/campaigns");
 }

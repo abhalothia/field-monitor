@@ -4,6 +4,7 @@ import Link from "next/link";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CommandSearch, CommandSearchItem } from "./command-search";
 import { FarmActivityFilter, FarmOrder, FarmStateFilter, MultiFilter, SortMenu } from "./directory-controls";
+import { mapHref, mapRouteFromSearch, reportedProfileHref, reviewedFarmerProfileHref, type MapFocus, type MapViewKind } from "./route-contracts";
 
 type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "actions" | "settings";
 type Language = "en" | "hi";
@@ -1232,10 +1233,10 @@ function chooseOwnerPulse(candidates: OwnerPulseItem[], memory: OwnerPulseMemory
 function commandSearchItems(state: State): CommandSearchItem[] {
   const all: CommandSearchItem[] = [
     ...(state.trackwick?.farms || []).map((farm) => ({ id: farm.id, kind: "farm" as const, name: farm.place, detail: farm.farmer_name, href: `/farms?reported_farm=${encodeURIComponent(farm.id)}`, keywords: [farm.farmer_name, farm.place] })),
-    ...(state.trackwick?.farmers || []).map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: personName(farmer.name), detail: `${count(farmer.farm_candidates)} reported registrations · ${count(farmer.open_work)} open tasks`, href: `/farmers?person=${encodeURIComponent(farmer.id)}`, keywords: [farmer.name, farmer.tag || ""] })),
-    ...(state.trackwick?.field_workers || []).map((worker) => ({ id: worker.id, kind: "field_worker" as const, name: worker.name, detail: `${count(worker.reported_farmer_reach)} farmers assigned · ${count(worker.open_work)} open tasks`, href: `/farmers?worker=${encodeURIComponent(worker.id)}`, keywords: ["worker", "po", "field team"] })),
-    ...state.canonicalFarmers.map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: farmer.name, detail: `${count(farmer.assignment_count)} farms`, href: `/farmers?person=${encodeURIComponent(farmer.id)}`, keywords: ["reviewed", "farmer"] })),
-    ...(state.trackwick?.map?.places || []).map((place) => ({ id: place.id, kind: "place" as const, name: place.place, detail: `${count(place.metrics.reported_farm_count)} reported farms · ${count(place.metrics.visit_count)} visits`, href: `/map?query=${encodeURIComponent(place.place)}`, keywords: ["village", "place", place.place] })),
+    ...(state.trackwick?.farmers || []).map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: personName(farmer.name), detail: `${count(farmer.farm_candidates)} reported registrations · ${count(farmer.open_work)} open tasks`, href: reportedProfileHref("farmer", farmer.id), keywords: [farmer.name, farmer.tag || ""] })),
+    ...(state.trackwick?.field_workers || []).map((worker) => ({ id: worker.id, kind: "field_worker" as const, name: worker.name, detail: `${count(worker.reported_farmer_reach)} farmers assigned · ${count(worker.open_work)} open tasks`, href: reportedProfileHref("field_worker", worker.id), keywords: ["worker", "po", "field team"] })),
+    ...state.canonicalFarmers.map((farmer) => ({ id: farmer.id, kind: "farmer" as const, name: farmer.name, detail: `${count(farmer.assignment_count)} farms`, href: reviewedFarmerProfileHref(farmer.id), keywords: ["reviewed", "farmer"] })),
+    ...(state.trackwick?.map?.places || []).map((place) => ({ id: place.id, kind: "place" as const, name: place.place, detail: `${count(place.metrics.reported_farm_count)} reported farms · ${count(place.metrics.visit_count)} visits`, href: mapHref({ query: place.place, view: "all", days: "30", show: ["all"], date: "", lens: "disease" }), keywords: ["village", "place", place.place] })),
   ];
   const seen = new Set<string>();
   return all.filter((item) => {
@@ -1370,7 +1371,7 @@ function HomeUnavailableState({ retry }: { retry: () => void }) {
 
 type MapMode = "disease" | "active" | "compliance";
 
-function OperatingMap({ points, mode = "disease", preview = false, selectedPoint, onSelect, emptyState, clearFilters }: { points: MapPoint[]; mode?: MapMode; preview?: boolean; selectedPoint?: MapPoint | null; onSelect?: (point: MapPoint | null) => void; emptyState?: { title: string; detail: string }; clearFilters?: () => void }) {
+function OperatingMap({ points, mode = "disease", preview = false, selectedPoint, onSelect, onModeChange, emptyState, clearFilters }: { points: MapPoint[]; mode?: MapMode; preview?: boolean; selectedPoint?: MapPoint | null; onSelect?: (point: MapPoint | null) => void; onModeChange?: (mode: MapMode) => void; emptyState?: { title: string; detail: string }; clearFilters?: () => void }) {
   const mapElement = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<import("leaflet").Map | null>(null);
   const markerLayerRef = useRef<import("leaflet").LayerGroup | null>(null);
@@ -1508,13 +1509,13 @@ function OperatingMap({ points, mode = "disease", preview = false, selectedPoint
     <div className="leaflet-map" ref={mapElement} aria-hidden={mapHealth !== "ready"} />
     {mapHealth !== "ready" && modePoints.length ? <CachedMapFallback points={modePoints} mode={mode} onSelect={select} /> : null}
     <div className="map-area-label"><strong>{area}</strong><span className="map-gesture-copy">Drag · scroll to zoom</span><span className="map-touch-copy">Drag · pinch to zoom</span></div>
-    {!preview ? <><MapModeSwitcher mode={mode} /><MapLegend mode={mode} />{!modePoints.length ? <div className="map-mode-empty">No {mapModeNoun(mode)} in this filtered view.</div> : null}</> : null}
+    {!preview ? <><MapModeSwitcher mode={mode} onChange={onModeChange} /><MapLegend mode={mode} />{!modePoints.length ? <div className="map-mode-empty">No {mapModeNoun(mode)} in this filtered view.</div> : null}</> : null}
     {preview && active ? <MapGlance point={active} close={() => select(null)} /> : null}
   </div>;
 }
 
-function MapModeSwitcher({ mode }: { mode: MapMode }) {
-  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "active", "compliance"] as const).map((item) => <Link key={item} href={`/map?lens=${item}`} className={mode === item ? "active" : undefined} aria-current={mode === item ? "page" : undefined}>{item === "disease" ? "Disease" : item === "active" ? "Active" : "Compliance"}</Link>)}</div></nav>;
+function MapModeSwitcher({ mode, onChange }: { mode: MapMode; onChange?: (mode: MapMode) => void }) {
+  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "active", "compliance"] as const).map((item) => <button type="button" key={item} onClick={() => onChange?.(item)} className={mode === item ? "active" : undefined} aria-pressed={mode === item}>{item === "disease" ? "Disease" : item === "active" ? "Active" : "Compliance"}</button>)}</div></nav>;
 }
 
 function MapLegend({ mode }: { mode: MapMode }) {
@@ -1560,22 +1561,14 @@ function CachedMapFallback({ points, mode, onSelect }: { points: MapPoint[]; mod
 }
 
 function MapView({ state }: { state: State }) {
-  const mapQuery = () => typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
-  const [query, setQuery] = useState(() => mapQuery().get("query") || "");
-  const [kind, setKind] = useState<"all" | MapSubjectKind>(() => {
-    const value = mapQuery().get("view");
-    return value === "reported_farm" || value === "farmer" || value === "field_worker" ? value : "all";
-  });
-  const [days, setDays] = useState<"all" | "7" | "30">("30");
-  const [focus, setFocus] = useState<Array<"all" | "disease" | "no_disease" | "visited_l7d" | "recent_checked" | "open_tasks">>(() => {
-    const value = mapQuery().get("show");
-    return value === "disease" || value === "no_disease" || value === "visited_l7d" || value === "recent_checked" || value === "open_tasks" ? [value] : ["all"];
-  });
-  const [exactDate, setExactDate] = useState(() => mapQuery().get("date") || "");
-  const mode: MapMode = (() => {
-    const value = mapQuery().get("lens");
-    return value === "active" || value === "compliance" ? value : "disease";
-  })();
+  const initialRoute = () => mapRouteFromSearch(typeof window === "undefined" ? "" : window.location.search);
+  const [query, setQuery] = useState(() => initialRoute().query);
+  const [kind, setKind] = useState<MapViewKind>(() => initialRoute().view);
+  const [days, setDays] = useState<"all" | "7" | "30">(() => initialRoute().days);
+  const [focus, setFocus] = useState<MapFocus[]>(() => initialRoute().show);
+  const [exactDate, setExactDate] = useState(() => initialRoute().date);
+  const [mode, setMode] = useState<MapMode>(() => initialRoute().lens);
+  const syncFromHistory = useRef(true);
   const [selected, setSelected] = useState<MapPoint | null>(null);
   const allPoints = state.trackwick?.map?.points || [];
   const mapIsPreparing = state.loading && !allPoints.length;
@@ -1601,8 +1594,23 @@ function MapView({ state }: { state: State }) {
   const viewLabel = kind === "reported_farm" ? "farm" : kind === "field_worker" ? "worker" : kind === "farmer" ? "farmer" : "field";
   const diseaseCount = points.filter((point) => point.has_disease).length;
   const openTaskCount = points.filter((point) => point.subject.open_work > 0).length;
-  const clearFilters = () => { setQuery(""); setKind("all"); setDays("all"); setFocus(["all"]); setExactDate(""); };
-  const hasActiveFilters = Boolean(query.trim()) || kind !== "all" || days !== "all" || Boolean(exactDate) || !focus.includes("all");
+  useEffect(() => {
+    const readRoute = () => {
+      const next = initialRoute();
+      syncFromHistory.current = true;
+      setQuery(next.query); setKind(next.view); setDays(next.days); setFocus(next.show); setExactDate(next.date); setMode(next.lens);
+    };
+    readRoute();
+    window.addEventListener("popstate", readRoute);
+    return () => window.removeEventListener("popstate", readRoute);
+  }, []);
+  useEffect(() => {
+    if (syncFromHistory.current) { syncFromHistory.current = false; return; }
+    const href = mapHref({ query, view: kind, days, show: focus, date: exactDate, lens: mode });
+    if (`${window.location.pathname}${window.location.search}` !== href) window.history.replaceState({}, "", href);
+  }, [days, exactDate, focus, kind, mode, query]);
+  const clearFilters = () => { setQuery(""); setKind("all"); setDays("30"); setFocus(["all"]); setExactDate(""); setMode("disease"); };
+  const hasActiveFilters = Boolean(query.trim()) || kind !== "all" || days !== "30" || Boolean(exactDate) || !focus.includes("all") || mode !== "disease";
   return <section className={`map-workspace ${selected ? "map-workspace-selected" : ""}`}>
     <div className="map-controls" aria-label="Map filters">
       <label>Find<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Farmer, farm, village" /></label>
@@ -1612,7 +1620,7 @@ function MapView({ state }: { state: State }) {
       <p className="map-summary" aria-live="polite"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong>{diseaseCount || openTaskCount ? <span>{[diseaseCount ? `${count(diseaseCount)} disease-marked ${diseaseCount === 1 ? "location" : "locations"}` : null, openTaskCount ? `${count(openTaskCount)} ${openTaskCount === 1 ? "location" : "locations"} with open tasks` : null].filter(Boolean).join(" · ")}</span> : <span>No reported disease or open tasks</span>}</p>
     </div>
     {exactDate ? <p className="map-date-filter">Showing activity recorded on {new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${exactDate}T12:00:00+05:30`))}<button type="button" onClick={() => setExactDate("")}>Clear day</button></p> : null}
-    <div className="map-content"><div className="map-canvas">{mapIsPreparing ? <MapLoadingState label="Loading map" /> : <OperatingMap points={points} mode={mode} selectedPoint={selected} onSelect={setSelected} clearFilters={allPoints.length && hasActiveFilters ? clearFilters : undefined} emptyState={allPoints.length ? { title: "No locations match this view", detail: "Try a broader activity window, another record type, or clear the map filters." } : { title: "No saved location activity yet", detail: "Location activity will appear here after a field visit is recorded." }} />}</div></div>
+    <div className="map-content"><div className="map-canvas">{mapIsPreparing ? <MapLoadingState label="Loading map" /> : <OperatingMap points={points} mode={mode} selectedPoint={selected} onSelect={setSelected} onModeChange={setMode} clearFilters={allPoints.length && hasActiveFilters ? clearFilters : undefined} emptyState={allPoints.length ? { title: "No locations match this view", detail: "Try a broader activity window, another record type, or clear the map filters." } : { title: "No saved location activity yet", detail: "Location activity will appear here after a field visit is recorded." }} />}</div></div>
     {selected ? <MapInspector point={selected} state={state} viewKind={kind} close={() => setSelected(null)} /> : null}
   </section>;
 }
@@ -2370,7 +2378,8 @@ function FarmersView({ farmers, readiness, trackwick, canOpenProfiles, accessRes
     const workerId = params.get("worker");
     if (!farmerId && !workerId) return;
     mapProfileRequested.current = true;
-    void openProfile(farmerId || workerId!, farmerId ? "farmer" : "field_worker", "reported", "map-profile-link");
+    const recordState = params.get("record") === "reviewed" ? "reviewed" : "reported";
+    void openProfile(farmerId || workerId!, farmerId ? "farmer" : "field_worker", recordState, "map-profile-link");
   }, [canOpenProfiles, openProfile]);
   if (selection) return <ProfileReading selection={selection} close={closeProfile} />;
   const farmerCount = farmers.length + sourceFarmers.length;

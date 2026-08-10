@@ -3,6 +3,7 @@
 import { Command } from "cmdk";
 import Fuse from "fuse.js";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { mapHref } from "./route-contracts";
 
 /** A safe, already-cached operating record that can be opened from Command–K. */
 export type CommandSearchItem = {
@@ -30,9 +31,9 @@ const DESTINATIONS: CommandDestination[] = [
   { id: "go:farmers", group: "Go", kind: "Page", name: "Farmers", detail: "People in the field network", href: "/farmers", keywords: ["farmers", "workers", "people"] },
   { id: "go:insights", group: "Go", kind: "Page", name: "Insights", detail: "Coverage, PO rhythm, and data truth", href: "/insights", keywords: ["insights", "metrics", "po", "queue"] },
   { id: "go:campaigns", group: "Go", kind: "Page", name: "Campaigns", detail: "Prepared field audiences", href: "/campaigns", keywords: ["campaigns", "communications", "outreach"] },
-  { id: "explore:disease", group: "Explore", kind: "Filter", name: "Disease-reported field activity", detail: "Open the disease lens", href: "/map?lens=disease&show=disease", keywords: ["disease", "pest", "issue", "signal"] },
-  { id: "explore:clear", group: "Explore", kind: "Filter", name: "No-disease field checks", detail: "Open clear field observations", href: "/map?lens=disease&show=no_disease", keywords: ["no disease", "clear", "healthy", "checked"] },
-  { id: "explore:visits", group: "Explore", kind: "Filter", name: "Farmer visits in the last 7 days", detail: "Open recent visit activity", href: "/map?show=visited_l7d&view=farmer", keywords: ["visits", "visited", "recent", "l7d"] },
+  { id: "explore:disease", group: "Explore", kind: "Filter", name: "Disease-reported field activity", detail: "Open the disease lens", href: mapHref({ query: "", view: "all", days: "30", show: ["disease"], date: "", lens: "disease" }), keywords: ["disease", "pest", "issue", "signal"] },
+  { id: "explore:clear", group: "Explore", kind: "Filter", name: "No-disease field checks", detail: "Open clear field observations", href: mapHref({ query: "", view: "all", days: "30", show: ["no_disease"], date: "", lens: "disease" }), keywords: ["no disease", "clear", "healthy", "checked"] },
+  { id: "explore:visits", group: "Explore", kind: "Filter", name: "Farmer visits in the last 7 days", detail: "Open recent visit activity", href: mapHref({ query: "", view: "farmer", days: "30", show: ["visited_l7d"], date: "", lens: "disease" }), keywords: ["visits", "visited", "recent", "l7d"] },
   { id: "explore:open-work", group: "Explore", kind: "Filter", name: "Source tasks still open", detail: "Pending or in-progress source status", href: "/farms?activity=open_tasks", keywords: ["open work", "open tasks", "queue", "pending"] },
   { id: "explore:signal-quality", group: "Explore", kind: "Filter", name: "Signal quality and severity", detail: "Inspect what can be risk-ranked", href: "/insights", keywords: ["severity", "quality", "unknown", "signal"] },
 ];
@@ -80,7 +81,7 @@ function directFieldCommand(query: string, items: CommandSearchItem[]): CommandD
   const text = query.toLocaleLowerCase();
   const place = items.find((item) => item.kind === "place" && text.includes(item.name.toLocaleLowerCase()));
   if (!place) return [];
-  if (/disease|pest|issue|signal/.test(text)) return [{ id: `direct:disease:${place.id}`, group: "Explore", kind: "Filter", name: `Disease activity in ${place.name}`, detail: "Open the disease lens at this place", href: `/map?lens=disease&show=disease&query=${encodeURIComponent(place.name)}`, keywords: [] }];
-  if (/visit|visited|recent|l7d/.test(text)) return [{ id: `direct:visit:${place.id}`, group: "Explore", kind: "Filter", name: `Recent visits in ${place.name}`, detail: "Open farmer visit activity at this place", href: `/map?show=visited_l7d&view=farmer&query=${encodeURIComponent(place.name)}`, keywords: [] }];
-  return [{ id: `direct:place:${place.id}`, group: "Find", kind: "Place", name: `Open ${place.name} on the field map`, detail: "Filter the map to this place", href: `/map?query=${encodeURIComponent(place.name)}`, keywords: [] }];
+  if (/disease|pest|issue|signal/.test(text)) return [{ id: `direct:disease:${place.id}`, group: "Explore", kind: "Filter", name: `Disease activity in ${place.name}`, detail: "Open the disease lens at this place", href: mapHref({ query: place.name, view: "all", days: "30", show: ["disease"], date: "", lens: "disease" }), keywords: [] }];
+  if (/visit|visited|recent|l7d/.test(text)) return [{ id: `direct:visit:${place.id}`, group: "Explore", kind: "Filter", name: `Recent visits in ${place.name}`, detail: "Open farmer visit activity at this place", href: mapHref({ query: place.name, view: "farmer", days: "30", show: ["visited_l7d"], date: "", lens: "disease" }), keywords: [] }];
+  return [{ id: `direct:place:${place.id}`, group: "Find", kind: "Place", name: `Open ${place.name} on the field map`, detail: "Filter the map to this place", href: mapHref({ query: place.name, view: "all", days: "30", show: ["all"], date: "", lens: "disease" }), keywords: [] }];
 }
