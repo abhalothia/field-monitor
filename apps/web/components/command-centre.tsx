@@ -234,7 +234,9 @@ type PoRhythm = {
   };
   limitations: string[];
 };
-type OwnerPulseItem = { id: string; eyebrow: string; headline: string; detail?: string; href: string; tone: "risk" | "coverage" | "signal" | "truth" | "freshness" | "proof" };
+type OwnerPulseTone = "risk" | "coverage" | "signal" | "truth" | "freshness" | "proof";
+type OwnerPulseItem = { id: string; category: string; eyebrow: string; headline: string; detail?: string; href: string; tone: OwnerPulseTone; score: number; revision: string };
+type OwnerPulseMemory = Record<string, { opened_at?: number; revision?: string }>;
 type DailyBriefReading = { summary: string; attention: string; model: string };
 type FarmerCommunicationCohort = {
   key: "all_reported_farmers" | "disease_reported" | "missing_transplant_date" | "no_reported_visit" | "first_spray" | "second_spray" | "second_spray_vayego";
@@ -575,6 +577,7 @@ const FIELD_WEATHER_CACHE_PREFIX = "agro-ceo-field-weather-v1:";
 const FIELD_WEATHER_CACHE_TTL_MS = 60 * 60_000;
 const DIRECTORY_CACHE_PREFIX = "agro-ceo-farm-directory-v1:";
 const PROFILE_CACHE_PREFIX = "agro-ceo-profile-v1:";
+const OWNER_PULSE_MEMORY_KEY = "agro-ceo-owner-pulse-v1";
 
 function readSessionCache<T>(key: string): T | null {
   try {
@@ -591,7 +594,7 @@ function clearPrivateBrowserCache() {
   try {
     for (let index = window.sessionStorage.length - 1; index >= 0; index -= 1) {
       const key = window.sessionStorage.key(index);
-      if (key === OPERATING_CACHE_KEY || key?.startsWith(DIRECTORY_CACHE_PREFIX) || key?.startsWith(PROFILE_CACHE_PREFIX)) {
+      if (key === OPERATING_CACHE_KEY || key === OWNER_PULSE_MEMORY_KEY || key?.startsWith(DIRECTORY_CACHE_PREFIX) || key?.startsWith(PROFILE_CACHE_PREFIX)) {
         window.sessionStorage.removeItem(key);
       }
     }
@@ -1145,36 +1148,88 @@ function weatherLabel(code: number) {
 }
 
 function OwnerPulse({ state }: { state: State }) {
-  const items = useMemo(() => ownerPulseItems(state), [state]);
+  const [memory, setMemory] = useState<OwnerPulseMemory>({});
+  const [hour, setHour] = useState(() => Math.floor(Date.now() / 3_600_000));
+  const candidates = useMemo(() => ownerPulseCandidates(state), [state]);
+  const items = useMemo(() => chooseOwnerPulse(candidates, memory), [candidates, memory, hour]);
+  const playlist = useMemo(() => items.length === 3 && items[0].score >= 80 ? [0, 1, 0, 2] : items.map((_, index) => index), [items]);
   const [active, setActive] = useState(0);
+  useEffect(() => { setMemory(readSessionCache<OwnerPulseMemory>(OWNER_PULSE_MEMORY_KEY) || {}); }, []);
+  useEffect(() => {
+    const updateHour = () => setHour(Math.floor(Date.now() / 3_600_000));
+    const hourly = window.setInterval(updateHour, 60_000);
+    return () => window.clearInterval(hourly);
+  }, []);
   useEffect(() => {
     setActive(0);
-  }, [items.map((item) => item.id).join(":")]);
+  }, [items.map((item) => `${item.id}:${item.revision}`).join(":")]);
   useEffect(() => {
-    if (items.length < 2) return;
-    const rotation = window.setInterval(() => setActive((current) => (current + 1) % items.length), 9_000);
+    if (playlist.length < 2) return;
+    const rotation = window.setInterval(() => setActive((current) => (current + 1) % playlist.length), 9_000);
     return () => window.clearInterval(rotation);
-  }, [items.length]);
+  }, [playlist.length]);
   if (!state.session?.authenticated || !items.length) return null;
-  const item = items[active % items.length];
-  return <aside className={`owner-pulse ${item.tone}`} aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">◈</span><p>{item.eyebrow}</p><Link href={item.href} aria-live="polite"><strong>{item.headline}</strong>{item.detail ? <span>{item.detail}</span> : null}</Link><div className="owner-pulse-steps" aria-label={`${active + 1} of ${items.length} salient updates`}>{items.map((pulse, index) => <i key={pulse.id} className={index === active ? "active" : ""} />)}</div></aside>;
+  const itemIndex = playlist[active % playlist.length];
+  const item = items[itemIndex];
+  const opened = () => {
+    const next = { ...memory, [item.id]: { opened_at: Date.now(), revision: item.revision } };
+    setMemory(next);
+    writeSessionCache(OWNER_PULSE_MEMORY_KEY, next);
+  };
+  return <aside className={`owner-pulse ${item.tone}`} aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">◈</span><p>{item.eyebrow}</p><Link href={item.href} onClick={opened} aria-live="polite"><strong>{item.headline}</strong>{item.detail ? <span>{item.detail}</span> : null}</Link><div className="owner-pulse-steps" aria-label={`${itemIndex + 1} of ${items.length} salient updates`}>{items.map((pulse, index) => <i key={pulse.id} className={index === itemIndex ? "active" : ""} />)}</div></aside>;
 }
 
-function ownerPulseItems(state: State): OwnerPulseItem[] {
-  const candidates: Array<OwnerPulseItem & { priority: number }> = [];
+function ownerPulseCandidates(state: State): OwnerPulseItem[] {
+  const candidates: OwnerPulseItem[] = [];
+  const add = (item: Omit<OwnerPulseItem, "revision">) => candidates.push({ ...item, revision: `${item.score}:${item.headline}:${item.detail || ""}` });
   const priorityDecision = state.portfolio?.risk_action_ledger.items.find((item) => item.severity === "critical" || item.severity === "high");
-  if (priorityDecision) candidates.push({ id: `decision:${priorityDecision.entity.type}:${priorityDecision.entity.id}`, eyebrow: "Owner decision", headline: priorityDecision.title, detail: "Canonical action needs a decision", href: "/actions", tone: "risk", priority: 100 });
+  if (priorityDecision) add({ id: `decision:${priorityDecision.entity.type}:${priorityDecision.entity.id}`, category: "decision", eyebrow: "Owner decision", headline: priorityDecision.title, detail: "Canonical action needs a decision", href: "/actions", tone: "risk", score: priorityDecision.severity === "critical" ? 100 : 94 });
   const reach = state.trackwickMetrics?.coverage;
-  if (reach?.overdue) candidates.push({ id: "coverage:overdue", eyebrow: "Coverage", headline: `${count(reach.overdue)} farmers missed the 14-day visit window`, detail: `${count(reach.recent)} of ${count(reach.taken_kit)} recently reached`, href: "/map?show=visited_l7d", tone: "coverage", priority: 90 });
+  if (reach?.overdue) add({ id: "coverage:overdue", category: "coverage", eyebrow: "Coverage", headline: `${count(reach.overdue)} farmers missed the 14-day visit window`, detail: `${count(reach.recent)} of ${count(reach.taken_kit)} recently reached`, href: "/map?show=visited_l7d", tone: "coverage", score: 80 + Math.min(10, Math.round(reach.overdue / Math.max(1, reach.taken_kit) * 10)) });
+  if (reach?.never_visited) add({ id: "coverage:never-visited", category: "coverage", eyebrow: "Coverage gap", headline: `${count(reach.never_visited)} eligible farmers have never been visited`, detail: "First contact is distinct from overdue follow-up", href: "/map?show=unvisited", tone: "coverage", score: 84 });
   const queue = state.poRhythm?.queue;
   const agedWork = queue ? queue.aging.eight_to_thirty_days + queue.aging.over_thirty_days : 0;
-  if (agedWork) candidates.push({ id: "queue:aged", eyebrow: "Queue truth", headline: `${count(agedWork)} source tasks are open for more than 7 days`, detail: queue?.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} have a follow-up date` : "None have a follow-up date", href: "/farms?activity=open_tasks", tone: "truth", priority: 80 });
-  const leadSignal = state.trackwickMetrics?.issues.by_issue[0];
-  if (leadSignal) candidates.push({ id: `signal:${leadSignal.issue_code}`, eyebrow: "Field signal · L7", headline: `${count(leadSignal.count)} ${leadSignal.issue_code.replaceAll("_", " ")} observations`, detail: "Observation count—not prevalence or diagnosis", href: "/actions", tone: "signal", priority: 70 });
+  if (agedWork) add({ id: "queue:aged", category: "queue", eyebrow: "Queue truth", headline: `${count(agedWork)} source tasks are open for more than 7 days`, detail: queue?.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} have a follow-up date` : "None have a follow-up date", href: "/farms?activity=open_tasks", tone: "truth", score: queue?.aging.over_thirty_days ? 86 : 78 });
+  const issues = state.trackwickMetrics?.issues;
+  const severeIssue = issues?.by_issue.find((issue) => issue.highest_severity === "critical" || issue.highest_severity === "high");
+  if (severeIssue) add({ id: `signal:severity:${severeIssue.issue_code}`, category: "signal", eyebrow: "Field alert", headline: `${severeIssue.issue_code.replaceAll("_", " ")} has ${severeIssue.highest_severity} reported severity`, detail: `${count(severeIssue.count)} observations in the latest ${issues?.window_days || 7} days`, href: "/actions", tone: "risk", score: severeIssue.highest_severity === "critical" ? 92 : 87 });
+  const leadSignal = issues?.by_issue[0];
+  if (leadSignal) add({ id: `signal:lead:${leadSignal.issue_code}`, category: "signal", eyebrow: `Field signal · L${issues?.window_days || 7}`, headline: `${count(leadSignal.count)} ${leadSignal.issue_code.replaceAll("_", " ")} observations`, detail: "Observation count—not prevalence or diagnosis", href: "/actions", tone: "signal", score: 76 });
+  if (issues?.observation_count && issues.by_issue.length && issues.by_issue.every((issue) => issue.highest_severity === "unknown")) add({ id: "signal:quality", category: "quality", eyebrow: "Signal quality", headline: "Field issue severity is not being captured", detail: `${count(issues.observation_count)} observations cannot yet be risk-ranked`, href: "/insights", tone: "freshness", score: 74 });
+  const rhythm = state.poRhythm;
+  const workersWithVisits = rhythm?.workers.filter((worker) => worker.reported_visits > 0) || [];
+  const workersWithoutSpan = workersWithVisits.filter((worker) => worker.field_span_days === 0).length;
+  if (workersWithVisits.length && workersWithoutSpan / workersWithVisits.length >= .5) add({ id: "po:rhythm-quality", category: "quality", eyebrow: "PO data quality", headline: `Field span is missing for ${count(workersWithoutSpan)} active POs`, detail: "Capacity planning needs reported attendance duration", href: "/insights", tone: "freshness", score: 68 });
   const freshness = state.trackwickMetrics?.freshness;
-  if (freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined && freshness.age_hours >= 24) candidates.push({ id: "source:freshness", eyebrow: "Data freshness", headline: `Field source is ${Math.round(freshness.age_hours)} hours behind`, detail: "Use the latest reported field day, not live assumptions", href: "/insights", tone: "freshness", priority: 60 });
-  if (state.trackwickMetrics?.outcomes?.purchase_share?.availability === "not_connected") candidates.push({ id: "outcome:purchase", eyebrow: "Business proof", headline: "Purchase capture is not linked yet", detail: "Activity cannot be called commercial value yet", href: "/insights", tone: "proof", priority: 50 });
-  return candidates.sort((left, right) => right.priority - left.priority).slice(0, 3);
+  if (freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined && freshness.age_hours >= 24) add({ id: "source:freshness", category: "quality", eyebrow: "Data freshness", headline: `Field source is ${Math.round(freshness.age_hours)} hours behind`, detail: "Use the latest reported field day, not live assumptions", href: "/insights", tone: "freshness", score: 64 });
+  const hasSourceActivity = Boolean(state.trackwick?.counts.reported_visits || state.trackwick?.counts.reported_signals);
+  const hasReviewedScope = Boolean(state.portfolio?.scope.active_farms.count || state.portfolio?.scope.active_allocations.count);
+  if (hasSourceActivity && !hasReviewedScope) add({ id: "proof:reviewed-scope", category: "proof", eyebrow: "Business proof", headline: "Field activity is not linked to reviewed operating scope", detail: "Source records cannot yet prove farm-level programme value", href: "/insights", tone: "proof", score: 75 });
+  else if (state.trackwickMetrics?.outcomes?.purchase_share?.availability === "not_connected") add({ id: "proof:purchase", category: "proof", eyebrow: "Business proof", headline: "Purchase capture is not linked yet", detail: "Activity cannot be called commercial value yet", href: "/insights", tone: "proof", score: 62 });
+  return candidates;
+}
+
+function chooseOwnerPulse(candidates: OwnerPulseItem[], memory: OwnerPulseMemory): OwnerPulseItem[] {
+  const now = Date.now();
+  const ranked = [...candidates].map((item) => {
+    const opened = memory[item.id];
+    const recentlyOpened = opened?.revision === item.revision && opened.opened_at && now - opened.opened_at < 60 * 60_000;
+    return { ...item, score: item.score - (recentlyOpened ? 18 : 0) };
+  }).sort((left, right) => right.score - left.score || left.id.localeCompare(right.id));
+  const selected: OwnerPulseItem[] = [];
+  const usedCategories = new Set<string>();
+  for (const item of ranked) {
+    if (usedCategories.has(item.category)) continue;
+    selected.push(item);
+    usedCategories.add(item.category);
+    if (selected.length === 3) return selected;
+  }
+  for (const item of ranked) {
+    if (selected.some((selectedItem) => selectedItem.id === item.id)) continue;
+    selected.push(item);
+    if (selected.length === 3) break;
+  }
+  return selected;
 }
 
 function commandSearchItems(state: State): CommandSearchItem[] {
