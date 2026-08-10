@@ -246,6 +246,21 @@ type PoRhythm = {
   };
   limitations: string[];
 };
+type FarmerCoverage = {
+  source: string;
+  window: { days: number; as_of: string; cutoff: string };
+  summary: {
+    eligible_farmers: number;
+    recently_visited: number;
+    overdue_after_visit: number;
+    never_visited: number;
+    linked_farmer_count: number;
+    unmatched_eligible_count: number;
+  };
+  items: Array<{ id: string; name: string; coverage_state: "recently_visited" | "overdue_after_visit" | "never_visited"; last_valid_visit_at: string | null }>;
+  truncated: boolean;
+  limitations: string[];
+};
 type OwnerPulseTone = "risk" | "coverage" | "signal" | "truth" | "freshness" | "proof";
 type OwnerPulseItem = { id: string; category: string; eyebrow: string; headline: string; detail?: string; href: string; tone: OwnerPulseTone; score: number; revision: string };
 type OwnerPulseMemory = Record<string, { opened_at?: number; revision?: string }>;
@@ -554,6 +569,7 @@ type State = {
   trackwick: TrackwickBoard | null;
   trackwickMetrics: TrackwickMetrics | null;
   poRhythm: PoRhythm | null;
+  farmerCoverage: FarmerCoverage | null;
   agents: AgentBoard | null;
   canonicalFarmers: ReviewedFarmerCard[];
   procurementHistory: ProcurementHistory | null;
@@ -574,6 +590,7 @@ const EMPTY_STATE: State = {
   trackwick: null,
   trackwickMetrics: null,
   poRhythm: null,
+  farmerCoverage: null,
   agents: null,
   canonicalFarmers: [],
   procurementHistory: null,
@@ -871,6 +888,7 @@ export function CommandCentre({ view }: { view: View }) {
           readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
           readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
           readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
+          readJson<FarmerCoverage>("/api/v1/trackwick/farmer-coverage").then(({ value }) => value),
           readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
           readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
         ])
@@ -887,8 +905,9 @@ export function CommandCentre({ view }: { view: View }) {
       trackwick: hasPrivateAccess ? (privateResults[0]?.status === "fulfilled" ? privateResults[0].value : current.trackwick) : null,
       trackwickMetrics: hasPrivateAccess ? (privateResults[1]?.status === "fulfilled" ? privateResults[1].value : current.trackwickMetrics) : null,
       poRhythm: hasPrivateAccess ? (privateResults[2]?.status === "fulfilled" ? privateResults[2].value : current.poRhythm) : null,
-      agents: hasPrivateAccess ? (privateResults[4]?.status === "fulfilled" ? privateResults[4].value : current.agents) : null,
-      canonicalFarmers: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.canonicalFarmers) : [],
+      farmerCoverage: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.farmerCoverage) : null,
+      agents: hasPrivateAccess ? (privateResults[5]?.status === "fulfilled" ? privateResults[5].value : current.agents) : null,
+      canonicalFarmers: hasPrivateAccess ? (privateResults[4]?.status === "fulfilled" ? privateResults[4].value : current.canonicalFarmers) : [],
       procurementHistory: results[6].status === "fulfilled" ? results[6].value.value : current.procurementHistory,
       loading: false,
       needsLaunchLogin: !session?.authenticated && !currentRecordExists,
@@ -1065,11 +1084,11 @@ export function CommandCentre({ view }: { view: View }) {
       {state.error && view !== "home" ? <div className="honest-notice honest-notice-action" role="status"><span>{state.error}</span><button type="button" onClick={() => void load(true)}>Try again</button></div> : state.stale ? <div className="honest-notice honest-notice-stale honest-notice-action" role="status"><span>Showing your last saved view while we reconnect.</span><button type="button" onClick={() => void load(true)}>Refresh</button></div> : null}
       {view === "home" ? <HomeView t={t} state={state} retry={() => void load(true)} reading={dailyBriefReading} /> : null}
       {view === "map" ? <MapView state={state} /> : null}
-      {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} rhythm={state.poRhythm} portfolio={state.portfolio} loading={state.loading} /> : null}
+      {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} rhythm={state.poRhythm} coverage={state.farmerCoverage} portfolio={state.portfolio} loading={state.loading} /> : null}
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
-      {view === "actions" ? <OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} /> : null}
+      {view === "actions" ? <OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /> : null}
       {view === "settings" ? <SettingsView state={state} managerBusy={managerBusy} logout={endManagerSession} /> : null}
       <nav className="mobile-nav" aria-label="Primary views">
         {NAV.filter((item) => item.view !== "settings").map((item) => <Link key={item.view} href={item.href} aria-current={item.view === view ? "page" : undefined} className={item.view === view ? "active" : ""}>{t[item.view]}</Link>)}
@@ -1295,7 +1314,7 @@ function HomeView({ t, state, retry, reading }: { t: Translation; state: State; 
   </section>;
 }
 
-function InsightsView({ board, metrics, rhythm, portfolio, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; rhythm: PoRhythm | null; portfolio: Portfolio | null; loading: boolean }) {
+function InsightsView({ board, metrics, rhythm, coverage, portfolio, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; rhythm: PoRhythm | null; coverage: FarmerCoverage | null; portfolio: Portfolio | null; loading: boolean }) {
   const places = [...(board?.map?.places || [])]
     .filter((place) => place.metrics.issue_report_count || place.metrics.open_task_count || place.metrics.visit_count)
     .sort((left, right) => right.metrics.issue_report_count - left.metrics.issue_report_count || right.metrics.open_task_count - left.metrics.open_task_count || right.metrics.visit_count - left.metrics.visit_count || left.place.localeCompare(right.place))
@@ -1343,7 +1362,7 @@ function InsightsView({ board, metrics, rhythm, portfolio, loading }: { board: T
       <article className="insight-panel insight-queue-truth"><div className="insight-panel-heading"><div><p className="eyebrow">Queue truth</p><h3>Is open work actually current?</h3></div><Link href="/farms?activity=open_tasks" className="text-link">Inspect work <span aria-hidden="true">→</span></Link></div>{queue ? <><dl className="queue-aging"><div><dt>0–7 days</dt><dd>{count(queue.aging.zero_to_seven_days)}</dd></div><div><dt>8–30 days</dt><dd>{count(queue.aging.eight_to_thirty_days)}</dd></div><div><dt>30+ days</dt><dd>{count(queue.aging.over_thirty_days)}</dd></div></dl><p className="queue-callout">{queue.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} open tasks have a follow-up date.` : "No open tasks have a follow-up date."}</p></> : <p className="insight-empty">Task aging appears after TrackWick work status is published.</p>}<p className="insight-method">This is a source-status queue: pending/in-progress does not prove a task is due, assigned, or capacity demand. Validate lifecycle before using it for resourcing.</p></article>
     </section>
     <section className="insight-layout insight-follow-through">
-      <article className="insight-panel insight-coverage-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage gap</p><h3>Who still needs a visit?</h3></div><Link href={mapHref({ query: "", view: "farmer", days: "30", show: ["visited_l7d"], date: "", lens: "disease" })} className="text-link">Open visits <span aria-hidden="true">→</span></Link></div>{reach?.taken_kit ? <><div className="coverage-strip" aria-label={`${count(recentlyReached)} recently visited, ${count(overdueAfterVisit)} overdue after a prior visit, and ${count(neverVisited)} never visited`}><i className="recent" style={{ flex: recentlyReached }} /><i className="overdue" style={{ flex: overdueAfterVisit }} /><i className="never" style={{ flex: neverVisited }} /></div><dl className="coverage-facts"><div><dt>Recently visited</dt><dd>{count(recentlyReached)}</dd></div><div><dt>Overdue</dt><dd>{count(overdueAfterVisit)}</dd></div><div><dt>Never visited</dt><dd>{count(neverVisited)}</dd></div></dl></> : <p className="insight-empty">Visit coverage appears after eligible farmers and valid visits are published.</p>}<p className="insight-method">Eligible farmers are tracked against a valid visit in the last 14 days.</p></article>
+      <article className="insight-panel insight-coverage-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage gap</p><h3>Who still needs a visit?</h3></div><Link href="/actions" className="text-link">Review linked farmers <span aria-hidden="true">→</span></Link></div>{reach?.taken_kit ? <><div className="coverage-strip" aria-label={`${count(recentlyReached)} recently visited, ${count(overdueAfterVisit)} overdue after a prior visit, and ${count(neverVisited)} never visited`}><i className="recent" style={{ flex: recentlyReached }} /><i className="overdue" style={{ flex: overdueAfterVisit }} /><i className="never" style={{ flex: neverVisited }} /></div><dl className="coverage-facts"><div><dt>Recently visited</dt><dd>{count(recentlyReached)}</dd></div><div><dt>Overdue</dt><dd>{count(overdueAfterVisit)}</dd></div><div><dt>Never visited</dt><dd>{count(neverVisited)}</dd></div></dl></> : <p className="insight-empty">Visit coverage appears after eligible farmers and valid visits are published.</p>}{coverage?.source === "available" ? <p className="insight-method"><strong>{count(coverage.summary.linked_farmer_count)} of {count(coverage.summary.eligible_farmers)}</strong> eligible farmers are exactly linked to the field network; {count(coverage.summary.unmatched_eligible_count)} unmatched code{coverage.summary.unmatched_eligible_count === 1 ? "" : "s"} remain aggregate-only.</p> : null}<p className="insight-method">Eligible farmers are tracked against a valid visit in the last 14 days.</p></article>
     </section>
   </section>;
 }
@@ -2677,10 +2696,11 @@ function AgentsView({ agents, reload }: {
 }
 
 /** A deliberately separate owner queue: canonical work is not source task status. */
-function OperatingWorkView({ portfolio, board, rhythm }: {
+function OperatingWorkView({ portfolio, board, rhythm, coverage }: {
   portfolio: Portfolio | null;
   board: TrackwickBoard | null;
   rhythm: PoRhythm | null;
+  coverage: FarmerCoverage | null;
 }) {
   const work = portfolio?.work;
   const canonicalActions = (portfolio?.risk_action_ledger.items || []).filter((item) => [
@@ -2688,6 +2708,7 @@ function OperatingWorkView({ portfolio, board, rhythm }: {
   ].includes(item.entity.type));
   const sourceQueue = rhythm?.queue;
   const sourceAged = sourceQueue ? sourceQueue.aging.eight_to_thirty_days + sourceQueue.aging.over_thirty_days : 0;
+  const coverageGaps = (coverage?.items || []).filter((item) => item.coverage_state !== "recently_visited");
   return <section className="directory-workspace insights-workspace operating-workspace">
     <header className="insights-heading"><div><p className="eyebrow">Owner queue</p><h1>Accountable work</h1><p>Only canonical work belongs here: every item has a reviewed scope, owner, due date, and audited transition. Source task status stays separate.</p></div></header>
     <section className="owner-control" aria-label="Accountable work summary"><div><p className="eyebrow">Lifecycle</p><h3>Plan → work → submit → accept.</h3><p>{work?.lifecycle.detail || "Canonical work is loading."}</p></div><dl><div><dt>Open</dt><dd>{work ? count(work.open.total_count) : "—"}</dd><span>Planned, active, blocked, submitted, or rework</span></div><div><dt>Overdue</dt><dd>{work ? count(work.overdue.total_count) : "—"}</dd><span>Past its committed due date</span></div><div><dt>Blocked</dt><dd>{work ? count(work.blocked.total_count) : "—"}</dd><span>Needs a decision to restart or cancel</span></div><div><dt>Awaiting acceptance</dt><dd>{work ? count(work.awaiting_review.total_count) : "—"}</dd><span>Submitted work is not finished yet</span></div></dl></section>
@@ -2695,6 +2716,7 @@ function OperatingWorkView({ portfolio, board, rhythm }: {
       <article className="insight-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Next decisions</p><h3>Canonical action ledger</h3></div><span className="count-badge">{count(canonicalActions.length)}</span></div><ActionRows items={canonicalActions} empty="No canonical operating work needs a decision right now." /><p className="insight-method">A source observation, message, or provider status never completes this queue by itself.</p></article>
       <article className="insight-panel insight-queue-truth"><div className="insight-panel-heading"><div><p className="eyebrow">Source reference</p><h3>TrackWick task state</h3></div><Link href="/farms?activity=open_tasks" className="text-link">Inspect source <span aria-hidden="true">→</span></Link></div>{sourceQueue ? <><dl className="queue-aging"><div><dt>Marked open</dt><dd>{count(sourceQueue.open_count)}</dd></div><div><dt>Open 8+ days</dt><dd>{count(sourceAged)}</dd></div><div><dt>Follow-up date</dt><dd>{count(sourceQueue.follow_up_dated_count)}</dd></div></dl><p className="queue-callout">This is reported provider status—not proof of an owner, due commitment, or operational capacity demand.</p></> : <p className="insight-empty">Source task state appears after the field source is available.</p>}<p className="insight-method">Keep source task reporting useful for investigation, but do not use it as the accountable work queue.</p></article>
     </section>
+    {coverage?.source === "available" ? <section className="insight-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Coverage action</p><h3>Linked farmers outside the 14-day visit window</h3></div><span className="count-badge">{count(coverageGaps.length)} of {count(coverage.summary.linked_farmer_count)} linked</span></div>{coverageGaps.length ? <ol className="action-list">{coverageGaps.slice(0, 12).map((farmer) => <li key={farmer.id}><span className={`severity ${farmer.coverage_state === "never_visited" ? "high" : "medium"}`}>{farmer.coverage_state === "never_visited" ? "never" : "overdue"}</span><div><h3>{farmer.name}</h3><p>{farmer.last_valid_visit_at ? `Last valid visit ${dateTime(farmer.last_valid_visit_at)}` : "No valid visit is linked in the published source."}</p></div><Link href={reportedProfileHref("farmer", farmer.id)} className="text-link">Open <span aria-hidden="true">→</span></Link></li>)}</ol> : <p className="insight-empty">Every exactly linked eligible farmer has a valid visit in the current window.</p>}<p className="insight-method">{count(coverage.summary.unmatched_eligible_count)} eligible source code{coverage.summary.unmatched_eligible_count === 1 ? " remains" : "s remain"} aggregate-only until an exact private source link exists.</p></section> : null}
     {board?.inbox.length ? <section className="insight-panel"><div className="insight-panel-heading"><div><p className="eyebrow">Source examples</p><h3>Reported tasks marked open</h3></div><span className="count-badge">{count(board.inbox.length)}</span></div><SourceWorkRows items={board.inbox.slice(0, 12)} /><p className="insight-method">These are safe source references only. Promote work deliberately when a reviewed scope, owner, and commitment exist.</p></section> : null}
   </section>;
 }

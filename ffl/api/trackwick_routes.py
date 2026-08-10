@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from ffl.communications.auth import require_manager, require_operating_read
 from ffl.persistence import repository
-from ffl.services import farmer_communications, trackolap_metrics, trackwick_board, trackwick_ingest
+from ffl.services import farmer_communications, farmer_coverage, trackolap_metrics, trackwick_board, trackwick_ingest
 
 
 router = APIRouter(prefix="/api/v1/trackwick")
@@ -86,6 +86,22 @@ def get_po_rhythm(request: Request, _manager_id: str = Depends(require_operating
     return trackwick_board.po_rhythm_for_source(
         _connection(request), source_key=trackwick_ingest.SOURCE_KEY
     )
+
+
+@router.get("/farmer-coverage")
+def get_farmer_coverage(
+    request: Request,
+    as_of: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=250),
+    _manager_id: str = Depends(require_operating_read),
+) -> dict:
+    """Return exact source-linked farmer coverage; never browser-visible source codes."""
+    try:
+        return farmer_coverage.farmer_coverage_for_source(
+            _connection(request), source_key=trackwick_ingest.SOURCE_KEY, as_of=as_of, limit=limit,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
 
 
 @router.get("/daily-brief-reading")
