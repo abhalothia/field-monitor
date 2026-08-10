@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mapHref, mapRouteFromSearch, reportedProfileHref, reviewedFarmerProfileHref } from "./route-contracts";
+import { farmerHref, farmerRouteFromSearch, mapHref, mapRouteFromSearch, reportedProfileHref, reviewedFarmerProfileHref } from "./route-contracts";
 
 describe("operating route contracts", () => {
   it("reads a shareable multi-filter field route", () => {
@@ -16,5 +16,13 @@ describe("operating route contracts", () => {
   it("keeps reviewed and reported profile routes unambiguous", () => {
     expect(reviewedFarmerProfileHref("farmer-1")).toBe("/farmers?person=farmer-1&record=reviewed");
     expect(reportedProfileHref("field_worker", "worker-1")).toBe("/farmers?worker=worker-1&record=reported");
+  });
+
+  it("reads and writes shareable farmer filters without defaults", () => {
+    expect(farmerRouteFromSearch("?query=Ram&work=open_tasks&recorded=visit,issue&activity=disease_reported,updated_week&order=recently_updated")).toEqual({
+      query: "Ram", work: ["open_tasks"], recorded: ["visit", "issue"], activity: ["disease_reported", "updated_week"], order: "recently_updated",
+    });
+    expect(farmerHref({ query: "Ram", work: ["open_tasks"], recorded: ["all"], activity: ["all"], order: "open_tasks" }))
+      .toBe("/farmers?query=Ram&work=open_tasks");
   });
 });

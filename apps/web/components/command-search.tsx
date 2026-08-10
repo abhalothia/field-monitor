@@ -17,13 +17,31 @@ export type CommandSearchItem = {
 
 type CommandDestination = {
   id: string;
-  group: "Go" | "Explore" | "Find";
+  group: "Recent" | "Go" | "Explore" | "Find";
   kind: string;
   name: string;
   detail: string;
   href: string;
   keywords: string[];
 };
+
+export const COMMAND_RECENTS_KEY = "agro-ceo-command-recents-v1";
+const COMMAND_RECENT_LIMIT = 5;
+
+function readRecents(): CommandDestination[] {
+  try {
+    const raw = window.sessionStorage.getItem(COMMAND_RECENTS_KEY);
+    const value = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(value)) return [];
+    return value.filter((item): item is CommandDestination => Boolean(item && typeof item.id === "string" && typeof item.kind === "string" && typeof item.name === "string" && typeof item.detail === "string" && typeof item.href === "string"))
+      .map((item) => ({ id: item.id, group: "Recent" as const, kind: item.kind, name: item.name, detail: item.detail, href: item.href, keywords: Array.isArray(item.keywords) ? item.keywords.filter((keyword): keyword is string => typeof keyword === "string") : [] }))
+      .slice(0, COMMAND_RECENT_LIMIT);
+  } catch { return []; }
+}
+
+function writeRecents(items: CommandDestination[]) {
+  try { window.sessionStorage.setItem(COMMAND_RECENTS_KEY, JSON.stringify(items.slice(0, COMMAND_RECENT_LIMIT))); } catch { /* recents never block navigation */ }
+}
 
 const DESTINATIONS: CommandDestination[] = [
   { id: "go:today", group: "Go", kind: "Page", name: "Today", detail: "Owner pulse and latest field day", href: "/home", keywords: ["home", "overview", "brief"] },
@@ -45,6 +63,7 @@ export function CommandSearch({ items, close, refresh }: {
   refresh: () => void;
 }) {
   const [query, setQuery] = useState("");
+  const [recents, setRecents] = useState<CommandDestination[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
   const records = useMemo<CommandDestination[]>(() => items.map((item) => ({
     id: `${item.kind}:${item.id}`, group: "Find", kind: item.kind === "field_worker" ? "Field worker" : item.kind,
@@ -57,19 +76,24 @@ export function CommandSearch({ items, close, refresh }: {
   }), [all]);
   const needle = query.trim();
   const results = useMemo(() => {
-    if (!needle) return DESTINATIONS;
+    if (!needle) return [...recents, ...DESTINATIONS].filter((item, index, list) => list.findIndex((candidate) => candidate.href === item.href) === index);
     return directFieldCommand(needle, items).concat(search.search(needle).map((result) => result.item))
       .filter((item, index, list) => list.findIndex((candidate) => candidate.id === item.id) === index)
       .slice(0, 12);
-  }, [items, needle, search]);
-  const groups = useMemo(() => (["Go", "Explore", "Find"] as const).map((group) => ({ group, items: results.filter((item) => item.group === group) })).filter((entry) => entry.items.length), [results]);
-  useEffect(() => { inputRef.current?.focus(); }, []);
-  function move(href: string) { close(); window.location.assign(href); }
+  }, [items, needle, recents, search]);
+  const groups = useMemo(() => (["Recent", "Go", "Explore", "Find"] as const).map((group) => ({ group, items: results.filter((item) => item.group === group) })).filter((entry) => entry.items.length), [results]);
+  useEffect(() => { inputRef.current?.focus(); setRecents(readRecents()); }, []);
+  function move(item: CommandDestination) {
+    const next = [{ ...item, group: "Recent" as const }, ...recents.filter((recent) => recent.href !== item.href)].slice(0, COMMAND_RECENT_LIMIT);
+    writeRecents(next);
+    close();
+    window.location.assign(item.href);
+  }
   return <Command.Dialog open onOpenChange={(open) => { if (!open) close(); }} label="Command centre" className="global-search-backdrop">
     <Command className="global-search" shouldFilter={false} loop>
       <div className="global-search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><Command.Input ref={inputRef} value={query} onValueChange={setQuery} placeholder="Find a farmer, place, or field question…" /></div>
       <Command.List className="global-search-results">
-        {groups.map(({ group, items: groupItems }) => <Command.Group key={group} heading={group}>{groupItems.map((item) => <Command.Item key={item.id} value={item.id} onSelect={() => move(item.href)}><span className="global-search-kind">{item.kind}</span><strong>{item.name}</strong><small>{item.detail}</small></Command.Item>)}</Command.Group>)}
+        {groups.map(({ group, items: groupItems }) => <Command.Group key={group} heading={group}>{groupItems.map((item) => <Command.Item key={item.id} value={item.id} onSelect={() => move(item)}><span className="global-search-kind">{item.kind}</span><strong>{item.name}</strong><small>{item.detail}</small></Command.Item>)}</Command.Group>)}
         {needle && !results.length ? <Command.Empty>No trusted destination matches that yet.</Command.Empty> : null}
       </Command.List>
       <footer><button type="button" onClick={refresh}>Refresh record</button><span>↑↓ move · Enter open · Esc close</span></footer>

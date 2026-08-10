@@ -16,7 +16,27 @@ export type MapRoute = {
   lens: MapLens;
 };
 
+export type FarmerWork = "all" | "open_tasks" | "no_open_tasks";
+export type FarmerRecorded = "all" | "location" | "visit" | "photo" | "issue" | "crop";
+export type FarmerActivity = "all" | "open_tasks" | "disease_reported" | "updated_week" | "updated_month" | "no_recent_update";
+export type FarmerOrder = "open_tasks" | "recently_updated" | "least_updated" | "name";
+export type FarmerRoute = {
+  query: string;
+  work: FarmerWork[];
+  recorded: FarmerRecorded[];
+  activity: FarmerActivity[];
+  order: FarmerOrder;
+};
+
 const MAP_FOCUS: readonly MapFocus[] = ["all", "disease", "no_disease", "visited_l7d", "recent_checked", "open_tasks"];
+const FARMER_WORK: readonly FarmerWork[] = ["all", "open_tasks", "no_open_tasks"];
+const FARMER_RECORDED: readonly FarmerRecorded[] = ["all", "location", "visit", "photo", "issue", "crop"];
+const FARMER_ACTIVITY: readonly FarmerActivity[] = ["all", "open_tasks", "disease_reported", "updated_week", "updated_month", "no_recent_update"];
+
+function routeValues<T extends string>(value: string | null, allowed: readonly T[]): T[] {
+  const selected = (value || "all").split(",").filter((item): item is T => allowed.includes(item as T));
+  return selected.length && !selected.includes("all" as T) ? [...new Set(selected)] : ["all" as T];
+}
 
 export function mapRouteFromSearch(search: string): MapRoute {
   const params = new URLSearchParams(search);
@@ -44,6 +64,30 @@ export function mapHref(route: MapRoute): string {
   if (route.lens !== "disease") params.set("lens", route.lens);
   const query = params.toString();
   return query ? `/map?${query}` : "/map";
+}
+
+/** The farmer directory uses the same compact, shareable contract as Field. */
+export function farmerRouteFromSearch(search: string): FarmerRoute {
+  const params = new URLSearchParams(search);
+  const order = params.get("order");
+  return {
+    query: params.get("query") || "",
+    work: routeValues(params.get("work"), FARMER_WORK),
+    recorded: routeValues(params.get("recorded"), FARMER_RECORDED),
+    activity: routeValues(params.get("activity"), FARMER_ACTIVITY),
+    order: order === "recently_updated" || order === "least_updated" || order === "name" ? order : "open_tasks",
+  };
+}
+
+export function farmerHref(route: FarmerRoute): string {
+  const params = new URLSearchParams();
+  if (route.query.trim()) params.set("query", route.query.trim());
+  if (!route.work.includes("all")) params.set("work", route.work.join(","));
+  if (!route.recorded.includes("all")) params.set("recorded", route.recorded.join(","));
+  if (!route.activity.includes("all")) params.set("activity", route.activity.join(","));
+  if (route.order !== "open_tasks") params.set("order", route.order);
+  const query = params.toString();
+  return query ? `/farmers?${query}` : "/farmers";
 }
 
 export function reportedProfileHref(kind: "farmer" | "field_worker", id: string): string {
