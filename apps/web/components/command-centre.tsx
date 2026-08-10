@@ -262,9 +262,16 @@ type FarmerCoverage = {
   limitations: string[];
 };
 type OwnerPulseTone = "risk" | "coverage" | "signal" | "truth" | "freshness" | "proof";
-type OwnerPulseItem = { id: string; category: string; eyebrow: string; headline: string; detail?: string; href: string; tone: OwnerPulseTone; score: number; revision: string };
+type OwnerPulseItem = { id: string; category: string; eyebrow: string; headline: string; detail?: string; basis: string; href: string; tone: OwnerPulseTone; score: number; revision: string };
 type OwnerPulseMemory = Record<string, { opened_at?: number; revision?: string }>;
 type DailyBriefReading = { summary: string; attention: string; model: string };
+type ExecutiveSnapshot = {
+  checkedAt: string;
+  reportedVisits: number | null;
+  recentlyReached: number | null;
+  priorityDecisions: number | null;
+  accountableOpen: number | null;
+};
 type FarmerCommunicationCohort = {
   key: "all_reported_farmers" | "disease_reported" | "missing_transplant_date" | "no_reported_visit" | "first_spray" | "second_spray" | "second_spray_vayego";
   label: string;
@@ -747,6 +754,40 @@ function updatedAgo(value?: string | null) {
   return `Updated ${months} month${months === 1 ? "" : "s"} ago`;
 }
 
+function executiveSnapshot(state: Partial<State>): ExecutiveSnapshot | null {
+  if (!state.updatedAt) return null;
+  const priorityDecisions = state.portfolio?.risk_action_ledger.items.filter((item) => item.severity === "critical" || item.severity === "high").length;
+  return {
+    checkedAt: state.updatedAt,
+    reportedVisits: state.trackwick ? state.trackwick.counts.reported_visits : null,
+    recentlyReached: state.trackwickMetrics ? state.trackwickMetrics.coverage.recent : null,
+    priorityDecisions: priorityDecisions ?? null,
+    accountableOpen: state.portfolio ? state.portfolio.work.open.total_count : null,
+  };
+}
+
+function executiveDeltaLines(current: ExecutiveSnapshot, previous: ExecutiveSnapshot) {
+  const lines: string[] = [];
+  if (current.reportedVisits !== null && previous.reportedVisits !== null) {
+    const change = current.reportedVisits - previous.reportedVisits;
+    if (change > 0) lines.push(`${count(change)} new visit${change === 1 ? "" : "s"} filed`);
+  }
+  if (current.recentlyReached !== null && previous.recentlyReached !== null) {
+    const change = current.recentlyReached - previous.recentlyReached;
+    if (change) lines.push(`L14 reach ${change > 0 ? "up" : "down"} ${count(Math.abs(change))}`);
+  }
+  if (current.priorityDecisions !== null && previous.priorityDecisions !== null) {
+    const change = current.priorityDecisions - previous.priorityDecisions;
+    if (change > 0) lines.push(`${count(change)} new priority decision${change === 1 ? "" : "s"}`);
+    if (change < 0) lines.push(`${count(Math.abs(change))} decision${change === -1 ? "" : "s"} left the priority queue`);
+  }
+  if (current.accountableOpen !== null && previous.accountableOpen !== null) {
+    const change = current.accountableOpen - previous.accountableOpen;
+    if (change) lines.push(`accountable work ${change > 0 ? "up" : "down"} ${count(Math.abs(change))}`);
+  }
+  return lines.slice(0, 3);
+}
+
 function OperatingTagChips({ snapshot, limit = 3 }: { snapshot?: OperatingSnapshot; limit?: number }) {
   return <>{snapshot?.tags.slice(0, limit).map((tag) => <span className={`operating-tag ${tag.tone}`} key={tag.key}>{tag.label}</span>)}</>;
 }
@@ -809,6 +850,7 @@ export function CommandCentre({ view }: { view: View }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [profileSelection, setProfileSelection] = useState<ProfileSelection | null>(null);
   const [dailyBriefReading, setDailyBriefReading] = useState<DailyBriefReading | null>(null);
+  const [previousExecutiveSnapshot, setPreviousExecutiveSnapshot] = useState<ExecutiveSnapshot | null>(null);
   const stateRef = useRef<State>(EMPTY_STATE);
   const cachedStateRef = useRef<Partial<State> | null>(null);
   const loadRequest = useRef<Promise<void> | null>(null);
@@ -824,6 +866,7 @@ export function CommandCentre({ view }: { view: View }) {
       const value = JSON.parse(cached) as Partial<State>;
       if (!value.session?.authenticated) return;
       cachedStateRef.current = value;
+      setPreviousExecutiveSnapshot(executiveSnapshot(value));
       // Cached records make the shell feel immediate, but they must never revive an expired sign-in.
       setState((current) => ({ ...current, ...value, session: null, loading: false, error: null }));
     } catch { /* a bad local cache should never block the operating record */ }
@@ -1087,7 +1130,7 @@ export function CommandCentre({ view }: { view: View }) {
       </section> : null}
 
       {state.error && view !== "home" ? <div className="honest-notice honest-notice-action" role="status"><span>{state.error}</span><button type="button" onClick={() => void load(true)}>Try again</button></div> : state.stale ? <div className="honest-notice honest-notice-stale honest-notice-action" role="status"><span>Showing your last saved view while we reconnect.</span><button type="button" onClick={() => void load(true)}>Refresh</button></div> : null}
-      {view === "home" ? <HomeView t={t} state={state} retry={() => void load(true)} reading={dailyBriefReading} /> : null}
+      {view === "home" ? <HomeView t={t} state={state} retry={() => void load(true)} reading={dailyBriefReading} previousSnapshot={previousExecutiveSnapshot} /> : null}
       {view === "map" ? <MapView state={state} /> : null}
       {view === "insights" ? <InsightsView board={state.trackwick} metrics={state.trackwickMetrics} rhythm={state.poRhythm} coverage={state.farmerCoverage} portfolio={state.portfolio} loading={state.loading} /> : null}
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
@@ -1185,7 +1228,6 @@ function OwnerPulse({ state }: { state: State }) {
   const [hour, setHour] = useState(() => Math.floor(Date.now() / 3_600_000));
   const candidates = useMemo(() => ownerPulseCandidates(state), [state]);
   const items = useMemo(() => chooseOwnerPulse(candidates, memory), [candidates, memory, hour]);
-  const playlist = useMemo(() => items.length === 3 && items[0].score >= 80 ? [0, 1, 0, 2] : items.map((_, index) => index), [items]);
   const [active, setActive] = useState(0);
   useEffect(() => { setMemory(readSessionCache<OwnerPulseMemory>(OWNER_PULSE_MEMORY_KEY) || {}); }, []);
   useEffect(() => {
@@ -1196,49 +1238,46 @@ function OwnerPulse({ state }: { state: State }) {
   useEffect(() => {
     setActive(0);
   }, [items.map((item) => `${item.id}:${item.revision}`).join(":")]);
-  useEffect(() => {
-    if (playlist.length < 2) return;
-    const rotation = window.setInterval(() => setActive((current) => (current + 1) % playlist.length), 9_000);
-    return () => window.clearInterval(rotation);
-  }, [playlist.length]);
-  if (!state.session?.authenticated || !items.length) return null;
-  const itemIndex = playlist[active % playlist.length];
+  if (!state.session?.authenticated) return null;
+  if (!items.length && state.stale) return null;
+  if (!items.length) return <aside className="owner-pulse owner-pulse-calm" aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">✓</span><p>Owner pulse</p><div className="owner-pulse-all-clear"><strong>No current owner signal needs attention.</strong><span>{state.updatedAt ? updatedAgo(state.updatedAt) : "Checking the operating record"}</span></div></aside>;
+  const itemIndex = Math.min(active, items.length - 1);
   const item = items[itemIndex];
   const opened = () => {
     const next = { ...memory, [item.id]: { opened_at: Date.now(), revision: item.revision } };
     setMemory(next);
     writeSessionCache(OWNER_PULSE_MEMORY_KEY, next);
   };
-  return <aside className={`owner-pulse ${item.tone}`} aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">◈</span><p>{item.eyebrow}</p><Link href={item.href} onClick={opened} aria-live="polite"><strong>{item.headline}</strong>{item.detail ? <span>{item.detail}</span> : null}</Link><div className="owner-pulse-steps" aria-label={`${itemIndex + 1} of ${items.length} salient updates`}>{items.map((pulse, index) => <i key={pulse.id} className={index === itemIndex ? "active" : ""} />)}</div></aside>;
+  return <aside className={`owner-pulse ${item.tone}`} aria-label="Owner pulse"><span className="owner-pulse-mark" aria-hidden="true">◈</span><p>{item.eyebrow}</p><Link href={item.href} onClick={opened} aria-live="polite"><strong>{item.headline}</strong>{item.detail ? <span>{item.detail}</span> : null}</Link><details className="owner-pulse-why"><summary>Why now?</summary><span>{item.basis}</span></details><div className="owner-pulse-steps" aria-label={`${itemIndex + 1} of ${items.length} salient updates`}>{items.map((pulse, index) => <button type="button" key={pulse.id} className={index === itemIndex ? "active" : ""} onClick={() => setActive(index)} aria-label={`Show owner pulse ${index + 1}: ${pulse.headline}`} aria-current={index === itemIndex ? "true" : undefined} />)}</div></aside>;
 }
 
 function ownerPulseCandidates(state: State): OwnerPulseItem[] {
   const candidates: OwnerPulseItem[] = [];
   const add = (item: Omit<OwnerPulseItem, "revision">) => candidates.push({ ...item, revision: `${item.score}:${item.headline}:${item.detail || ""}` });
   const priorityDecision = state.portfolio?.risk_action_ledger.items.find((item) => item.severity === "critical" || item.severity === "high");
-  if (priorityDecision) add({ id: `decision:${priorityDecision.entity.type}:${priorityDecision.entity.id}`, category: "decision", eyebrow: "Owner decision", headline: priorityDecision.title, detail: "Canonical action needs a decision", href: "/actions", tone: "risk", score: priorityDecision.severity === "critical" ? 100 : 94 });
+  if (priorityDecision) add({ id: `decision:${priorityDecision.entity.type}:${priorityDecision.entity.id}`, category: "decision", eyebrow: "Owner decision", headline: priorityDecision.title, detail: "Canonical action needs a decision", basis: `This is the highest-ranked ${priorityDecision.severity} item in the reviewed action ledger.`, href: "/actions", tone: "risk", score: priorityDecision.severity === "critical" ? 100 : 94 });
   const reach = state.trackwickMetrics?.coverage;
-  if (reach?.overdue) add({ id: "coverage:overdue", category: "coverage", eyebrow: "Coverage", headline: `${count(reach.overdue)} farmers missed the 14-day visit window`, detail: `${count(reach.recent)} of ${count(reach.taken_kit)} recently reached`, href: "/map?show=visited_l7d", tone: "coverage", score: 80 + Math.min(10, Math.round(reach.overdue / Math.max(1, reach.taken_kit) * 10)) });
-  if (reach?.never_visited) add({ id: "coverage:never-visited", category: "coverage", eyebrow: "Coverage gap", headline: `${count(reach.never_visited)} eligible farmers have never been visited`, detail: "First contact is distinct from overdue follow-up", href: "/insights", tone: "coverage", score: 84 });
+  if (reach?.overdue) add({ id: "coverage:overdue", category: "coverage", eyebrow: "Coverage", headline: `${count(reach.overdue)} farmers missed the 14-day visit window`, detail: `${count(reach.recent)} of ${count(reach.taken_kit)} recently reached`, basis: "Coverage is measured from valid reported visits in the rolling 14-day window.", href: "/map?show=visited_l7d", tone: "coverage", score: 80 + Math.min(10, Math.round(reach.overdue / Math.max(1, reach.taken_kit) * 10)) });
+  if (reach?.never_visited) add({ id: "coverage:never-visited", category: "coverage", eyebrow: "Coverage gap", headline: `${count(reach.never_visited)} eligible farmers have never been visited`, detail: "First contact is distinct from overdue follow-up", basis: "The eligible source cohort has no valid reported visit for these farmer records.", href: "/insights", tone: "coverage", score: 84 });
   const queue = state.poRhythm?.queue;
   const agedWork = queue ? queue.aging.eight_to_thirty_days + queue.aging.over_thirty_days : 0;
-  if (agedWork) add({ id: "queue:aged", category: "queue", eyebrow: "Queue truth", headline: `${count(agedWork)} source tasks are open for more than 7 days`, detail: queue?.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} have a follow-up date` : "None have a follow-up date", href: "/farms?activity=open_tasks", tone: "truth", score: queue?.aging.over_thirty_days ? 86 : 78 });
+  if (agedWork) add({ id: "queue:aged", category: "queue", eyebrow: "Queue truth", headline: `${count(agedWork)} source tasks are open for more than 7 days`, detail: queue?.follow_up_dated_count ? `${count(queue.follow_up_dated_count)} have a follow-up date` : "None have a follow-up date", basis: "Source status is old enough to warrant review; it is not treated as accountable work.", href: "/farms?activity=open_tasks", tone: "truth", score: queue?.aging.over_thirty_days ? 86 : 78 });
   const issues = state.trackwickMetrics?.issues;
   const severeIssue = issues?.by_issue.find((issue) => issue.highest_severity === "critical" || issue.highest_severity === "high");
-  if (severeIssue) add({ id: `signal:severity:${severeIssue.issue_code}`, category: "signal", eyebrow: "Field alert", headline: `${severeIssue.issue_code.replaceAll("_", " ")} has ${severeIssue.highest_severity} reported severity`, detail: `${count(severeIssue.count)} observations in the latest ${issues?.window_days || 7} days`, href: "/actions", tone: "risk", score: severeIssue.highest_severity === "critical" ? 92 : 87 });
+  if (severeIssue) add({ id: `signal:severity:${severeIssue.issue_code}`, category: "signal", eyebrow: "Field alert", headline: `${severeIssue.issue_code.replaceAll("_", " ")} has ${severeIssue.highest_severity} reported severity`, detail: `${count(severeIssue.count)} observations in the latest ${issues?.window_days || 7} days`, basis: "This is the highest reported severity in the current observation window—not a diagnosis.", href: "/actions", tone: "risk", score: severeIssue.highest_severity === "critical" ? 92 : 87 });
   const leadSignal = issues?.by_issue[0];
-  if (leadSignal) add({ id: `signal:lead:${leadSignal.issue_code}`, category: "signal", eyebrow: `Field signal · L${issues?.window_days || 7}`, headline: `${count(leadSignal.count)} ${leadSignal.issue_code.replaceAll("_", " ")} observations`, detail: "Observation count—not prevalence or diagnosis", href: "/actions", tone: "signal", score: 76 });
-  if (issues?.observation_count && issues.by_issue.length && issues.by_issue.every((issue) => issue.highest_severity === "unknown")) add({ id: "signal:quality", category: "quality", eyebrow: "Signal quality", headline: "Field issue severity is not being captured", detail: `${count(issues.observation_count)} observations cannot yet be risk-ranked`, href: "/insights", tone: "freshness", score: 74 });
+  if (leadSignal) add({ id: `signal:lead:${leadSignal.issue_code}`, category: "signal", eyebrow: `Field signal · L${issues?.window_days || 7}`, headline: `${count(leadSignal.count)} ${leadSignal.issue_code.replaceAll("_", " ")} observations`, detail: "Observation count—not prevalence or diagnosis", basis: "This issue has the most dated observations in the current reporting window.", href: "/actions", tone: "signal", score: 76 });
+  if (issues?.observation_count && issues.by_issue.length && issues.by_issue.every((issue) => issue.highest_severity === "unknown")) add({ id: "signal:quality", category: "quality", eyebrow: "Signal quality", headline: "Field issue severity is not being captured", detail: `${count(issues.observation_count)} observations cannot yet be risk-ranked`, basis: "Every reported issue in this window is missing a usable severity value.", href: "/insights", tone: "freshness", score: 74 });
   const rhythm = state.poRhythm;
   const workersWithVisits = rhythm?.workers.filter((worker) => worker.reported_visits > 0) || [];
   const workersWithoutSpan = workersWithVisits.filter((worker) => worker.field_span_days === 0).length;
-  if (workersWithVisits.length && workersWithoutSpan / workersWithVisits.length >= .5) add({ id: "po:rhythm-quality", category: "quality", eyebrow: "PO data quality", headline: `Field span is missing for ${count(workersWithoutSpan)} active POs`, detail: "Capacity planning needs reported attendance duration", href: "/insights", tone: "freshness", score: 68 });
+  if (workersWithVisits.length && workersWithoutSpan / workersWithVisits.length >= .5) add({ id: "po:rhythm-quality", category: "quality", eyebrow: "PO data quality", headline: `Field span is missing for ${count(workersWithoutSpan)} active POs`, detail: "Capacity planning needs reported attendance duration", basis: "At least half of POs with filed visits have no reported field-duration span.", href: "/insights", tone: "freshness", score: 68 });
   const freshness = state.trackwickMetrics?.freshness;
-  if (freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined && freshness.age_hours >= 24) add({ id: "source:freshness", category: "quality", eyebrow: "Data freshness", headline: `Field source is ${Math.round(freshness.age_hours)} hours behind`, detail: "Use the latest reported field day, not live assumptions", href: "/insights", tone: "freshness", score: 64 });
+  if (freshness?.status === "available" && freshness.age_hours !== null && freshness.age_hours !== undefined && freshness.age_hours >= 24) add({ id: "source:freshness", category: "quality", eyebrow: "Data freshness", headline: `Field source is ${Math.round(freshness.age_hours)} hours behind`, detail: "Use the latest reported field day, not live assumptions", basis: "The newest published source update is at least 24 hours old.", href: "/insights", tone: "freshness", score: 64 });
   const hasSourceActivity = Boolean(state.trackwick?.counts.reported_visits || state.trackwick?.counts.reported_signals);
   const hasReviewedScope = Boolean(state.portfolio?.scope.active_farms.count || state.portfolio?.scope.active_allocations.count);
-  if (hasSourceActivity && !hasReviewedScope) add({ id: "proof:reviewed-scope", category: "proof", eyebrow: "Business proof", headline: "Field activity is not linked to reviewed operating scope", detail: "Source records cannot yet prove farm-level programme value", href: "/insights", tone: "proof", score: 75 });
-  else if (state.trackwickMetrics?.outcomes?.purchase_share?.availability === "not_connected") add({ id: "proof:purchase", category: "proof", eyebrow: "Business proof", headline: "Purchase capture is not linked yet", detail: "Activity cannot be called commercial value yet", href: "/insights", tone: "proof", score: 62 });
+  if (hasSourceActivity && !hasReviewedScope) add({ id: "proof:reviewed-scope", category: "proof", eyebrow: "Business proof", headline: "Field activity is not linked to reviewed operating scope", detail: "Source records cannot yet prove farm-level programme value", basis: "Published source activity exists, but no active reviewed farm scope is available to join it to.", href: "/insights", tone: "proof", score: 75 });
+  else if (state.trackwickMetrics?.outcomes?.purchase_share?.availability === "not_connected") add({ id: "proof:purchase", category: "proof", eyebrow: "Business proof", headline: "Purchase capture is not linked yet", detail: "Activity cannot be called commercial value yet", basis: "No reviewed season purchase snapshot is connected to the operating record.", href: "/insights", tone: "proof", score: 62 });
   return candidates;
 }
 
@@ -1286,7 +1325,7 @@ function languageFarmHeading(t: Translation) {
   return t.farm === "Farm" ? "Farms" : t.farm;
 }
 
-function HomeView({ t, state, retry, reading }: { t: Translation; state: State; retry: () => void; reading: DailyBriefReading | null }) {
+function HomeView({ t, state, retry, reading, previousSnapshot }: { t: Translation; state: State; retry: () => void; reading: DailyBriefReading | null; previousSnapshot: ExecutiveSnapshot | null }) {
   const isFirstLoad = state.loading && state.updatedAt === null && !state.trackwick;
   if (isFirstLoad) return <HomeLoadingState />;
   if (state.error && !state.trackwick) return <HomeUnavailableState retry={retry} />;
@@ -1314,9 +1353,17 @@ function HomeView({ t, state, retry, reading }: { t: Translation; state: State; 
       : nextMove ? actionLine(nextMove) : history ? `${count(history.coverage.quantity_qtl)} qtl across ${count(history.coverage.villages)} villages.` : "Saved field activity will appear here when available.";
   const mapIsPreparing = state.loading && !mapPoints.length;
   return <section className="single-surface home-map-stage">
-    <div className="home-map-copy"><p className="eyebrow">Fortune Farms</p><h2>{title}</h2><p>{detail}</p><DailyBrief brief={trackwick?.daily_brief} reading={reading} />{hasBoard ? <div className="home-map-metrics"><span><strong>{count(locationCount)}</strong> locations</span><span><strong>{count(trackwick?.counts.farmers)}</strong> farmers</span><span><strong>{count(trackwick?.counts.field_workers)}</strong> field workers</span></div> : null}<Link href="/map" className="primary-action">Open map <span aria-hidden="true">→</span></Link></div>
+    <div className="home-map-copy"><p className="eyebrow">Fortune Farms</p><h2>{title}</h2><p>{detail}</p><ExecutiveDelta state={state} previous={previousSnapshot} /><DailyBrief brief={trackwick?.daily_brief} reading={reading} state={state} />{hasBoard ? <div className="home-map-metrics"><span><strong>{count(locationCount)}</strong> locations</span><span><strong>{count(trackwick?.counts.farmers)}</strong> farmers</span><span><strong>{count(trackwick?.counts.field_workers)}</strong> field workers</span></div> : null}<Link href="/map" className="primary-action">Open map <span aria-hidden="true">→</span></Link></div>
     {mapIsPreparing ? <MapLoadingState label="Loading field activity" /> : <OperatingMap points={mapPoints} preview />}
   </section>;
+}
+
+function ExecutiveDelta({ state, previous }: { state: State; previous: ExecutiveSnapshot | null }) {
+  const current = executiveSnapshot(state);
+  if (!current || !previous || current.checkedAt === previous.checkedAt) return null;
+  const lines = executiveDeltaLines(current, previous);
+  if (!lines.length) return null;
+  return <section className="executive-delta" aria-label="Changes since the last operating record"><p className="eyebrow">Since last check</p><p>{lines.join(" · ")}</p><span>{updatedAgo(previous.checkedAt).replace("Updated", "Last checked")}</span></section>;
 }
 
 function InsightsView({ board, metrics, rhythm, coverage, portfolio, loading }: { board: TrackwickBoard | null; metrics: TrackwickMetrics | null; rhythm: PoRhythm | null; coverage: FarmerCoverage | null; portfolio: Portfolio | null; loading: boolean }) {
@@ -1388,7 +1435,26 @@ function InsightCard({ eyebrow, value, detail, href, foot, tone }: { eyebrow: st
   return <Link href={href} className={`insight-card ${tone}`}><p>{eyebrow}</p><strong>{value}</strong><span>{detail}</span>{foot ? <small>{foot}</small> : null}</Link>;
 }
 
-function DailyBrief({ brief, reading }: { brief?: TrackwickBoard["daily_brief"]; reading: DailyBriefReading | null }) {
+function executiveBriefText(state: State, brief: NonNullable<TrackwickBoard["daily_brief"]>) {
+  const lines = [
+    `Fortune Farms field brief · ${new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${brief.as_of}T12:00:00+05:30`))}`,
+    `Latest field record: ${count(brief.visits)} visits filed · ${count(brief.farmers_updated)} farmers updated · ${count(brief.disease_reports)} disease reports.`,
+  ];
+  const reach = state.trackwickMetrics?.coverage;
+  const exact = state.farmerCoverage?.source === "available" ? state.farmerCoverage.summary : null;
+  if (reach) lines.push(`Field reach · L14: ${count(reach.recent)} of ${count(reach.taken_kit)} eligible farmers recently visited${exact ? ` · ${count(exact.linked_farmer_count)} of ${count(exact.eligible_farmers)} exactly linked` : ""}.`);
+  const work = state.portfolio?.work;
+  const priority = state.portfolio?.risk_action_ledger.items.filter((item) => item.severity === "critical" || item.severity === "high").length;
+  if (work && priority !== undefined) lines.push(`Owner control: ${count(priority)} priority decisions · ${count(work.open.total_count)} accountable work open · ${count(work.overdue.total_count)} overdue.`);
+  const purchase = state.trackwickMetrics?.outcomes?.purchase_share;
+  if (purchase?.availability === "available" && purchase.share_percent !== null && purchase.share_percent !== undefined) lines.push(`Purchase proof: ${purchase.share_percent}% of reported harvest in the published aggregate snapshot—not a field-to-purchase conversion.`);
+  else if (purchase?.availability === "not_connected") lines.push("Purchase proof: no linked season snapshot; field activity is not yet commercial value.");
+  else lines.push("Purchase proof: not available in this operating record.");
+  return lines.join("\n");
+}
+
+function DailyBrief({ brief, reading, state }: { brief?: TrackwickBoard["daily_brief"]; reading: DailyBriefReading | null; state: State }) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   if (!brief?.as_of) return null;
   const day = brief.as_of;
   const items = [
@@ -1396,8 +1462,18 @@ function DailyBrief({ brief, reading }: { brief?: TrackwickBoard["daily_brief"];
     { label: "Farmers updated", value: brief.farmers_updated, href: mapHref({ query: "", view: "farmer", days: "30", show: ["all"], date: day, lens: "disease" }) },
     { label: "Disease reports", value: brief.disease_reports, href: mapHref({ query: "", view: "all", days: "30", show: ["disease"], date: day, lens: "disease" }) },
   ];
+  async function copyBrief() {
+    try {
+      await navigator.clipboard.writeText(executiveBriefText(state, brief!));
+      setCopyState("copied");
+      window.setTimeout(() => setCopyState("idle"), 2_500);
+    } catch {
+      setCopyState("failed");
+      window.setTimeout(() => setCopyState("idle"), 2_500);
+    }
+  }
   return <section className="daily-brief" aria-label="Daily field brief">
-    <div><p className="eyebrow">Daily brief</p><span>Latest field record · {new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${day}T12:00:00+05:30`))}</span></div>
+    <div className="daily-brief-heading"><div><p className="eyebrow">Daily brief</p><span>Latest field record · {new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${day}T12:00:00+05:30`))}</span></div><button type="button" className="brief-copy" onClick={() => void copyBrief()}>{copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy briefing"}</button></div>
     <div className="daily-brief-items">{items.map((item) => <Link href={item.href} key={item.label}><strong>{count(item.value)}</strong><span>{item.label}</span></Link>)}</div>
     {reading ? <div className="daily-brief-reading"><span>Field read</span><p>{reading.summary}</p><p>{reading.attention}</p></div> : null}
   </section>;

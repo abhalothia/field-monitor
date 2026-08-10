@@ -28,6 +28,21 @@ next decision. The operating record revalidates hourly and when the manager
 returns to the tab; each pulse retains its source limitation and opens the
 relevant destination.
 
+The highest-ranked pulse stays still until the manager chooses another; the
+product does not rotate executive information automatically. `Why now?`
+states the exact ranking basis and reporting boundary. Opening a pulse marks
+that revision as reviewed in the private browser session and temporarily
+lowers its rank. When nothing meets the owner-attention threshold, Today says
+so explicitly and shows when the record was checked rather than disappearing.
+
+After a current revalidation, Today names up to three material count changes
+from the previously cached operating record—such as newly filed visits, a
+change in rolling 14-day reach, or movement in the priority-decision queue.
+No-change comparisons stay out of the interface. The daily brief can also be
+copied as a short, factual meeting note. It includes reporting windows, exact
+link quality when available, accountable-work counts, and the purchase-proof
+limitation; it includes no private record identifiers or generated analysis.
+
 ## Field: one map, three lenses
 
 The Field map has three in-map lenses:
