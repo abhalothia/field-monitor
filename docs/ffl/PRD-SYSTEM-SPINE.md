@@ -155,18 +155,20 @@ experience.
 
 ## What each manager surface is for
 
-The manager navigation is deliberately fixed at six views: **Home, Farms,
-Farmers, Field workers, Inbox, Settings**. Crop is a field-and-season record,
-not a seventh tab; Map is the Farm default view, not a separate place to get
-lost.
+The current manager navigation is deliberately fixed at five primary places:
+**Today, Field, Farmers, Insights, Campaigns**. Accountable work and Settings
+are supporting routes. Farms remain a distinct record route; they are not
+merged into Farmers. Crop remains a field-and-season record, not a top-level
+tab.
 
 | Surface | One job | Show first | Never become |
 |---|---|---|---|
-| **Home** | Direct the manager to the single most material next move. | India time/weather context, three qualified operating truths, and reviewed-field map context. | An executive KPI wall or a health score. |
-| **Farms** | Understand a reviewed field and its crop season. | Map, then Cards/Table; crop, area or open work, and the characteristics behind the metric. | A static land registry or source-village map. |
-| **Farmers** | Understand a reviewed operating relationship. | Cards/Table with scoped fields and relationship context. | A public farmer directory or a copied TrackWick roster. |
-| **Field workers** | Understand scoped execution capacity. | Cards/Table with open work and separately labelled filing activity. | A leaderboard or inferred people database. |
-| **Inbox** | Resolve what needs a human move. | Priority decisions, owner, due time, field, and state; All is the only expanded view. | A task/activity stream that hides operational risk. |
+| **Today** | Direct the manager to the single most material next move. | Current field moment and a short, rotating owner pulse. | An executive KPI wall or a health score. |
+| **Field** | Compare reported field evidence spatially. | Disease, Active, and Compliance lenses plus real filters. | A static land registry, source-village boundary, or disease diagnosis. |
+| **Farmers** | Understand a reviewed or safe reported relationship. | Find and open a person profile. | A public farmer directory or a copied TrackWick roster. |
+| **Insights** | Make the few material evidence gaps visible. | Follow a concise indicator to the right operating surface. | A vanity analytics dashboard. |
+| **Campaigns** | Prepare a bounded, source-defined farmer cohort. | Choose one allowed communication audience. | A generic marketing system. |
+| **Accountable work** | Resolve canonical operating work. | Review owned, due, audited work; compare source task state separately. | A duplicate source task list. |
 | **Settings** | Govern private access. | Manager access and the boundary around private source actions. | A place to edit source facts or reveal credentials. |
 
 Hindi is the default working language for field capture and field-agent prompts;

@@ -24,5 +24,14 @@ the resulting share; the source code and any personal or payment data are not
 stored. A named manager must review and publish the batch before it can affect
 the private TrackWick metrics endpoint.
 
-The Home card remains **Farmer reach** until such a published snapshot exists.
-Then it becomes **Purchase share** and states its reported-harvest basis.
+The manager Insights scorecard remains explicit about the separation between
+field reach and procurement. Until a published snapshot exists, purchase proof
+is unavailable. Once it exists, it can show the aggregate **Purchase share**
+and its reported-harvest basis.
+
+That share is **not** a field-to-purchase conversion: this importer discards
+the source codes after producing the aggregate, so it cannot identify which
+covered or recently visited farmers appear in the purchase cohort. Do not
+compare it to L14 field reach, attribute it to field activity, or call it
+market share. A future cohort measure requires an approved exact shared
+farmer/season link retained on both the coverage and procurement sides.

@@ -10,7 +10,9 @@ not the Fortune product's source of truth and it does not determine a farm
 health score or diagnose crop issues.
 
 For the product, data, and manager-experience contract, start with the
-[AGRO CEO documentation](docs/ffl/README.md).
+[AGRO CEO documentation](docs/ffl/README.md). For the shipped manager
+experience and its current evidence boundaries, read the
+[current product surface](docs/ffl/CURRENT-PRODUCT.md) first.
 
 ## Setup
 
@@ -48,8 +50,9 @@ This parses the KML file, extracts the field polygon, and registers it in SQLite
 
 AGRO CEO has two deliberately separate surfaces:
 
-- `apps/web`: the Next.js product experience for Home, Fields, Farmers,
-  Actions, and Settings.
+- `apps/web`: the Next.js manager experience. Its primary navigation is
+  Today, Field, Farmers, Insights, and Campaigns; Accountable work and
+  Settings are supporting routes.
 - `ffl`: the FastAPI operating kernel, which owns the private operating record,
   signed launch and manager sessions, evidence lifecycle, imports, and field
   capture.

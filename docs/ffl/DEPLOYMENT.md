@@ -2,17 +2,18 @@
 
 ## Decision
 
-Run the AGRO CEO pilot web/API on Vercel, backed by the private Supabase
-Postgres `agro` schema. Vercel functions use the Supabase transaction pooler;
-the database—not a function filesystem—is the authoritative operating record.
-The prior Hetzner runtime plan is superseded for this pilot.
+Run the AGRO CEO pilot as a Next.js manager web project plus a FastAPI kernel
+project on Vercel, backed by the private Supabase Postgres `agro` schema. The
+browser reaches the kernel through same-origin `/api/v1/*` rewrites; the
+database—not a function filesystem—is the authoritative operating record. The
+prior Hetzner runtime plan is superseded for this pilot.
 
 ## Target topology
 
 ```mermaid
 flowchart LR
   F["Field PWA"] --> API["AGRO CEO FastAPI on Vercel"]
-  M["Manager Field Ledger"] --> API
+  M["Manager web: Next.js"] --> W["Same-origin API rewrite"] --> API
   API --> DB["Supabase Postgres: private agro schema"]
   API --> E["Future private evidence store"]
   W["WhatsApp / source workers"] -. "disabled until separately approved" .-> API
@@ -20,8 +21,8 @@ flowchart LR
 
 ## Production configuration
 
-Set these only in Vercel's encrypted Production environment, never in git or
-browser configuration:
+Set these only in the FastAPI Vercel project's encrypted Production
+environment, never in git or browser configuration:
 
 - `FFL_DATABASE_URL`: the Supabase **transaction-pooler** DSN for the
   least-privilege `agro_vc_runtime` role.
@@ -35,6 +36,11 @@ LoopMessage credentials, model-provider keys, or other unrelated local keys to
 Vercel. The runtime role can read and write the private operating tables but
 cannot create schema objects. Supabase's Data API remains unexposed for
 `agro`.
+
+The separate Next.js project receives only `FFL_API_ORIGIN` (the FastAPI
+origin). It must not receive a database URL, Supabase secret, manager secret,
+source credential, evidence-store credential, or launch password. The detailed
+domain and cutover contract is in [NEXT-WEB-CUTOVER.md](NEXT-WEB-CUTOVER.md).
 
 ## Rollout order
 

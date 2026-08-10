@@ -39,17 +39,22 @@ they have field/crop context.
 
 ## The manager experience
 
-There are exactly six top-level views. Each starts with one job and has one
-natural action.
+The primary navigation has five places. Supporting routes are reached when a
+decision needs them; they are not competing tabs.
 
 | View | Starts with | One thing the manager can do | What stays out |
 |---|---|---|---|
-| **Home** | India time, local context, three honest operating truths, and the reviewed-field map. | Open the single most important queue. | KPI walls, health scores, and task noise. |
-| **Farms** | Reviewed fields, with **Map** as the default and Cards/Table as alternate views. | Open one field record. | Village pins, coverage bubbles, guessed geometry. |
-| **Farmers** | Reviewed farmer relationships, as Cards or Table. | Open one relationship. | Unreviewed TrackWick people or CRM detail. |
-| **Field workers** | Reviewed workers, as Cards or Table. | Open one worker's scoped record. | A leaderboard or inferred roster. |
-| **Inbox** | Decisions first; Priority/All are the only filter. | See the owner and next decision. | An activity stream and duplicate work list. |
-| **Settings** | The manager-access boundary. | Unlock or lock private actions. | Operational data editing or source secrets. |
+| **Today** | The current field moment and a short rotating owner pulse. | Open the most material next decision. | KPI walls, health scores, and task noise. |
+| **Field** | A source-evidence map with Disease, Active, and Compliance lenses. | Filter, inspect, and compare a local pattern. | A farm boundary, diagnosis, or causal hotspot. |
+| **Farmers** | Reviewed relationships and safe reported profiles. | Find and open the right person record. | A merged Farms/Farmers object or copied CRM. |
+| **Insights** | The concise operating picture and its evidence gaps. | Follow a decision to its supporting surface. | A generic analytics dashboard. |
+| **Campaigns** | A bounded, source-defined farmer audience. | Choose a reviewed cohort. | An unreviewed contact list or marketing blast. |
+
+`/actions` is the supporting **Accountable work** route. It shows canonical
+work with a reviewed scope, owner, due date, and audited lifecycle; TrackWick
+task state appears only as separate source reference. `/settings` remains the
+manager-access boundary. `/farms` and `/fields` remain distinct record routes,
+not replacements for Farmers.
 
 Cards are deliberately small. Each shows the object's name, one headline
 metric, and only the characteristics that explain that metric. Opening a card
@@ -63,7 +68,7 @@ COO's operating intent:
 
 | Truth | It can say | It must not say |
 |---|---|---|
-| **Supply** | *Farmer reach* in the last 14 days; once a manager publishes the seasonal capture, *Purchase share* = Fortune purchase quantity / linked growers' reported harvest. | Reach is purchase share; reported harvest share is regional market share. |
+| **Supply** | *Farmer reach* in the last 14 days and, once published, an aggregate season purchase share = Fortune purchase quantity / reported harvest. | Reach is purchase share; aggregate purchase share is a field-to-purchase conversion or regional market share. |
 | **Proof** | Number of reported chemical events. | Compliance, residues, or EU-export readiness without the approved schedule, lot/application evidence, and applicable verification. |
 | **Crop** | Dated signal observations in the stated window. | Diagnosis, prevalence, treatment efficacy, or a prediction of loss. |
 
@@ -90,7 +95,7 @@ The visual map is a confidence boundary, not decoration.
 |---|---|---|---|
 | **Private source receipt** | TrackWick response, CSV import, evidence artifact. | Approved server ingest only. | Nothing raw. |
 | **Normalised context** | Visit, issue observation, reported pesticide event, officer activity. | Deterministic mapping with source version. | Aggregates and limitations. |
-| **Reviewed operating record** | Farm/field geometry, crop season, people and assignments, accepted signals. | Named manager/reviewer through the governed path. | The six object views. |
+| **Reviewed operating record** | Farm/field geometry, crop season, people and assignments, accepted signals. | Named manager/reviewer through the governed path. | Primary places and linked supporting routes. |
 | **Outcome and follow-through** | Purchase capture aggregate, decision, work, exception, proof, season learning. | Named accountable person. | Home truth or Inbox item. |
 
 The private layer always retains source, observed time, received time, mapping
@@ -127,7 +132,7 @@ source evidence are never map input.
 | Reviewed farm map/cards/table | Ready in code | Published manager-reviewed farm manifest with geometry provenance. |
 | Reviewed people/relationships | Ready in code | Named people, scoped roles, effective dates, and approval. |
 | TrackWick read-only context | Adapter verified; import intentionally blocked | Real accountable Fortune manager record plus sanctioned server-only credentials. |
-| Purchase share | Ready in code; unavailable by default | One reviewed seasonal harvest/purchase snapshot, reviewed then published. |
+| Purchase capture | Aggregate snapshot available only after review/publish | One reviewed seasonal harvest/purchase snapshot. A field-to-purchase cohort still needs an exact shared farmer/season link. |
 | Export-ready proof | Not claimed | Approved kit/schedule, product/lot/application evidence, and any required compliance/lab process. |
 | Disease steering | Signal and assignment only | Agronomist review; no automatic diagnosis or treatment recommendation. |
 
@@ -147,8 +152,9 @@ The shortest honest activation sequence is:
    Farm Truth acceptance by itself, supplies Home and Farms maps.
 5. Complete the 25-record manager review and its checks before production
    rollout; do not use deployment as the review environment.
-6. Publish a one-season purchase capture if the business wants to show
-   purchase share.
+6. Publish a one-season purchase capture if the business wants to show an
+   aggregate purchase share; add exact shared farmer/season links before
+   calling it a field-to-purchase result.
 7. Add evidence-backed compliance sources before showing any export claim.
 
 That is enough to make the product more valuable than the current daily
@@ -159,8 +165,8 @@ report without pretending to know more than Fortune's data proves.
 - Fewer objects, not more tabs.
 - One plain-language heading, one primary action, and one visible limitation
   per page.
-- Use a map only to place reviewed geometry; use Cards/Table to compare
-  objects; use Inbox to decide.
+- Use the Field map only for clearly labelled source evidence or reviewed
+  geometry; use Cards/Table to compare objects; use Accountable work to decide.
 - Translate the interface completely; preserve source-entered names, crop
   varieties, dates, and units as facts.
 - A quiet empty state is better than a fictional farm, person, score, or pin.

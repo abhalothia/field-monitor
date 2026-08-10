@@ -14,7 +14,8 @@ The product has one promise:
 
 | If you need to understand… | Read… |
 |---|---|
-| The product, its objects, data boundaries, and six-view manager experience | [Operating architecture](OPERATING-ARCHITECTURE.md) |
+| The shipped pages, command bar, source boundaries, and current decision rules | [Current product surface](CURRENT-PRODUCT.md) |
+| The durable product, object, and data contract | [Operating architecture](OPERATING-ARCHITECTURE.md) |
 | The durable domain model and evidence rules | [System spine](PRD-SYSTEM-SPINE.md) |
 | The minimum real farm data needed to begin | [Data foundation](DATA-FOUNDATION.md) and [Farm manifest import](FARM-MANIFEST-IMPORT.md) |
 | How TrackWick context is read, normalised, and kept private | [TrackWick integration](TRACKWICK-INTEGRATION.md) |
@@ -66,11 +67,11 @@ the display contract, and the source-to-screen path explicit.
 
 ## Status, plainly
 
-The app can safely show the minimal Fortune experience with a single local
-fallback record while the private operating record is empty. That fallback is
-not labelled as a demo and does not create data.
+The app can safely show the manager experience from its browser-safe operating
+read models while the reviewed operating record is still incomplete. Source
+context, reviewed records, and published aggregate outcome evidence remain
+separate on purpose; the product does not fill missing joins with a score.
 
-The TrackWick connector has been verified as a read-only source adapter, but
-it remains fail-closed until Fortune names the accountable manager record and
-places the sanctioned credentials in the server secret manager. Real source
-rows are not imported merely to make the UI look busy.
+The TrackWick connector is a read-only source adapter. It remains fail-closed
+without accountable manager access and sanctioned server-side credentials.
+Real source rows are not imported merely to make the UI look busy.

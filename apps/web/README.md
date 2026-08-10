@@ -9,6 +9,12 @@ requests to the FastAPI operating kernel configured by `FFL_API_ORIGIN`. This
 preserves FastAPI's signed launch and manager sessions while allowing the web
 experience to evolve independently.
 
+The five primary manager places are Today, Field, Farmers, Insights, and
+Campaigns. Accountable work, settings, and detailed farm routes are linked
+supporting surfaces, not extra navigation. See the
+[current product surface](../../docs/ffl/CURRENT-PRODUCT.md) for the live UI
+and source-evidence contract.
+
 ## Local development
 
 In one terminal, start the kernel from the repository root:
@@ -24,6 +30,14 @@ cd apps/web
 cp .env.example .env.local
 pnpm install
 pnpm dev
+```
+
+## Checks
+
+```bash
+pnpm typecheck
+pnpm test:unit
+pnpm build
 ```
 
 ## Vercel cutover contract

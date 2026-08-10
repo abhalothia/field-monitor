@@ -54,8 +54,25 @@ One task can safely become a farmer-task context row, completed visit, issue obs
 - `GET /api/v1/trackwick/metrics`
 - `GET /api/v1/trackwick/board`
 - `GET /api/v1/trackwick/command-centre-board`
+- `GET /api/v1/trackwick/po-rhythm`
+- `GET /api/v1/trackwick/farmer-coverage`
 
 The refresh is manual and manager-authorized. Its published records are source context only; farmer, farm, and field-worker basics remain candidates until reviewed. They never create a canonical farm, complete work, make a pesticide recommendation, or create an agronomic/compliance verdict.
+
+### Exact coverage identity link
+
+`/farmer-coverage` is an operating-read projection for the 14-day coverage
+queue. The service joins a published eligible `farmer_code` to the provider
+identifier in the same private TrackWick source **only when the values are an
+exact match**. That join happens in the backend; the browser receives a safe
+reported profile ID/name for matched people and aggregate counts for unmatched
+codes. It never receives the opaque code, task ID, GPS, or a guessed match.
+
+The response separates recently visited, overdue-after-visit, and never
+visited states. A returned person can be investigated; an unmatched aggregate
+cannot be turned into a person by name, village, proximity, or model guess.
+The result is coverage evidence, not proof of a reviewed farmer relationship,
+field assignment, intervention, or purchase outcome.
 
 ### Candidate evidence used by Farm Truth
 
@@ -154,4 +171,4 @@ accountable in Inbox. `Reject` records its reason, reviewer, and review time.
 Neither decision creates a parcel, block, allocation, relationship, right,
 reviewed source link, or acceptance audit event.
 
-TrackWick does not provide an authoritative territory owner, purchase commitment, collection/weighbridge record, grade, lot, residue test, or EU-compliance result. Those require their own reviewed Fortune sources. A pesticide record is a review cue, never proof that the crop is compliant.
+TrackWick does not provide an authoritative territory owner, purchase commitment, collection/weighbridge record, grade, lot, residue test, or EU-compliance result. Those require their own reviewed Fortune sources. A pesticide record is a review cue, never proof that the crop is compliant. A source task marked open is likewise not canonical accountable work until it has a reviewed scope, owner, due date, and audited lifecycle.

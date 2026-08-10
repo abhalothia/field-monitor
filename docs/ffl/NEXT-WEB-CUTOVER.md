@@ -31,12 +31,15 @@ the same public web origin while the manager command centre has moved to Next.
 ## Pre-cutover checks
 
 1. Confirm the latest `main` deployment of `agro-ceo-web` is ready.
-2. Open its Vercel URL. Confirm `/`, `/login`, `/home`, `/fields`, `/farmers`,
-   `/actions`, and `/settings` render.
+2. Open its Vercel URL. Confirm `/`, `/login`, `/home`, `/map`, `/farmers`,
+   `/insights`, `/campaigns`, `/actions`, and `/settings` render. Confirm the
+   primary navigation remains Today, Field, Farmers, Insights, Campaigns.
 3. Sign in through `/login`; the FastAPI session must authorize the Next API
    rewrite. Confirm the Home view says only what the operating record supports.
 4. In Settings, unlock manager access and confirm reviewed geometry remains
-   absent until there is reviewed geometry—never a substitute map pin.
+   absent until there is reviewed geometry—never a substitute map pin. In
+   Insights, confirm coverage and aggregate purchase capture remain visibly
+   separate unless a future exact cohort link is available.
 
 ## Domain switch
 
