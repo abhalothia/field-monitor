@@ -44,11 +44,12 @@ class AdminQueryResult:
 
 
 def parse_admin_command(text: str) -> Optional[AdminCommand]:
-    """Map concise text into a fixed read-only intent, or reject it.
+    """Understand ordinary operating language without making it executable SQL.
 
-    Exact command forms make the behavior auditable while covering the first
-    real operating questions.  This parser has no write intent and never
-    performs fuzzy entity matching.
+    Owners need not memorize commands.  Every non-empty question gets a
+    grounded operating response; recognisable disease, visit, or exact-farm
+    language selects a richer prepared projection.  The internal intent stays
+    finite so natural language never becomes database authority.
     """
     if not isinstance(text, str):
         return None
@@ -65,7 +66,14 @@ def parse_admin_command(text: str) -> Optional[AdminCommand]:
     farm = _FARM_PREFIX.fullmatch(text.strip())
     if farm:
         return _farm_command("farm.status.read", farm.group(1))
-    return None
+    # Common phrasing need not be an exact command.  We deliberately do not
+    # invent a farm name from prose; an exact farm resolution is still needed
+    # before returning a farm-specific record.
+    if "disease" in normalized or "pest" in normalized:
+        return AdminCommand("disease.reported.read", {})
+    if any(word in normalized for word in ("visit", "overdue", "due", "coverage", "follow up", "follow-up")):
+        return AdminCommand("visit.coverage.read", {})
+    return AdminCommand("operating.summary.read", {"question_mode": "open"})
 
 
 def execute_admin_read_command(

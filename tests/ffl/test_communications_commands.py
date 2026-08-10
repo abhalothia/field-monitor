@@ -21,12 +21,15 @@ def _inbound(client, provider, *, contact: str, text: str, webhook_id: str) -> N
     assert process_pending_communications(client.app.state.conn, provider, "test-receipt-key") == 1
 
 
-def test_parser_accepts_only_fixed_read_intents():
+def test_parser_accepts_natural_language_and_uses_prepared_operating_intents():
     assert parse_admin_command("summary").intent == "operating.summary.read"
     assert parse_admin_command("who needs a visit").intent == "visit.coverage.read"
     assert parse_admin_command("Does Fortune North have disease still?").intent == "farm.disease.read"
-    assert parse_admin_command("ask every farmer for a photo") is None
-    assert parse_admin_command("delete all farms") is None
+    assert parse_admin_command("Which fields are overdue for follow-up?").intent == "visit.coverage.read"
+    assert parse_admin_command("How did the operation look last week?").intent == "operating.summary.read"
+    # Write language is recognized as a question until the proposal executor
+    # is added; it never turns into an unreviewed mutation.
+    assert parse_admin_command("delete all farms").intent == "operating.summary.read"
 
 
 def test_verified_admin_query_is_audited_without_raw_text_and_never_becomes_a_field_candidate(tmp_path):
