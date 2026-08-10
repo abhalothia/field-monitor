@@ -188,12 +188,25 @@ def _work_summary(conn: sqlite3.Connection, now: datetime) -> Tuple[Dict[str, An
         """SELECT id, allocation_id, title, owner_id, due_at, status
            FROM work_items ORDER BY due_at, created_at, id""",
     )
+    open_items = []
     overdue = []
+    due_next_week = []
+    blocked = []
+    awaiting_review = []
     rejected = []
     ledger = []
     for row in rows:
         schedule = _parse_schedule_time(row.get("due_at"))
-        if row.get("status") in _OPEN_WORK_STATUSES and schedule is not None and schedule < now:
+        work_status = str(row.get("status", ""))
+        if work_status in _OPEN_WORK_STATUSES:
+            open_items.append(row)
+        if work_status == "blocked":
+            blocked.append(row)
+        if work_status == "submitted":
+            awaiting_review.append(row)
+        if work_status in _OPEN_WORK_STATUSES and schedule is not None and now <= schedule <= now + timedelta(days=7):
+            due_next_week.append(row)
+        if work_status in _OPEN_WORK_STATUSES and schedule is not None and schedule < now:
             overdue.append(row)
             ledger.append(_ledger_item(
                 "high", "resolve_or_replan_work", "work_item", row["id"], row["status"], row["title"],
@@ -210,8 +223,18 @@ def _work_summary(conn: sqlite3.Connection, now: datetime) -> Tuple[Dict[str, An
     return {
         "availability": state,
         "by_status": _counts(rows, "status"),
+        "open": _limited(open_items),
         "overdue": _limited(overdue),
+        "due_next_7_days": _limited(due_next_week),
+        "blocked": _limited(blocked),
+        "awaiting_review": _limited(awaiting_review),
         "rejected_rework": _limited(rejected),
+        "lifecycle": {
+            "owner_required": True,
+            "due_date_required": True,
+            "acceptance_required": True,
+            "detail": "Canonical work is owned, scheduled, and audit-transitioned; submitted work still needs acceptance.",
+        },
     }, ledger
 
 

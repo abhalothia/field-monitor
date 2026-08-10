@@ -139,6 +139,9 @@ def test_portfolio_aggregates_canonical_operations_without_evidence_content(ffl_
     assert result["scope"]["active_allocations"]["items"][0]["id"] == crop_allocation.id
     assert result["work"]["overdue"]["total_count"] == 1
     assert result["work"]["overdue"]["items"][0]["id"] == overdue.id
+    assert result["work"]["open"]["total_count"] == 2
+    assert result["work"]["awaiting_review"]["total_count"] == 0
+    assert result["work"]["lifecycle"]["acceptance_required"] is True
     assert result["work"]["rejected_rework"]["items"][0]["id"] == rejected.id
     assert result["exceptions"]["by_severity"] == {"critical": 1}
     assert result["exceptions"]["open"]["items"][0]["id"] == reported.id
