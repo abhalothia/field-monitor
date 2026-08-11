@@ -11,8 +11,26 @@ from ffl.persistence import repository
 from ffl.communications import persistence as communications_persistence
 from ffl.communications import service as communications_service
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
-from ffl.communications.auth import require_manager
+from ffl.communications.forwarding import verify_forwarded_webhook
+from ffl.communications.auth import active_portal_principal, require_manager
+from ffl.communications.campaigns import (
+    resolve_workflow_escalation,
+    workflow_run_overview,
+)
+from ffl.communications.workflows import (
+    pause_workflow_version,
+    publish_weekly_farmer_workflow,
+    workflow_version,
+    workflow_versions_overview,
+)
+from ffl.communications.reflections import (
+    publish_daily_reflection_workflow,
+    reflection_detail,
+    reflection_review_queue,
+    review_reflection,
+)
 from ffl.services import imports, operations
+from ffl.services.evidence_store import EvidenceStoreError
 
 
 router = APIRouter(prefix="/api/v1")
@@ -72,6 +90,29 @@ class CandidateAcceptRequest(BaseModel):
     evidence_artifact_id: Optional[str] = None
 
 
+class WeeklyWorkflowRequest(BaseModel):
+    portal_id: str
+    template_id: str
+    day_of_week: int = 0
+
+
+class DailyReflectionWorkflowRequest(BaseModel):
+    portal_id: str
+    template_id: str
+    local_time: str = "09:00"
+
+
+class ReflectionReviewRequest(BaseModel):
+    crop_stage: str
+    condition: str
+    support_needed: str
+    summary: str
+
+
+class EscalationResolutionRequest(BaseModel):
+    resolution_note: str
+
+
 def _connection(request: Request):
     return getattr(request.state, "conn", request.app.state.conn)
 
@@ -85,13 +126,73 @@ def _communications_readiness(request: Request) -> dict:
     config = WhatsAppReadinessConfig.from_loopmessage_provider(
         _communication_provider(request),
         receipt_key_configured=bool(request.app.state.communication_receipt_key),
+        context_token_key_configured=(
+            isinstance(request.app.state.communication_context_token_key, str)
+            and len(request.app.state.communication_context_token_key.encode("utf-8")) >= 32
+        ),
         private_worker_attested=bool(request.app.state.private_communications_worker_attested),
+        trusted_forward_authorization_configured=(
+            isinstance(request.app.state.hermes_loopmessage_forward_secret, str)
+            and len(request.app.state.hermes_loopmessage_forward_secret) >= 32
+        ),
     )
     return whatsapp_readiness(config)
 
 
 def _redact_endpoint(endpoint: dict) -> dict:
     return {"id": endpoint["id"], "person_id": endpoint["person_id"], "provider": endpoint["provider"], "address_last4": endpoint["address"][-4:], "locale": endpoint["locale"], "status": endpoint["status"]}
+
+
+def _require_managed_portal(request: Request, portal_id: str) -> None:
+    principal = active_portal_principal(request)
+    if principal is not None and principal.portal_id != portal_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="workflow portal authorization is required",
+        )
+
+
+def _managed_portal(request: Request, portal_id: Optional[str] = None):
+    """Resolve one authorized portal without guessing across tenants."""
+    principal = active_portal_principal(request)
+    if principal is not None:
+        if portal_id is not None and portal_id != principal.portal_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="communication portal authorization is required",
+            )
+        portal_id = principal.portal_id
+    if portal_id is None:
+        portals = _connection(request).execute(
+            """SELECT id, display_name FROM customer_portals
+               WHERE status = 'active' ORDER BY id LIMIT 2""",
+        ).fetchall()
+        if len(portals) != 1:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="communication control requires an explicit portal_id",
+            )
+        return portals[0]
+    portal = _connection(request).execute(
+        """SELECT id, display_name FROM customer_portals
+           WHERE id = ? AND status = 'active'""",
+        (portal_id,),
+    ).fetchone()
+    if portal is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="customer portal not found")
+    _require_managed_portal(request, str(portal["id"]))
+    return portal
+
+
+def _reflection_portal(conn, reflection_id: str) -> Optional[str]:
+    row = conn.execute(
+        """SELECT profile.portal_id
+           FROM communication_farm_reflections reflection
+           JOIN communication_profiles profile ON profile.id = reflection.profile_id
+           WHERE reflection.id = ?""",
+        (reflection_id,),
+    ).fetchone()
+    return None if row is None else str(row["portal_id"])
 
 
 def _runtime_rows(conn, table: str, where: str = "", params: tuple = ()) -> list[dict]:
@@ -389,9 +490,37 @@ async def loopmessage_webhook(request: Request) -> dict:
     try:
         raw_body = await request.body()
         payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("LoopMessage webhook body must be a JSON object")
         event, created = communications_service.receive_webhook(_connection(request), provider, payload, request.app.state.communication_receipt_key)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body if "raw_body" in locals() else b"")
+        return {"status": "quarantined"}
+    return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
+
+
+@router.post("/communications/loopmessage/forwarded")
+async def forwarded_loopmessage_webhook(request: Request) -> dict:
+    """Receive an unchanged LoopMessage body authenticated by Hermes."""
+    raw_body = await request.body()
+    if not verify_forwarded_webhook(
+        request.app.state.hermes_loopmessage_forward_secret,
+        request.headers.get("x-ffl-forwarded-at"),
+        request.headers.get("x-ffl-forward-signature"),
+        raw_body,
+    ):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid Hermes webhook forwarding authorization")
+    provider = _communication_provider(request)
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("LoopMessage webhook body must be a JSON object")
+        event, created = communications_service.receive_webhook(
+            _connection(request), provider, payload,
+            request.app.state.communication_receipt_key, trusted_forward=True,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body)
         return {"status": "quarantined"}
     return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
 
@@ -418,6 +547,252 @@ def communications_health(request: Request, manager_id: str = Depends(require_ma
 def communications_readiness(request: Request, manager_id: str = Depends(require_manager)) -> dict:
     """Show a non-secret, fail-closed WhatsApp readiness report; never enable it."""
     return _communications_readiness(request)
+
+
+@router.get("/communications/control")
+def communications_control(
+    request: Request,
+    portal_id: Optional[str] = None,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    """Return the contact-free manager control plane in one consistent read."""
+    del manager_id
+    portal = _managed_portal(request, portal_id)
+    selected_portal_id = str(portal["id"])
+    try:
+        return {
+            "portal": {"id": selected_portal_id, "name": str(portal["display_name"])},
+            "readiness": _communications_readiness(request),
+            "health": communications_persistence.health(_connection(request)),
+            "reflection_queue": list(reflection_review_queue(
+                _connection(request), portal_id=selected_portal_id,
+            )),
+            "workflows": list(workflow_versions_overview(
+                _connection(request), portal_id=selected_portal_id,
+            )),
+            "runs": list(workflow_run_overview(
+                _connection(request), portal_id=selected_portal_id, limit=50,
+            )),
+        }
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.post("/communications/workflows/weekly", status_code=status.HTTP_201_CREATED)
+def create_weekly_communication_workflow(
+    payload: WeeklyWorkflowRequest,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    """Publish the one bounded weekly farmer workflow for an exact portal."""
+    _require_managed_portal(request, payload.portal_id)
+    try:
+        version = publish_weekly_farmer_workflow(
+            _connection(request),
+            owner_id=manager_id,
+            portal_id=payload.portal_id,
+            template_id=payload.template_id,
+            day_of_week=payload.day_of_week,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+    return asdict(version)
+
+
+@router.post("/communications/workflows/daily-reflection", status_code=status.HTTP_201_CREATED)
+def create_daily_reflection_communication_workflow(
+    payload: DailyReflectionWorkflowRequest,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    """Publish the typed once-per-local-day photo/voice reflection workflow."""
+    _require_managed_portal(request, payload.portal_id)
+    try:
+        return asdict(publish_daily_reflection_workflow(
+            _connection(request), owner_id=manager_id, portal_id=payload.portal_id,
+            template_id=payload.template_id, local_time=payload.local_time,
+        ))
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.get("/communications/admins")
+def communication_admin_roster(
+    request: Request,
+    portal_id: Optional[str] = None,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    """Show the approved two-admin pilot roster without exposing phone numbers."""
+    del manager_id
+    portal_id = str(_managed_portal(request, portal_id)["id"])
+    rows = _connection(request).execute(
+        """SELECT person.id, person.name, membership.portal_role,
+                  membership.membership_status, identity.identity_status,
+                  identity.phone_e164
+           FROM portal_memberships membership
+           JOIN people person ON person.id = membership.person_id
+           LEFT JOIN portal_identities identity ON identity.id = membership.identity_id
+           WHERE membership.portal_id = ? AND membership.portal_role IN ('owner', 'admin')
+             AND membership.membership_status != 'suspended'
+           ORDER BY CASE membership.portal_role WHEN 'owner' THEN 0 ELSE 1 END,
+                    person.name, person.id""",
+        (portal_id,),
+    ).fetchall()
+    admins = [{
+        "id": row["id"], "name": row["name"], "role": row["portal_role"],
+        "approval_status": "approved",
+        "login_status": row["identity_status"] or row["membership_status"],
+        "phone_last4": row["phone_e164"][-4:] if row["phone_e164"] else None,
+    } for row in rows]
+    return {
+        "capacity": 2, "approved_count": len(admins),
+        "over_capacity": len(admins) > 2, "admins": admins,
+    }
+
+
+@router.get("/communications/reflections/{reflection_id}")
+def get_farm_reflection(
+    reflection_id: str,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    del manager_id
+    portal_id = _reflection_portal(_connection(request), reflection_id)
+    if portal_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="farm reflection does not exist")
+    _require_managed_portal(request, portal_id)
+    try:
+        return reflection_detail(_connection(request), reflection_id)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+
+
+@router.post("/communications/reflections/{reflection_id}/review")
+def review_farm_reflection(
+    reflection_id: str,
+    payload: ReflectionReviewRequest,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    portal_id = _reflection_portal(_connection(request), reflection_id)
+    if portal_id is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="farm reflection does not exist")
+    _require_managed_portal(request, portal_id)
+    try:
+        return review_reflection(
+            _connection(request), reflection_id, reviewer_id=manager_id,
+            crop_stage=payload.crop_stage, condition=payload.condition,
+            support_needed=payload.support_needed, summary=payload.summary,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.get("/communications/reflections/media/{evidence_artifact_id}")
+def farm_reflection_media(
+    evidence_artifact_id: str,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> Response:
+    """Stream manager-authorized retained media; never redirect to storage."""
+    del manager_id
+    artifact = _connection(request).execute(
+        """SELECT artifact.content_hash, artifact.storage_reference, artifact.media_type,
+                  profile.portal_id
+           FROM evidence_artifacts artifact
+           JOIN communication_evidence_links link ON link.evidence_artifact_id = artifact.id
+           JOIN communication_attachments attachment ON attachment.id = link.attachment_id
+           JOIN communication_farm_reflection_events reflection_event
+             ON reflection_event.event_id = attachment.event_id
+           JOIN communication_farm_reflections reflection
+             ON reflection.id = reflection_event.reflection_id
+           JOIN communication_profiles profile ON profile.id = reflection.profile_id
+           WHERE artifact.id = ? AND attachment.status = 'retained'
+           LIMIT 1""",
+        (evidence_artifact_id,),
+    ).fetchone()
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="reflection media not found")
+    _require_managed_portal(request, artifact["portal_id"])
+    try:
+        content = request.app.state.evidence_store.get_content_addressed(
+            artifact["storage_reference"], artifact["content_hash"],
+        )
+    except EvidenceStoreError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="private reflection media is unavailable",
+        ) from error
+    return Response(
+        content=content, media_type=artifact["media_type"],
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/communications/workflows/{workflow_version_id}/pause")
+def pause_communication_workflow(
+    workflow_version_id: str,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    del manager_id
+    try:
+        version = workflow_version(_connection(request), workflow_version_id)
+        _require_managed_portal(request, str(version.audience["portal_id"]))
+        return asdict(pause_workflow_version(_connection(request), version.id))
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.get("/communications/workflow-runs")
+def communication_workflow_runs(
+    request: Request,
+    portal_id: Optional[str] = None,
+    limit: int = 200,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    del manager_id
+    principal = active_portal_principal(request)
+    if principal is not None:
+        if portal_id is not None and portal_id != principal.portal_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="workflow portal authorization is required",
+            )
+        portal_id = principal.portal_id
+    try:
+        return {"runs": list(workflow_run_overview(
+            _connection(request), portal_id=portal_id, limit=limit,
+        ))}
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.post("/communications/workflow-escalations/{step_id}/resolve")
+def resolve_communication_workflow_escalation(
+    step_id: str,
+    payload: EscalationResolutionRequest,
+    request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    conn = _connection(request)
+    scope = conn.execute(
+        """SELECT profile.portal_id
+           FROM communication_workflow_run_steps step
+           JOIN communication_workflow_runs run ON run.id = step.workflow_run_id
+           JOIN communication_profiles profile ON profile.id = run.profile_id
+           WHERE step.id = ?""",
+        (step_id,),
+    ).fetchone()
+    if scope is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="workflow escalation not found")
+    _require_managed_portal(request, scope["portal_id"])
+    try:
+        return resolve_workflow_escalation(
+            conn, step_id, manager_id, payload.resolution_note,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
 
 
 @router.post("/communications/prompts/{prompt_id}/no-response")

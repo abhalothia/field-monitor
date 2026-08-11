@@ -15,6 +15,7 @@ from ffl.api.farm_profile_routes import router as farm_profile_router
 from ffl.api.farm_truth_routes import router as farm_truth_router
 from ffl.api.farm_candidate_review_routes import router as farm_candidate_review_router
 from ffl.api.agent_routes import router as agent_router
+from ffl.api.admin_question_routes import router as admin_question_router
 from ffl.api.operating_language_routes import router as operating_language_router
 from ffl.api.field_information_request_routes import router as field_information_request_router
 from ffl.api.field_capture_routes import router as field_capture_router
@@ -173,7 +174,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.conn.close()
 
 
-def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None) -> FastAPI:
+def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, hermes_loopmessage_forward_secret: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="FFL Operating Kernel", lifespan=_lifespan)
     app.state.database_path = database_path or FFL_DATABASE_PATH
     app.state.database_target = database_target(sqlite_path=app.state.database_path)
@@ -210,6 +211,16 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     except ValueError as error:
         raise RuntimeError("FFL_PORTAL_BASE_DOMAIN must be a lower-case hostname") from error
     app.state.communication_receipt_key = communication_receipt_key if communication_receipt_key is not None else os.environ.get("FFL_COMMUNICATION_RECEIPT_KEY")
+    app.state.communication_context_token_key = (
+        communication_context_token_key
+        if communication_context_token_key is not None
+        else os.environ.get("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
+    )
+    app.state.hermes_loopmessage_forward_secret = (
+        hermes_loopmessage_forward_secret
+        if hermes_loopmessage_forward_secret is not None
+        else os.environ.get("FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET")
+    )
     # A browser, webhook, or Vercel preview can never attest a private recovery
     # worker.  Production composition may set this trusted fact only on the
     # dedicated private worker-hosted deployment after the runbook is complete.
@@ -461,6 +472,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     app.include_router(farm_truth_router)
     app.include_router(farm_candidate_review_router)
     app.include_router(agent_router)
+    app.include_router(admin_question_router)
     app.include_router(operating_language_router)
     app.include_router(farm_profile_router)
     app.include_router(portal_router)

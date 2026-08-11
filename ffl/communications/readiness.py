@@ -29,11 +29,13 @@ class WhatsAppReadinessConfig:
     api_configured: bool
     webhook_authorization_configured: bool
     receipt_key_configured: bool
+    context_token_key_configured: bool
     dedicated_sender_configured: bool
     whatsapp_channel_enabled: bool
     whatsapp_capability_proof_verified: bool
     whatsapp_capability_proof_reference_configured: bool
     private_worker_attested: bool
+    template_send_supported: bool = False
 
     @classmethod
     def from_loopmessage_provider(
@@ -41,7 +43,9 @@ class WhatsAppReadinessConfig:
         provider: Any,
         *,
         receipt_key_configured: bool,
+        context_token_key_configured: bool,
         private_worker_attested: bool,
+        trusted_forward_authorization_configured: bool = False,
     ) -> "WhatsAppReadinessConfig":
         """Derive only booleans from a configured LoopMessage adapter.
 
@@ -53,8 +57,12 @@ class WhatsAppReadinessConfig:
         return cls(
             provider=str(getattr(provider, "name", "loopmessage")),
             api_configured=_is_configured(getattr(provider, "organization_api_key", None)),
-            webhook_authorization_configured=_is_configured(getattr(provider, "webhook_authorization", None)),
+            webhook_authorization_configured=(
+                _is_configured(getattr(provider, "webhook_authorization", None))
+                or bool(trusted_forward_authorization_configured)
+            ),
             receipt_key_configured=bool(receipt_key_configured),
+            context_token_key_configured=bool(context_token_key_configured),
             dedicated_sender_configured=_is_configured(getattr(provider, "sender_id", None)),
             whatsapp_channel_enabled=bool(getattr(provider, "whatsapp_channel_enabled", False)),
             whatsapp_capability_proof_verified=(
@@ -64,6 +72,9 @@ class WhatsAppReadinessConfig:
                 getattr(provider, "whatsapp_capability_proof_ref", None)
             ),
             private_worker_attested=bool(private_worker_attested),
+            template_send_supported=bool(
+                getattr(provider, "whatsapp_template_transport_enabled", False)
+            ),
         )
 
 
@@ -80,23 +91,31 @@ def whatsapp_readiness(config: WhatsAppReadinessConfig) -> Dict[str, Any]:
         "api_configured": config.api_configured,
         "webhook_authorization_configured": config.webhook_authorization_configured,
         "receipt_key_configured": config.receipt_key_configured,
+        "context_token_key_configured": config.context_token_key_configured,
         "dedicated_sender_configured": config.dedicated_sender_configured,
         "whatsapp_channel_enabled": config.whatsapp_channel_enabled,
         "whatsapp_capability_proof_verified": config.whatsapp_capability_proof_verified,
         "whatsapp_capability_proof_reference_configured": config.whatsapp_capability_proof_reference_configured,
         "private_worker_attested": config.private_worker_attested,
     }
-    gaps = _gaps(checks)
-    eligible = not gaps
+    inbound_gaps = _gaps(checks)
+    inbound_eligible = not inbound_gaps
+    outbound_gaps = list(inbound_gaps)
+    if inbound_eligible and not config.template_send_supported:
+        outbound_gaps.append("whatsapp_template_send_not_implemented")
+    outbound_eligible = not outbound_gaps
     return {
         "provider": config.provider,
         "transport": "whatsapp_only",
-        "status": "ready" if eligible else "blocked",
-        "live_inbound_eligible": eligible,
-        "live_outbound_eligible": eligible,
+        "status": "ready" if outbound_eligible else (
+            "inbound_ready" if inbound_eligible else "blocked"
+        ),
+        "live_inbound_eligible": inbound_eligible,
+        "live_outbound_eligible": outbound_eligible,
         "checks": checks,
+        "template_send_supported": config.template_send_supported,
         "private_worker_required": True,
-        "gaps": gaps,
+        "gaps": outbound_gaps,
     }
 
 
@@ -107,6 +126,7 @@ def _gaps(checks: Dict[str, bool]) -> List[str]:
         "api_configured": "organization_api_not_configured",
         "webhook_authorization_configured": "webhook_authorization_not_configured",
         "receipt_key_configured": "receipt_key_not_configured",
+        "context_token_key_configured": "context_token_key_not_configured",
         "dedicated_sender_configured": "dedicated_sender_not_configured",
         "whatsapp_channel_enabled": "whatsapp_channel_not_enabled",
         "whatsapp_capability_proof_verified": "whatsapp_sandbox_proof_not_verified",

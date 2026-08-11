@@ -16,6 +16,7 @@ from ffl.services.trackwick_board import (
     reported_source_activity,
     source_relation_exists,
 )
+from ffl.communications.reflections import farm_reflection_timeline
 
 
 _FIELD_RECORD_LIMITATION = "Latest activity reflects canonical non-draft field signals only."
@@ -43,6 +44,7 @@ def farm_record(
     if farm is None:
         return None
     updates = _farm_updates(conn, farm["id"], bounds)
+    reflections = _farm_reflections(conn, farm["id"])
     return {
         "state": "reviewed",
         "kind": "farm",
@@ -51,6 +53,7 @@ def farm_record(
         "now": _farm_now(conn, farm["id"], updates),
         "people": _farm_people(conn, farm["id"]),
         "updates": updates,
+        "reflections": reflections,
         "context": dict(_NOT_ATTRIBUTED_CONTEXT),
         "limitations": [_REPORTED_LIMITATION],
     }
@@ -515,7 +518,38 @@ def _farm_updates(
            ORDER BY operational_block_id""",
         (farm_id,),
     ).fetchall()
-    return _updates_for_fields(conn, [row["operational_block_id"] for row in rows], farm_id, bounds)
+    updates = _updates_for_fields(
+        conn, [row["operational_block_id"] for row in rows], farm_id, bounds,
+    )
+    reflections = _farm_reflections(conn, farm_id)
+    for reflection in reflections["items"]:
+        occurred_at = reflection["reviewed_at"] or reflection["updated_at"]
+        if not _update_within_bounds(occurred_at, bounds):
+            continue
+        updates.append({
+            "id": reflection["id"], "occurred_at": occurred_at,
+            "kind": "daily_farm_reflection", "state": "reviewed",
+            "farm_id": farm_id, "field_id": reflection["field_id"],
+            "field_name": reflection["field_name"], "summary": reflection["summary"],
+            "status": reflection["condition"], "actor": reflection["farmer_name"],
+            "reported_health_score": reflection["reported_health_score"],
+            "evidence_completeness_score": reflection["evidence_completeness_score"],
+            "action": {"kind": "open_farm_reflection", "id": reflection["id"]},
+        })
+    return sorted(
+        updates,
+        key=lambda item: (_timestamp_instant(item["occurred_at"]), item["kind"], item["id"]),
+        reverse=True,
+    )[:_PROFILE_UPDATE_LIMIT]
+
+
+def _farm_reflections(conn, farm_id: str) -> dict[str, Any]:
+    if not source_relation_exists(conn, "communication_farm_reflections"):
+        return {
+            "latest": None, "items": [], "label": "Reported crop health",
+            "limitation": "A reviewed farmer report, not an agronomic diagnosis.",
+        }
+    return farm_reflection_timeline(conn, farm_id)
 
 
 def _updates_for_fields(
@@ -757,12 +791,16 @@ def _farm_directory_item(
 ) -> dict[str, Any]:
     updates = _farm_updates(conn, farm["id"], bounds)
     now = _farm_now(conn, farm["id"], updates)
-    return {
+    reflections = _farm_reflections(conn, farm["id"])
+    item = {
         "state": "reviewed", "kind": "farm", "id": farm["id"], "name": farm["name"],
         "field_count": len(now["fields"]),
         "crops": sorted({row["crop_name"] for row in now["active_allocations"]}),
         "open_work_count": now["open_work_count"], "latest_update_at": now["latest_update_at"],
     }
+    if reflections["latest"] is not None:
+        item["reflection"] = reflections["latest"]
+    return item
 
 
 def _reported_farm_directory(

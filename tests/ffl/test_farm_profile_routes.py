@@ -137,11 +137,12 @@ def worker(ffl_db, users, farm, crop_allocation):
     return result
 
 
-def test_farm_record_has_four_sections_and_labels_reported_events(ffl_db, farm):
+def test_farm_record_has_reviewed_reflections_and_labels_reported_events(ffl_db, farm):
     record = farm_profiles.farm_record(ffl_db, farm.id)
 
     assert set(record) == {
-        "state", "kind", "id", "name", "now", "people", "updates", "context", "limitations",
+        "state", "kind", "id", "name", "now", "people", "updates", "reflections",
+        "context", "limitations",
     }
     assert record["kind"] == "farm"
     assert all(item["state"] in {"reviewed", "reported"} for item in record["updates"])
@@ -149,6 +150,8 @@ def test_farm_record_has_four_sections_and_labels_reported_events(ffl_db, farm):
         "state": "not_attributed",
         "message": "Historical purchase cohorts are not attributed to this farm.",
     }
+    assert record["reflections"]["items"] == []
+    assert record["reflections"]["label"] == "Reported crop health"
     assert "contact_value" not in repr(record)
     assert "provider_identifier" not in repr(record)
     assert "longitude" not in repr(record)
@@ -833,7 +836,7 @@ def test_entity_routes_require_manager_validate_bounds_and_return_safe_records(t
     assert absent_person.json() == {"detail": "person record not found"}
 
 
-def test_command_centre_has_on_demand_profiles_and_muted_whatsapp_status():
+def test_command_centre_has_on_demand_profiles_and_masked_whatsapp_admin_roster():
     source = Path("apps/web/components/command-centre.tsx").read_text()
 
     assert 'readJson<FarmRecord>("/api/v1/farms/" + id)' in source
@@ -842,13 +845,13 @@ def test_command_centre_has_on_demand_profiles_and_muted_whatsapp_status():
     assert 'readJson<PersonContext>("/api/v1/people/" + kind + "/" + id)' in source
     assert 'readJson<ReportedFarmProfile>("/api/v1/reported-farm-profiles/" + id)' in source
     assert "WhatsApp updates" in source
-    assert "Coming soon" in source
-    assert "settings-coming-soon" in source
+    assert '/api/v1/communications/admins' in source
+    assert "phone_last4" in source
+    assert "whatsapp-admin-roster" in source
     assert "canOpenProfiles={Boolean(state.session?.authenticated)}" in source
     assert 'className="profile-locked" href="/login">Sign in to open' in source
     assert "directoryOpener.current = openerId" in source
     assert "document.getElementById(openerId)?.focus()" in source
-    assert '<section className="settings-coming-soon" aria-disabled="true">' in source
 
 
 def test_command_centre_uses_farm_first_entity_profiles():

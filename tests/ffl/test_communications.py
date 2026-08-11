@@ -349,12 +349,12 @@ def test_loopmessage_adapter_builds_documented_payload_without_a_network_call():
         "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
         whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
     )
-    payload = provider.build_send_payload("+15550000001", "FFL work prompt", None, "ffl-prompt-1")
+    payload = provider.build_send_payload("+15550000001", "FFL work prompt", None, "prompt-1")
 
     assert provider.verify_webhook("webhook-token")
     assert not provider.verify_webhook("wrong")
     assert payload == {
-        "contact": "+15550000001", "text": "FFL work prompt", "passthrough": "ffl-prompt-1",
+        "contact": "+15550000001", "text": "FFL work prompt", "passthrough": "ffl:prompt-1",
         "channel": "whatsapp", "sender": "sender-1",
     }
     assert not LoopMessageProvider(
@@ -544,6 +544,18 @@ def test_private_worker_processes_receipts_and_retains_media_with_count_only_ale
         assert attachment["status"] == "retained"
         assert conn.execute("SELECT count(*) FROM communication_evidence_links").fetchone()[0] == 1
         assert repository.get_work_item(conn, work.id).status == "planned"
+
+
+def test_private_worker_requires_context_token_key_before_scheduling(ffl_db, monkeypatch):
+    persistence.create_communications_schema(ffl_db)
+    monkeypatch.delenv("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
+
+    with pytest.raises(ValueError, match="CONTEXT_TOKEN_KEY"):
+        run_once(ffl_db, FakeLoopMessageProvider(), "test-receipt-key")
+
+    assert ffl_db.execute(
+        "SELECT COUNT(*) AS count FROM communication_workflow_runs",
+    ).fetchone()["count"] == 0
 
 
 def test_private_worker_alerts_without_provider_content_when_media_is_terminal(tmp_path):

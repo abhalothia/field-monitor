@@ -153,7 +153,8 @@ def send_work_prompt(
 
 
 def receive_webhook(
-    conn: sqlite3.Connection, provider: CommunicationsProvider, payload: Dict[str, Any], receipt_key: str
+    conn: sqlite3.Connection, provider: CommunicationsProvider, payload: Dict[str, Any], receipt_key: str,
+    *, trusted_forward: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
     if not receipt_key:
         raise ValueError("communications receipt key is not configured")
@@ -162,7 +163,11 @@ def receive_webhook(
     # present, no inbound payload is eligible to enter the FFL workflow.  If
     # the provider does supply a channel, normalize_webhook also requires it
     # to be exactly whatsapp.
-    if not getattr(provider, "whatsapp_capability_enabled", False):
+    direct_capability = bool(getattr(provider, "whatsapp_capability_enabled", False))
+    forwarded_capability = bool(
+        trusted_forward and getattr(provider, "whatsapp_transport_enabled", False)
+    )
+    if not direct_capability and not forwarded_capability:
         raise ValueError("validated WhatsApp capability gate is required for inbound delivery")
     event = provider.normalize_webhook(payload)
     ciphertext = private.seal(
@@ -191,7 +196,10 @@ def process_pending_communications(
     and media references are durable.  A provider replay requeues an unfinished
     receipt immediately; an abandoned claim is recovered after its short lease.
     """
-    if not getattr(provider, "whatsapp_capability_enabled", False):
+    if not (
+        getattr(provider, "whatsapp_capability_enabled", False)
+        or getattr(provider, "whatsapp_transport_enabled", False)
+    ):
         return 0
     now = datetime.now(timezone.utc)
     persistence.release_expired_receipt_claims(conn, now.isoformat())

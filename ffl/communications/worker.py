@@ -23,6 +23,11 @@ from ffl.communications.service import (
     reconcile_outbound_messages,
 )
 from ffl.communications.outbox import dispatch_due_workflows
+from ffl.communications.campaigns import (
+    process_due_workflow_steps,
+    schedule_due_weekly_workflows,
+)
+from ffl.communications.reflections import schedule_due_daily_reflections
 from ffl.config import FFL_DATABASE_PATH
 from ffl.communications import persistence
 from ffl.persistence.database import database_target, open_connection
@@ -32,16 +37,29 @@ from ffl.persistence.schema import create_schema
 AlertSender = Callable[[Dict[str, Any]], None]
 
 
-def run_once(conn, provider, receipt_key: str, alert_sender: Optional[AlertSender] = None) -> Dict[str, int]:
+def run_once(
+    conn,
+    provider,
+    receipt_key: str,
+    alert_sender: Optional[AlertSender] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, int]:
     if not receipt_key:
         raise ValueError("FFL_COMMUNICATION_RECEIPT_KEY is required for the communications worker")
+    context_token_key = os.environ.get("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
+    if not isinstance(context_token_key, str) or len(context_token_key.encode("utf-8")) < 32:
+        raise ValueError("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY is required with at least 32 bytes")
     # Receipt processing invokes the exact-interaction inbound router before
     # any allocation candidate can exist; the worker handles only the sealed
     # receipt and its redacted routing outcome.
+    instant = now or datetime.now(timezone.utc)
     receipts = process_pending_communications(conn, provider, receipt_key)
     admin_query_replies = dispatch_admin_query_replies(conn, provider)
     media = process_pending_communication_media(conn, provider, receipt_key)
-    dispatches = dispatch_due_workflows(conn, provider, datetime.now(timezone.utc))
+    daily_reflections = schedule_due_daily_reflections(conn, instant)
+    scheduled = schedule_due_weekly_workflows(conn, instant)
+    dispatches = dispatch_due_workflows(conn, provider, instant)
+    steps = process_due_workflow_steps(conn, provider, instant)
     reconciled = reconcile_outbound_messages(conn, provider)
     health = persistence.health(conn)
     result = {
@@ -52,8 +70,19 @@ def run_once(conn, provider, receipt_key: str, alert_sender: Optional[AlertSende
         "media_retained": media["retained"],
         "media_retryable": media["retryable"],
         "media_failed": media["failed"],
+        "workflows_scheduled": len(scheduled),
+        "daily_reflections_scheduled": len(daily_reflections),
         "workflows_dispatched": sum(1 for dispatch in dispatches if dispatch.status == "dispatched"),
         "workflows_suppressed": sum(1 for dispatch in dispatches if dispatch.status == "suppressed"),
+        "workflow_reminders_dispatched": sum(
+            1 for step in steps if step.kind == "reminder" and step.status == "dispatched"
+        ),
+        "workflow_reminders_suppressed": sum(
+            1 for step in steps if step.kind == "reminder" and step.status == "suppressed"
+        ),
+        "workflow_escalations_opened": sum(
+            1 for step in steps if step.kind == "escalation" and step.status == "open"
+        ),
         "outbounds_reconciled": reconciled,
         "unknown_delivery_count": health["unknown_delivery_count"],
         "retryable_receipt_count": health["retryable_receipt_count"],

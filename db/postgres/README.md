@@ -87,3 +87,33 @@ run `scripts/backfill_operating_snapshots.py` once. Future imports refresh the
 same facts atomically. It does not predict crop state, diagnose a field, infer
 a farm relationship, or create a boundary; a visit reaches a farm only through
 an existing exact source association.
+
+`0032_agro_communication_workflow_followups.sql` adds the private ordered step
+plan for bounded weekly WhatsApp runs: reminder due times, one-time reminder
+interaction bindings, and manager-owned escalation lifecycle. Apply it after
+`0021`, `0026`, and `0028` and before publishing a weekly workflow. It does not
+enable the provider, create consent, infer a recipient from a phone number, or
+grant browser/Data API access; every reminder still passes through the existing
+final-send gate.
+
+`0033_agro_daily_farm_reflections.sql` adds one review-first reflection per
+farmer/allocation/local date and an append-only link to each exactly correlated
+inbound candidate. Reviewed answers, reported-health score, and evidence-
+completeness score are private server records; photos and voice notes remain in
+content-addressed evidence storage and are streamed only through the manager-
+authorized API. Apply it after `0021` and `0032`. It does not publish a
+template, grant consent, activate a phone identity, or enable LoopMessage.
+
+`0034_agro_close_reviewed_reflection_candidates.sql` repairs pre-release
+reflection evidence candidates that remained in the generic review inbox after
+their farm reflection had already been reviewed. New reviews close those
+candidates atomically; this migration performs the same attribution-preserving
+repair for existing rows. Apply it after `0033`.
+
+`0035_agro_manager_questions.sql` adds the private, append-only audit for
+browser owner/admin questions over prepared operating projections. It stores
+the finite intent, grounded result, source and limitations with an input
+fingerprint; raw question prose is not retained. The migration grants no
+browser access, SQL/tool execution, write capability, or phone-derived
+authority. Apply it after the customer portal and person migrations and keep
+the table outside the Data API.

@@ -41,6 +41,11 @@ def _json(value: Any) -> str:
 def create_communications_schema(conn: sqlite3.Connection) -> None:
     _migrate_legacy_events(conn)
     _migrate_admin_query_reply_columns(conn)
+    # An early local-preview trigger incorrectly made ``published_at`` part of
+    # the immutable capture, which blocked the separately guarded
+    # draft->published transition. Rebuild only that trigger; production
+    # PostgreSQL already uses the reviewed lifecycle function.
+    conn.execute("DROP TRIGGER IF EXISTS communication_workflow_versions_capture_immutable")
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS communication_endpoints (
@@ -305,6 +310,32 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             UNIQUE (profile_id, allocation_id, workflow_version_id, weekly_window)
         );
+        CREATE TABLE IF NOT EXISTS communication_workflow_run_steps (
+            id TEXT PRIMARY KEY,
+            workflow_run_id TEXT NOT NULL REFERENCES communication_workflow_runs(id),
+            sequence_number INTEGER NOT NULL CHECK (sequence_number > 0),
+            kind TEXT NOT NULL CHECK (kind IN ('reminder', 'escalation')),
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN (
+                'pending', 'ready', 'dispatched', 'suppressed', 'failed', 'unknown',
+                'open', 'resolved', 'cancelled'
+            )),
+            interaction_run_id TEXT UNIQUE REFERENCES communication_interaction_runs(id),
+            owner_id TEXT REFERENCES people(id),
+            resolved_by_person_id TEXT REFERENCES people(id),
+            resolution_note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (workflow_run_id, sequence_number),
+            CHECK (
+                (kind = 'reminder' AND owner_id IS NULL)
+                OR (kind = 'escalation' AND owner_id IS NOT NULL)
+            ),
+            CHECK (
+                (status = 'resolved' AND resolved_by_person_id IS NOT NULL AND resolution_note IS NOT NULL)
+                OR (status != 'resolved' AND resolved_by_person_id IS NULL AND resolution_note IS NULL)
+            )
+        );
         CREATE TABLE IF NOT EXISTS communication_events (
             id TEXT PRIMARY KEY,
             provider TEXT NOT NULL,
@@ -349,6 +380,47 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             reviewed_by_person_id TEXT REFERENCES people(id),
             reviewed_at TEXT,
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS communication_farm_reflections (
+            id TEXT PRIMARY KEY,
+            workflow_run_id TEXT NOT NULL UNIQUE REFERENCES communication_workflow_runs(id),
+            farm_id TEXT NOT NULL REFERENCES farms(id),
+            allocation_id TEXT NOT NULL REFERENCES crop_allocations(id),
+            profile_id TEXT NOT NULL REFERENCES communication_profiles(id),
+            reflection_on TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('collecting', 'reviewed', 'rejected')),
+            crop_stage_answer TEXT,
+            condition_answer TEXT CHECK (
+                condition_answer IS NULL OR condition_answer IN ('on_track', 'watch', 'urgent')
+            ),
+            support_answer TEXT,
+            reviewed_summary TEXT,
+            reported_health_score INTEGER CHECK (
+                reported_health_score IS NULL OR reported_health_score BETWEEN 0 AND 100
+            ),
+            evidence_completeness_score INTEGER NOT NULL DEFAULT 0 CHECK (
+                evidence_completeness_score BETWEEN 0 AND 100
+            ),
+            reviewed_by_person_id TEXT REFERENCES people(id),
+            reviewed_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (profile_id, allocation_id, reflection_on),
+            CHECK (
+                (status = 'reviewed' AND reviewed_by_person_id IS NOT NULL AND reviewed_at IS NOT NULL
+                 AND crop_stage_answer IS NOT NULL AND condition_answer IS NOT NULL
+                 AND support_answer IS NOT NULL AND reviewed_summary IS NOT NULL
+                 AND reported_health_score IS NOT NULL)
+                OR (status != 'reviewed' AND reviewed_by_person_id IS NULL AND reviewed_at IS NULL
+                    AND reported_health_score IS NULL)
+            )
+        );
+        CREATE TABLE IF NOT EXISTS communication_farm_reflection_events (
+            id TEXT PRIMARY KEY,
+            reflection_id TEXT NOT NULL REFERENCES communication_farm_reflections(id),
+            event_id TEXT NOT NULL UNIQUE REFERENCES communication_events(id),
+            candidate_id TEXT NOT NULL UNIQUE REFERENCES communication_candidates(id),
+            captured_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS communication_inbound_reviews (
             event_id TEXT PRIMARY KEY REFERENCES communication_events(id),
@@ -404,6 +476,18 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             ON communication_workflow_versions(workflow_id, status, version);
         CREATE INDEX IF NOT EXISTS idx_communication_workflow_runs_version_window
             ON communication_workflow_runs(workflow_version_id, weekly_window);
+        CREATE INDEX IF NOT EXISTS idx_communication_farm_reflections_farm_date
+            ON communication_farm_reflections(farm_id, reflection_on DESC);
+        CREATE INDEX IF NOT EXISTS idx_communication_farm_reflections_review_queue
+            ON communication_farm_reflections(status, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_communication_farm_reflections_allocation
+            ON communication_farm_reflections(allocation_id, reflection_on DESC);
+        CREATE INDEX IF NOT EXISTS idx_communication_farm_reflection_events_reflection
+            ON communication_farm_reflection_events(reflection_id, captured_at);
+        CREATE INDEX IF NOT EXISTS idx_communication_workflow_run_steps_due
+            ON communication_workflow_run_steps(status, due_at, kind);
+        CREATE INDEX IF NOT EXISTS idx_communication_workflow_run_steps_run
+            ON communication_workflow_run_steps(workflow_run_id, sequence_number);
         CREATE INDEX IF NOT EXISTS idx_communication_events_contact ON communication_events(provider, contact_fingerprint);
         CREATE INDEX IF NOT EXISTS idx_communication_admin_queries_person_created
             ON communication_admin_queries(person_id, created_at);
@@ -512,6 +596,23 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         BEGIN
             SELECT RAISE(ABORT, 'communication workflow runs are append-only');
         END;
+        CREATE TRIGGER IF NOT EXISTS communication_workflow_run_steps_capture_immutable
+        BEFORE UPDATE OF id, workflow_run_id, sequence_number, kind, due_at, owner_id, created_at
+        ON communication_workflow_run_steps
+        BEGIN
+            SELECT RAISE(ABORT, 'communication workflow step capture is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS communication_workflow_run_steps_interaction_bind_once
+        BEFORE UPDATE OF interaction_run_id ON communication_workflow_run_steps
+        WHEN OLD.interaction_run_id IS NOT NULL OR NEW.interaction_run_id IS NULL
+        BEGIN
+            SELECT RAISE(ABORT, 'communication workflow step interaction binding is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS communication_workflow_run_steps_no_delete
+        BEFORE DELETE ON communication_workflow_run_steps
+        BEGIN
+            SELECT RAISE(ABORT, 'communication workflow steps are append-only');
+        END;
         """
     )
     _add_column(conn, "communication_templates", "provider_template_id TEXT")
@@ -524,6 +625,36 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "communication_receipts", "lease_expires_at TEXT")
     _add_column(conn, "communication_outbox", "final_send_reserved_at TEXT")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_prompts_logical_action ON communication_prompts(logical_action_key) WHERE logical_action_key IS NOT NULL")
+    # Repair previews created before reflection review atomically closed its
+    # correlated evidence candidates.  The reflection's named reviewer and
+    # timestamp are the authoritative review attribution for this backfill.
+    conn.execute(
+        """UPDATE communication_candidates
+           SET status = 'accepted', accepted_record_type = 'farm_reflection',
+               accepted_record_id = (
+                   SELECT event.reflection_id
+                   FROM communication_farm_reflection_events event
+                   WHERE event.candidate_id = communication_candidates.id
+               ),
+               reviewed_by_person_id = (
+                   SELECT reflection.reviewed_by_person_id
+                   FROM communication_farm_reflection_events event
+                   JOIN communication_farm_reflections reflection ON reflection.id = event.reflection_id
+                   WHERE event.candidate_id = communication_candidates.id
+               ),
+               reviewed_at = (
+                   SELECT reflection.reviewed_at
+                   FROM communication_farm_reflection_events event
+                   JOIN communication_farm_reflections reflection ON reflection.id = event.reflection_id
+                   WHERE event.candidate_id = communication_candidates.id
+               )
+           WHERE status = 'review' AND id IN (
+               SELECT event.candidate_id
+               FROM communication_farm_reflection_events event
+               JOIN communication_farm_reflections reflection ON reflection.id = event.reflection_id
+               WHERE reflection.status = 'reviewed'
+           )""",
+    )
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
@@ -1272,9 +1403,15 @@ def workflow_dispatch_count(
            FROM communication_outbox outbox
            JOIN communication_interaction_runs interaction
              ON interaction.id = outbox.interaction_run_id
-           JOIN communication_workflow_runs run
-             ON run.interaction_run_id = interaction.id
-           WHERE run.profile_id = ? AND run.workflow_version_id = ? AND run.weekly_window = ?
+           LEFT JOIN communication_workflow_runs direct_run
+             ON direct_run.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_run_steps step
+             ON step.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_runs parent_run
+             ON parent_run.id = step.workflow_run_id
+           WHERE COALESCE(direct_run.profile_id, parent_run.profile_id) = ?
+             AND COALESCE(direct_run.workflow_version_id, parent_run.workflow_version_id) = ?
+             AND COALESCE(direct_run.weekly_window, parent_run.weekly_window) = ?
              AND outbox.status = 'dispatched'""",
         (profile_id, workflow_version_id, weekly_window),
     ).fetchone()

@@ -19,7 +19,8 @@ def _provider(**overrides):
 
 def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_attested():
     config = WhatsAppReadinessConfig.from_loopmessage_provider(
-        _provider(), receipt_key_configured=True, private_worker_attested=True
+        _provider(), receipt_key_configured=True, context_token_key_configured=True,
+        private_worker_attested=True
     )
 
     report = whatsapp_readiness(config)
@@ -27,21 +28,23 @@ def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_atte
     assert report == {
         "provider": "loopmessage",
         "transport": "whatsapp_only",
-        "status": "ready",
+        "status": "inbound_ready",
         "live_inbound_eligible": True,
-        "live_outbound_eligible": True,
+        "live_outbound_eligible": False,
         "checks": {
             "api_configured": True,
             "webhook_authorization_configured": True,
             "receipt_key_configured": True,
+            "context_token_key_configured": True,
             "dedicated_sender_configured": True,
             "whatsapp_channel_enabled": True,
             "whatsapp_capability_proof_verified": True,
             "whatsapp_capability_proof_reference_configured": True,
             "private_worker_attested": True,
         },
+        "template_send_supported": False,
         "private_worker_required": True,
-        "gaps": [],
+        "gaps": ["whatsapp_template_send_not_implemented"],
     }
 
 
@@ -55,6 +58,7 @@ def test_readiness_fails_closed_and_reveals_no_secret_or_sender_value():
             whatsapp_capability_proof_ref="",
         ),
         receipt_key_configured=False,
+        context_token_key_configured=False,
         private_worker_attested=False,
     )
 
@@ -67,6 +71,7 @@ def test_readiness_fails_closed_and_reveals_no_secret_or_sender_value():
     assert report["gaps"] == [
         "webhook_authorization_not_configured",
         "receipt_key_not_configured",
+        "context_token_key_not_configured",
         "whatsapp_channel_not_enabled",
         "whatsapp_sandbox_proof_not_verified",
         "whatsapp_sandbox_proof_reference_not_recorded",
@@ -80,6 +85,7 @@ def test_nonempty_proof_is_not_treated_as_a_validated_whatsapp_capability():
     config = WhatsAppReadinessConfig.from_loopmessage_provider(
         _provider(whatsapp_capability_proof="claim-only"),
         receipt_key_configured=True,
+        context_token_key_configured=True,
         private_worker_attested=True,
     )
 
@@ -88,4 +94,21 @@ def test_nonempty_proof_is_not_treated_as_a_validated_whatsapp_capability():
     assert report["checks"]["whatsapp_capability_proof_verified"] is False
     assert report["gaps"] == ["whatsapp_sandbox_proof_not_verified"]
     assert report["live_inbound_eligible"] is False
+    assert report["live_outbound_eligible"] is False
+
+
+def test_hermes_forward_authorization_can_replace_direct_provider_webhook_authorization():
+    config = WhatsAppReadinessConfig.from_loopmessage_provider(
+        _provider(webhook_authorization=""),
+        receipt_key_configured=True,
+        context_token_key_configured=True,
+        private_worker_attested=True,
+        trusted_forward_authorization_configured=True,
+    )
+
+    report = whatsapp_readiness(config)
+
+    assert report["checks"]["webhook_authorization_configured"] is True
+    assert report["status"] == "inbound_ready"
+    assert report["live_inbound_eligible"] is True
     assert report["live_outbound_eligible"] is False

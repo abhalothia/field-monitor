@@ -43,6 +43,20 @@ class AdminQueryResult:
     result: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class AdminQuestionAnswer:
+    actor_person_id: str
+    portal_id: str
+    intent: str
+    arguments: dict[str, str]
+    answer: str
+    result: dict[str, Any]
+    source: str
+    as_of: Optional[str]
+    limitations: tuple[str, ...]
+    links: tuple[dict[str, str], ...]
+
+
 def parse_admin_command(text: str) -> Optional[AdminCommand]:
     """Understand ordinary operating language without making it executable SQL.
 
@@ -97,6 +111,77 @@ def execute_admin_read_command(
         actor_person_id=principal["person_id"], endpoint_id=endpoint_id,
         portal_id=principal["portal_id"], intent=command.intent,
         arguments=command.arguments, reply_text=reply, result=result,
+    )
+
+
+def execute_admin_browser_question(
+    conn, *, actor_person_id: str, portal_id: str, text: str,
+) -> AdminQuestionAnswer:
+    """Answer one browser question for an active portal owner/admin.
+
+    Natural language selects a finite prepared projection. It never becomes
+    SQL, an arbitrary tool call, or a write instruction. The projections are
+    not multi-portal yet, so the same single-active-portal fail-closed guard as
+    the WhatsApp path remains mandatory.
+    """
+    if not isinstance(text, str) or not text.strip() or len(text.strip()) > 500:
+        raise ValueError("admin question must be between 1 and 500 characters")
+    membership = conn.execute(
+        """SELECT membership.portal_role
+           FROM portal_memberships membership
+           JOIN customer_portals portal ON portal.id = membership.portal_id
+           WHERE membership.portal_id = ? AND membership.person_id = ?
+             AND portal.status = 'active' AND membership.membership_status = 'active'
+             AND membership.portal_role IN ('owner', 'admin')""",
+        (portal_id, actor_person_id),
+    ).fetchone()
+    if membership is None or not _single_active_portal(conn, portal_id):
+        raise PermissionError("active portal owner or admin authorization is required")
+    command = parse_admin_command(text)
+    if command is None:
+        raise ValueError("admin question is empty")
+    result, answer = _execute(conn, command)
+    limitations = tuple(
+        str(value) for value in (result.get("limitation"),) if isinstance(value, str) and value
+    )
+    return AdminQuestionAnswer(
+        actor_person_id=actor_person_id,
+        portal_id=portal_id,
+        intent=command.intent,
+        arguments=command.arguments,
+        answer=answer,
+        result=result,
+        source=_answer_source(command.intent),
+        as_of=_answer_as_of(result),
+        limitations=limitations,
+        links=_answer_links(command.intent, result),
+    )
+
+
+def _answer_source(intent: str) -> str:
+    if intent in {"disease.reported.read", "visit.coverage.read", "operating.summary.read"}:
+        return "Reported field source with reviewed operating limitations"
+    return "Reviewed farm operating record"
+
+
+def _answer_as_of(result: dict[str, Any]) -> Optional[str]:
+    for key in ("as_of", "latest_update_at"):
+        value = result.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _answer_links(intent: str, result: dict[str, Any]) -> tuple[dict[str, str], ...]:
+    if intent == "disease.reported.read":
+        return ({"label": "Open disease field view", "href": "/map?show=disease&lens=disease"},)
+    if intent == "visit.coverage.read":
+        return ({"label": "Open farmer follow-up", "href": "/actions"},)
+    if intent in {"farm.status.read", "farm.disease.read"} and result.get("farm_id"):
+        return ({"label": "Open reviewed Farm", "href": "/farms?farm=" + str(result["farm_id"])},)
+    return (
+        {"label": "Open Today", "href": "/home"},
+        {"label": "Open accountable work", "href": "/actions"},
     )
 
 

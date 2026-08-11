@@ -48,13 +48,21 @@ decision needs them; they are not competing tabs.
 | **Field** | A source-evidence map with Disease, Active, and Compliance lenses. | Filter, inspect, and compare a local pattern. | A farm boundary, diagnosis, or causal hotspot. |
 | **Farmers** | Reviewed relationships and safe reported profiles. | Find and open the right person record. | A merged Farms/Farmers object or copied CRM. |
 | **Insights** | The concise operating picture and its evidence gaps. | Follow a decision to its supporting surface. | A generic analytics dashboard. |
-| **Campaigns** | A bounded, source-defined farmer audience. | Choose a reviewed cohort. | An unreviewed contact list or marketing blast. |
+| **Campaigns** | WhatsApp readiness, workflow health, reflection review, escalation resolution, and bounded source-defined audiences. | Review one farm update, resolve one escalation, or choose one reviewed cohort. | A conversation archive, unreviewed contact list, or marketing blast. |
 
 `/actions` is the supporting **Accountable work** route. It shows canonical
 work with a reviewed scope, owner, due date, and audited lifecycle; TrackWick
 task state appears only as separate source reference. `/settings` remains the
 manager-access boundary. `/farms` and `/fields` remain distinct record routes,
 not replacements for Farmers.
+
+The global command surface also provides manager-only **Ask**. It maps a
+question to a finite prepared read projection—operating summary, disease
+reports, visit coverage, or an exact reviewed farm—and returns source, as-of,
+limitations, and links. Only an active portal `owner` or `admin` can use it.
+Raw prose is not retained, and the boundary has no SQL, arbitrary tool, or
+write capability. Until every underlying projection is portal-keyed, it fails
+closed unless exactly one active portal exists.
 
 Cards are deliberately small. Each shows the object's name, one headline
 metric, and only the characteristics that explain that metric. Opening a card

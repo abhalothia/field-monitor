@@ -345,6 +345,19 @@ type PasswordIdentitySummary = {
   access_role: "owner" | "admin" | "field_worker" | "farmer";
   identity_status: "active" | "suspended";
 };
+type WhatsAppAdminRoster = {
+  capacity: number;
+  approved_count: number;
+  over_capacity: boolean;
+  admins: Array<{
+    id: string;
+    name: string;
+    role: "owner" | "admin";
+    approval_status: "approved";
+    login_status: string;
+    phone_last4?: string | null;
+  }>;
+};
 
 type ReviewedFarmDirectoryItem = {
   state: "reviewed";
@@ -356,6 +369,7 @@ type ReviewedFarmDirectoryItem = {
   open_work_count: number;
   latest_update_at?: string | null;
   operating?: OperatingSnapshot;
+  reflection?: ReflectionLatest | null;
 };
 type ReportedFarmDirectoryItem = {
   state: "reported";
@@ -395,6 +409,107 @@ type EntityUpdate = {
   actor?: string | null;
   finding_kind?: string;
   declared_severity?: string;
+  reported_health_score?: number;
+  evidence_completeness_score?: number;
+};
+type ReflectionLatest = {
+  reported_health_score: number;
+  condition: "on_track" | "watch" | "urgent";
+  evidence_completeness_score: number;
+  reflection_on: string;
+  photo_count: number;
+  voice_count: number;
+};
+type ReflectionMedia = {
+  id: string;
+  kind: "photo" | "voice" | "file";
+  media_type: string;
+  size_bytes: number;
+  captured_at: string;
+  url: string;
+};
+type FarmReflection = {
+  id: string;
+  reflection_on: string;
+  status: "reviewed";
+  farmer_name: string;
+  crop_name: string;
+  field_id: string;
+  field_name: string;
+  summary: string;
+  crop_stage: string;
+  condition: "on_track" | "watch" | "urgent";
+  support_needed: string;
+  reported_health_score: number;
+  evidence_completeness_score: number;
+  reviewer_name?: string | null;
+  reviewed_at: string;
+  updated_at: string;
+  media: ReflectionMedia[];
+};
+type ReflectionReviewItem = Omit<FarmReflection, "status" | "summary" | "crop_stage" | "condition" | "support_needed" | "reported_health_score" | "reviewed_at"> & {
+  status: "collecting";
+  summary: null;
+  crop_stage: null;
+  condition: null;
+  support_needed: null;
+  reported_health_score: null;
+  reviewed_at: null;
+};
+type WhatsAppReadiness = {
+  status: "ready" | "inbound_ready" | "blocked";
+  live_inbound_eligible: boolean;
+  live_outbound_eligible: boolean;
+  checks: Record<string, boolean>;
+  template_send_supported: boolean;
+  gaps: string[];
+};
+type CommunicationHealth = {
+  failed_delivery_count: number;
+  unknown_delivery_count: number;
+  awaiting_response_count: number;
+  review_required_count: number;
+  retryable_receipt_count: number;
+  unavailable_media_count: number;
+  failed_media_count: number;
+  identity_review_count: number;
+  context_review_count: number;
+};
+type CommunicationWorkflow = {
+  id: string;
+  workflow_key: string;
+  version: number;
+  purpose: string;
+  status: "draft" | "published" | "paused";
+  trigger: Record<string, unknown>;
+  response_deadline_hours: number;
+  run_count: number;
+  latest_run_at?: string | null;
+  open_escalation_count: number;
+  published_at?: string | null;
+};
+type CommunicationRunStep = {
+  id: string;
+  kind: "reminder" | "escalation";
+  due_at: string;
+  status: string;
+  resolution_note?: string | null;
+};
+type CommunicationWorkflowRun = {
+  id: string;
+  person_name: string;
+  crop_name: string;
+  interaction_status: string;
+  created_at: string;
+  steps: CommunicationRunStep[];
+};
+type CommunicationControl = {
+  portal: { id: string; name: string };
+  readiness: WhatsAppReadiness;
+  health: CommunicationHealth;
+  reflection_queue: ReflectionReviewItem[];
+  workflows: CommunicationWorkflow[];
+  runs: CommunicationWorkflowRun[];
 };
 type FarmRecord = {
   state: "reviewed";
@@ -415,6 +530,12 @@ type FarmRecord = {
   };
   people: EntityPerson[];
   updates: EntityUpdate[];
+  reflections: {
+    latest: ReflectionLatest | null;
+    items: FarmReflection[];
+    label: string;
+    limitation: string;
+  };
   context: { state: string; message: string };
   limitations: string[];
 };
@@ -1119,7 +1240,7 @@ export function CommandCentre({ view }: { view: View }) {
           <div className="profile-menu"><button type="button" className="profile-avatar" onClick={() => { setProfileMenuOpen((current) => !current); setNotificationMenuOpen(false); }} aria-expanded={profileMenuOpen} aria-controls="profile-panel" aria-label="Fortune Farms menu"><img src="/favicon.png" alt="" /></button>{profileMenuOpen ? <div id="profile-panel" className="profile-dropdown"><div className="menu-heading"><strong>Fortune Farms</strong><span>Signed in</span></div><Link href="/settings" onClick={() => setProfileMenuOpen(false)}>Settings</Link><button type="button" onClick={() => void endManagerSession()} disabled={managerBusy}>{managerBusy ? "Logging out…" : "Log out"}</button></div> : null}</div>
         </div>
       </header>
-      {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} /> : null}
+      {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} askEnabled={Boolean(state.session?.authenticated)} /> : null}
       <OwnerPulse state={state} />
 
       {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
@@ -2279,7 +2400,7 @@ function FieldsView({ t, state, canOpenProfiles, accessResolved, expireManagerSe
         : directory.items.length
           ? <><div className="farm-card-grid">{directory.items.map((farm) => farm.state === "reported"
             ? <button id={`reported-farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card reported-candidate-card" key={farm.id} onClick={(event) => void openReportedFarm(farm.destination.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><p className="entity-card-type">Farm to review</p><h3>{farm.name}</h3><p className="farm-card-context">{farm.reported_farmer_name}</p><div className="entity-card-metrics"><span><strong>{count(farm.reported_plot_count || undefined)}</strong> Plots</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span></div><OperatingTags snapshot={farm.operating} limit={2} /><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>
-            : <button id={`farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card" key={farm.id} onClick={(event) => void openFarm(farm.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><p className="entity-card-type">Reviewed farm</p><h3>{farm.name}</h3><p className="farm-card-context">{farm.crops.join(" · ") || "No active crop recorded"}</p><div className="entity-card-metrics"><span><strong>{farm.field_count ? count(farm.field_count) : "—"}</strong> {farm.field_count ? "Fields" : "Field setup pending"}</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span></div><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>)}</div>{canLoadMore ? <div className="directory-more" ref={loadMoreRef}><button className="quiet-button" type="button" onClick={loadNextPage} disabled={directory.loading}>{directory.loading ? "Loading farms…" : "Load more farms"}</button></div> : null}</>
+            : <button id={`farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card" key={farm.id} onClick={(event) => void openFarm(farm.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><div className="farm-card-heading"><div><p className="entity-card-type">Reviewed farm</p><h3>{farm.name}</h3></div>{farm.reflection ? <span className={`health-score health-${farm.reflection.condition}`} aria-label={`Reported crop health ${farm.reflection.reported_health_score} out of 100`}><strong>{farm.reflection.reported_health_score}</strong><small>reported</small></span> : null}</div><p className="farm-card-context">{farm.crops.join(" · ") || "No active crop recorded"}</p><div className="entity-card-metrics"><span><strong>{farm.field_count ? count(farm.field_count) : "—"}</strong> {farm.field_count ? "Fields" : "Field setup pending"}</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span>{farm.reflection ? <span><strong>{farm.reflection.photo_count + farm.reflection.voice_count}</strong> Evidence</span> : null}</div><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>)}</div>{canLoadMore ? <div className="directory-more" ref={loadMoreRef}><button className="quiet-button" type="button" onClick={loadNextPage} disabled={directory.loading}>{directory.loading ? "Loading farms…" : "Load more farms"}</button></div> : null}</>
         : directory.error
           ? <p className="profile-message profile-error" role="alert">{directory.error}</p>
           : <EmptyState title="No farms match these filters." detail="Try another view or search." />}
@@ -2398,6 +2519,12 @@ function FarmRecordPanel({ record, openField, openPerson }: {
         </div>
       </section>
       <section>
+        <h3>Daily crop reflection</h3>
+        {record.reflections.latest ? <div className="reflection-scorecard"><div><p>{record.reflections.label}</p><strong>{record.reflections.latest.reported_health_score}<small>/100</small></strong><span>{roleName(record.reflections.latest.condition)} · {record.reflections.latest.reflection_on}</span></div><div><p>Evidence complete</p><strong>{record.reflections.latest.evidence_completeness_score}<small>%</small></strong><span>{count(record.reflections.latest.photo_count)} photo · {count(record.reflections.latest.voice_count)} voice</span></div></div> : <p className="empty-copy">No reviewed daily reflection yet.</p>}
+        <p className="context-limitation">{record.reflections.limitation}</p>
+        <ReflectionTimeline reflections={record.reflections.items} />
+      </section>
+      <section>
         <h3>People</h3>
         {record.people.length ? <ul className="entity-link-list">{record.people.map((person, index) => <li key={`${person.id}-${person.field_id}-${person.role}`}><button id={`farm-person-${record.id}-${person.id}-${index}`} className="context-link" type="button" onClick={(event) => openPerson(person.kind, person.id, event.currentTarget.id)}><strong>{person.name}</strong><span>{roleName(person.role)} · {person.field_name}</span></button></li>)}</ul> : <p className="empty-copy">No reviewed Farmer or Field Worker relationship is attached.</p>}
       </section>
@@ -2412,6 +2539,21 @@ function FarmRecordPanel({ record, openField, openPerson }: {
       </section>
     </div>
   </div>;
+}
+
+function ReflectionTimeline({ reflections }: { reflections: FarmReflection[] }) {
+  if (!reflections.length) return null;
+  return <ol className="reflection-timeline">{reflections.map((reflection) => {
+    const photos = reflection.media.filter((item) => item.kind === "photo");
+    const voices = reflection.media.filter((item) => item.kind === "voice");
+    return <li key={reflection.id}>
+      <div className="reflection-heading"><div><time dateTime={reflection.reflection_on}>{reflection.reflection_on}</time><strong>{reflection.summary}</strong></div><span className={`health-score health-${reflection.condition}`}><strong>{reflection.reported_health_score}</strong><small>{roleName(reflection.condition)}</small></span></div>
+      {photos.length ? <div className="reflection-photos">{photos.map((photo) => <img key={photo.id} src={photo.url} alt={`Crop update from ${reflection.farmer_name} on ${reflection.reflection_on}`} loading="lazy" />)}</div> : <p className="empty-copy">No retained crop photo.</p>}
+      {voices.map((voice) => <div className="voice-evidence" key={voice.id}><span>Voice memo · reviewed summary</span><audio controls preload="none" src={voice.url}>Voice memo playback is unavailable.</audio></div>)}
+      <dl className="reflection-answers"><div><dt>Crop / work</dt><dd>{reflection.crop_stage}</dd></div><div><dt>Condition</dt><dd>{roleName(reflection.condition)}</dd></div><div><dt>Help needed</dt><dd>{reflection.support_needed}</dd></div></dl>
+      <p className="reflection-review">Reviewed by {reflection.reviewer_name || "an approved manager"} · Evidence {reflection.evidence_completeness_score}% complete</p>
+    </li>;
+  })}</ol>;
 }
 
 function FieldRecordPanel({ record, openFarm, openPerson }: {
@@ -2654,6 +2796,159 @@ function PersonProfileFacts({ profile }: { profile: PersonProfile }) {
   </div>;
 }
 
+function CommunicationsControlPanel({ canRead }: { canRead: boolean }) {
+  const [control, setControl] = useState<CommunicationControl | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [action, setAction] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    if (!canRead) return;
+    setLoading(true); setError(null);
+    try {
+      const { value } = await readJson<CommunicationControl>("/api/v1/communications/control");
+      setControl(value);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "WhatsApp operations could not be read.");
+    } finally { setLoading(false); }
+  }, [canRead]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function post(path: string, body?: Record<string, unknown>) {
+    setAction(path); setError(null);
+    try {
+      const response = await fetch(path, {
+        method: "POST", credentials: "same-origin",
+        headers: body ? { "content-type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The communication control could not be updated.");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The communication control could not be updated.");
+      throw reason;
+    } finally { setAction(null); }
+  }
+
+  if (!canRead) return null;
+  if (!control && loading) return <DirectoryLoadingState label="Reading WhatsApp operations" />;
+  if (!control) return <section className="communication-empty"><strong>WhatsApp operations are unavailable.</strong><p>{error || "Try again after the operating service is available."}</p><button type="button" className="quiet-button" onClick={() => void load()}>Try again</button></section>;
+
+  const attention = control.health.failed_delivery_count + control.health.unknown_delivery_count
+    + control.health.retryable_receipt_count + control.health.failed_media_count
+    + control.health.identity_review_count + control.health.context_review_count;
+  const openEscalations = control.runs.flatMap((run) => run.steps.map((step) => ({ run, step })))
+    .filter(({ step }) => step.kind === "escalation" && step.status === "open");
+  const readinessLabel = control.readiness.live_outbound_eligible
+    ? "Inbound and outbound ready"
+    : control.readiness.live_inbound_eligible
+      ? "Inbound ready · outbound locked"
+      : "Transport locked";
+
+  return <section className="communication-control" aria-label="WhatsApp operations">
+    <div className="communication-control-heading">
+      <div><p className="eyebrow">Admin control · {control.portal.name}</p><h2>WhatsApp operations</h2><p>Review farm evidence, watch delivery truth, and control bounded workflows without opening a conversation archive.</p></div>
+      <div className="communication-control-actions"><span className={`communication-state ${control.readiness.live_outbound_eligible ? "ready" : "attention"}`}>{readinessLabel}</span><button type="button" className="quiet-button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button></div>
+    </div>
+    {error ? <div className="communication-warning" role="alert"><strong>Control update failed.</strong><span>{error}</span></div> : null}
+    <div className="communication-control-metrics">
+      <div><span>Reflections to review</span><strong>{count(control.reflection_queue.length)}</strong><small>Photo and voice evidence</small></div>
+      <div><span>Awaiting response</span><strong>{count(control.health.awaiting_response_count)}</strong><small>Delivery is not completion</small></div>
+      <div><span>Open escalations</span><strong>{count(openEscalations.length)}</strong><small>Require a named resolution</small></div>
+      <div><span>Transport attention</span><strong>{count(attention)}</strong><small>Failure, ambiguity, or routing review</small></div>
+    </div>
+    {!control.readiness.live_outbound_eligible ? <details className="communication-readiness" open>
+      <summary>Why proactive sending is locked</summary>
+      <p>{control.readiness.live_inbound_eligible ? "Inbound evidence can be accepted safely, but proactive templates remain unavailable." : "No live WhatsApp traffic is eligible until the private transport checks pass."}</p>
+      <ul>{control.readiness.gaps.map((gap) => <li key={gap}>{communicationGapLabel(gap)}</li>)}</ul>
+    </details> : null}
+    <section className="communication-review-queue">
+      <div className="communication-section-heading"><div><p className="eyebrow">Human authority</p><h3>Daily reflections to review</h3></div><span>{count(control.reflection_queue.length)} open</span></div>
+      {control.reflection_queue.length
+        ? <div className="reflection-review-list">{control.reflection_queue.map((reflection) => <ReflectionReviewCard key={reflection.id} reflection={reflection} busy={action === `/api/v1/communications/reflections/${reflection.id}/review`} review={(body) => post(`/api/v1/communications/reflections/${reflection.id}/review`, body)} />)}</div>
+        : <p className="communication-calm">No daily reflection is waiting for review.</p>}
+    </section>
+    <section className="communication-workflows">
+      <div className="communication-section-heading"><div><p className="eyebrow">Bounded automation</p><h3>Workflow control</h3></div><span>{count(control.workflows.length)} versions</span></div>
+      {control.workflows.length ? <div className="workflow-control-list">{control.workflows.map((workflow) => <article key={workflow.id}><div><strong>{workflow.purpose === "operational_campaign" ? "Daily farm reflection" : "Weekly farmer check-in"}</strong><span>Version {workflow.version} · {roleName(workflow.status)}</span></div><dl><div><dt>Runs</dt><dd>{count(workflow.run_count)}</dd></div><div><dt>Escalations</dt><dd>{count(workflow.open_escalation_count)}</dd></div><div><dt>Latest</dt><dd>{dateTime(workflow.latest_run_at)}</dd></div></dl>{workflow.status === "published" ? <button type="button" className="quiet-button" disabled={action === `/api/v1/communications/workflows/${workflow.id}/pause`} onClick={() => { if (window.confirm("Pause this workflow? No new runs or reminders will be sent.")) void post(`/api/v1/communications/workflows/${workflow.id}/pause`); }}>{action === `/api/v1/communications/workflows/${workflow.id}/pause` ? "Pausing…" : "Pause"}</button> : <span className="workflow-state">{roleName(workflow.status)}</span>}</article>)}</div> : <p className="communication-calm">No workflow has been published for this portal. Activation remains an explicit setup action.</p>}
+    </section>
+    <section className="communication-escalations">
+      <div className="communication-section-heading"><div><p className="eyebrow">Owned follow-through</p><h3>Open escalations</h3></div><span>{count(openEscalations.length)} open</span></div>
+      {openEscalations.length ? <div className="escalation-list">{openEscalations.map(({ run, step }) => <EscalationResolution key={step.id} run={run} step={step} busy={action === `/api/v1/communications/workflow-escalations/${step.id}/resolve`} resolve={(note) => post(`/api/v1/communications/workflow-escalations/${step.id}/resolve`, { resolution_note: note })} />)}</div> : <p className="communication-calm">No farmer follow-up is waiting for an admin resolution.</p>}
+    </section>
+  </section>;
+}
+
+function ReflectionReviewCard({ reflection, busy, review }: {
+  reflection: ReflectionReviewItem;
+  busy: boolean;
+  review: (body: Record<string, unknown>) => Promise<void>;
+}) {
+  const [cropStage, setCropStage] = useState("");
+  const [condition, setCondition] = useState<"on_track" | "watch" | "urgent">("on_track");
+  const [support, setSupport] = useState("");
+  const [summary, setSummary] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const photos = reflection.media.filter((item) => item.kind === "photo");
+  const voices = reflection.media.filter((item) => item.kind === "voice");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(null);
+    try {
+      await review({ crop_stage: cropStage, condition, support_needed: support, summary });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The reflection could not be reviewed.");
+    }
+  }
+
+  return <article className="reflection-review-card">
+    <div className="reflection-review-context"><div><p className="eyebrow">{reflection.reflection_on} · {reflection.crop_name}</p><h4>{reflection.farmer_name}</h4><span>{reflection.field_name} · updated {updatedAgo(reflection.updated_at)}</span></div><span className={photos.length && voices.length ? "evidence-ready" : "evidence-partial"}>{photos.length} photo · {voices.length} voice</span></div>
+    {photos.length ? <div className="reflection-review-photos">{photos.map((photo) => <img key={photo.id} src={photo.url} alt={`Crop evidence from ${reflection.farmer_name}`} loading="lazy" />)}</div> : null}
+    {voices.map((voice) => <div className="voice-evidence" key={voice.id}><span>Farmer voice memo</span><audio controls preload="none" src={voice.url}>Voice memo playback is unavailable.</audio></div>)}
+    <form className="reflection-review-form" onSubmit={submit}>
+      <label>Crop stage / work<input value={cropStage} onChange={(event) => setCropStage(event.target.value)} maxLength={500} required /></label>
+      <label>Condition<select value={condition} onChange={(event) => setCondition(event.target.value as typeof condition)}><option value="on_track">On track</option><option value="watch">Watch</option><option value="urgent">Urgent</option></select></label>
+      <label>Support needed<input value={support} onChange={(event) => setSupport(event.target.value)} maxLength={500} required /></label>
+      <label className="reflection-summary-field">Reviewed summary<textarea value={summary} onChange={(event) => setSummary(event.target.value)} maxLength={600} rows={3} required /></label>
+      <button className="primary-action" disabled={busy}>{busy ? "Publishing…" : "Publish reviewed reflection"} <span aria-hidden="true">→</span></button>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+    </form>
+  </article>;
+}
+
+function EscalationResolution({ run, step, busy, resolve }: {
+  run: CommunicationWorkflowRun;
+  step: CommunicationRunStep;
+  busy: boolean;
+  resolve: (note: string) => Promise<void>;
+}) {
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(null);
+    try { await resolve(note); } catch (reason) { setError(reason instanceof Error ? reason.message : "The escalation could not be resolved."); }
+  }
+  return <form className="escalation-row" onSubmit={submit}><div><strong>{run.person_name}</strong><span>{run.crop_name} · due {dateTime(step.due_at)}</span></div><label><span className="sr-only">Resolution note</span><input value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} placeholder="How was this resolved?" required /></label><button type="submit" className="quiet-button" disabled={busy}>{busy ? "Saving…" : "Resolve"}</button>{error ? <p className="form-error" role="alert">{error}</p> : null}</form>;
+}
+
+function communicationGapLabel(gap: string) {
+  const labels: Record<string, string> = {
+    organization_api_not_configured: "LoopMessage organization API is not configured.",
+    webhook_authorization_not_configured: "Neither direct webhook authorization nor the Hermes forwarding secret is configured.",
+    receipt_key_not_configured: "The private receipt encryption key is not configured.",
+    context_token_key_not_configured: "The reply-correlation key is not configured.",
+    dedicated_sender_not_configured: "The dedicated WhatsApp sender is not configured.",
+    whatsapp_channel_not_enabled: "The WhatsApp channel is not enabled.",
+    whatsapp_sandbox_proof_not_verified: "The exact WhatsApp sandbox proof is not verified.",
+    whatsapp_sandbox_proof_reference_not_recorded: "The reviewed sandbox proof reference is not recorded.",
+    private_worker_not_attested: "The private communications worker is not attested.",
+    whatsapp_template_send_not_implemented: "The exact LoopMessage proactive-template request contract is not implemented yet.",
+  };
+  return labels[gap] || roleName(gap);
+}
+
 function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
   const [cohort, setCohort] = useState<FarmerCommunicationCohort["key"]>("all_reported_farmers");
   const [board, setBoard] = useState<FarmerCommunicationBoard | null>(null);
@@ -2710,6 +3005,7 @@ function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
       {board ? <span className={`communication-source ${sourceUnavailable ? "attention" : ""}`}>{sourceUnavailable ? "Source needs attention" : `Data through ${dateTime(board.source.data_through || board.source.last_synced_at)}`}</span> : null}
     </div>
     {!canRead ? <section className="communication-empty"><strong>Manager access required</strong><p>Sign in again to build private campaign audiences.</p><Link className="primary-action" href="/login?next=/campaigns">Sign in <span aria-hidden="true">→</span></Link></section> : <>
+      <CommunicationsControlPanel canRead={canRead} />
       <section className="campaign-setup" aria-label="WhatsApp campaign setup">
         <div className="campaign-setup-mark" aria-label="WhatsApp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 4.9A9.6 9.6 0 0 0 3.7 16.3L2.5 21.5l5.3-1.2a9.6 9.6 0 0 0 11.3-15.4ZM12 19.5a7.5 7.5 0 0 1-3.8-1l-.3-.2-3.1.7.7-3-.2-.3A7.5 7.5 0 1 1 12 19.5Zm4.1-5.6c-.2-.1-1.3-.6-1.5-.7s-.4-.1-.5.1-.6.7-.7.8-.2.2-.4.1a6.2 6.2 0 0 1-1.8-1.1 6.8 6.8 0 0 1-1.2-1.5c-.1-.2 0-.3.1-.4l.3-.3.2-.4a.4.4 0 0 0 0-.4l-.7-1.6c-.2-.4-.4-.3-.5-.3h-.5c-.2 0-.4.1-.6.3s-.8.8-.8 1.9.8 2.1.9 2.3a8.5 8.5 0 0 0 3.2 3 11 11 0 0 0 1.1.4c.5.2 1 .2 1.3.1.4 0 1.3-.5 1.5-1s.2-.9.1-1-.2-.1-.4-.2Z" /></svg></div>
         <div><p className="eyebrow">WhatsApp · setup</p><h2>Outbound campaigns are being prepared</h2><p>Audience building is live. Sending stays off until the approved WhatsApp sender, template, and consent records are connected.</p></div>
@@ -2916,9 +3212,28 @@ function SettingsView({ state, managerBusy, logout }: {
       <div><p className="eyebrow">Account</p><h2>Fortune Farms</h2><p>Private workspace</p></div>
       <div className="settings-account-actions"><span className="settings-session-status">Signed in</span><button className="quiet-button settings-logout" type="button" disabled={managerBusy} onClick={() => void logout()}>{managerBusy ? "Logging out…" : "Log out"}</button></div>
     </section>
-    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /></div> : null}
-    <section className="settings-coming-soon" aria-disabled="true"><div><strong>WhatsApp updates</strong><em>Coming soon</em></div><span>Updates will appear here when they are ready.</span></section>
+    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /></div> : null}
   </section>;
+}
+
+function WhatsAppAdmins() {
+  const [roster, setRoster] = useState<WhatsAppAdminRoster | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    let active = true;
+    fetch("/api/v1/communications/admins", { credentials: "same-origin" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("roster unavailable");
+        return await response.json() as WhatsAppAdminRoster;
+      })
+      .then((value) => { if (active) setRoster(value); })
+      .catch(() => { if (active) setUnavailable(true); });
+    return () => { active = false; };
+  }, []);
+  return <details className="password-changer whatsapp-admin-roster" open>
+    <summary>WhatsApp updates · pilot admins</summary>
+    {roster ? <><p className="profile-context">{count(roster.approved_count)} of {count(roster.capacity)} pilot positions approved{roster.over_capacity ? " · roster exceeds pilot capacity" : ""}.</p><ul className="entity-link-list">{roster.admins.map((admin) => <li key={admin.id}><div className="context-link whatsapp-admin-row"><strong>{admin.name}</strong><span>{roleName(admin.role)} · {admin.approval_status} · {roleName(admin.login_status)}{admin.phone_last4 ? ` · ••••${admin.phone_last4}` : ""}</span></div></li>)}</ul>{roster.approved_count < roster.capacity ? <p className="context-limitation">One position remains empty until a named person and confirmed phone are supplied.</p> : null}</> : unavailable ? <p className="empty-copy">The WhatsApp admin roster is unavailable.</p> : <p className="empty-copy">Loading approved admins…</p>}
+  </details>;
 }
 
 function PasswordChanger() {

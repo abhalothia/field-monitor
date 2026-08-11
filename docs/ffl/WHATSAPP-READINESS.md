@@ -15,7 +15,7 @@ The report is fail-closed. Both real inbound and real outbound remain ineligible
 until every check is true:
 
 - organization API access is configured;
-- dashboard webhook authorization is configured;
+- either direct dashboard webhook authorization or the independently signed Hermes forwarding lane is configured;
 - the private receipt key is configured;
 - the dedicated FFL sender is configured;
 - the WhatsApp-only channel gate is enabled;
@@ -41,8 +41,10 @@ the server composition root may add a manager-only `GET
 3. return `whatsapp_readiness(config)` directly.
 
 It must not return a raw provider object or read/send/update provider state.
-The separate LoopMessage dashboard authorization remains solely for the
-provider webhook; it is not manager authentication.
+The LoopMessage dashboard authorization remains solely at the public provider
+webhook. In bridge mode Hermes terminates it and FFL uses
+`FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET`; neither value is manager
+authentication and the two secrets must never be the same.
 
 For the private deployment and WhatsApp sender-proof procedure, use the
 canonical [LoopMessage runbook](LOOPMESSAGE-RUNBOOK.md).

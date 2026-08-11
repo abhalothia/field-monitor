@@ -265,13 +265,18 @@ def _dispatch_details(conn, provider: CommunicationsProvider, run_id: str, now: 
                   profile.portal_id, profile.locale AS profile_locale,
                   workflow.status AS workflow_status, workflow.purpose AS workflow_purpose,
                   workflow.template_id AS workflow_template_id, workflow.quiet_hours_json,
-                  workflow.frequency_cap, workflow_run.weekly_window,
+                  workflow.frequency_cap,
+                  COALESCE(workflow_run.weekly_window, parent_workflow_run.weekly_window) AS weekly_window,
                   prompt.template_id AS legacy_template_id
            FROM communication_interaction_runs interaction
            JOIN communication_endpoints endpoint ON endpoint.id = interaction.endpoint_id
            LEFT JOIN communication_profiles profile ON profile.id = interaction.profile_id
            LEFT JOIN communication_workflow_versions workflow ON workflow.id = interaction.workflow_version_id
            LEFT JOIN communication_workflow_runs workflow_run ON workflow_run.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_run_steps workflow_step
+             ON workflow_step.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_runs parent_workflow_run
+             ON parent_workflow_run.id = workflow_step.workflow_run_id
            LEFT JOIN communication_prompts prompt ON prompt.id = interaction.legacy_prompt_id
            WHERE interaction.id = ?""",
         (run_id,),
@@ -334,7 +339,11 @@ def _approved_template(template, row, provider: CommunicationsProvider) -> bool:
         and template["provider_template_id"]
         and template["provider_approval_state"] == "approved"
         and template["locale"] == row["endpoint_locale"]
-        and getattr(provider, "whatsapp_capability_enabled", False)
+        and getattr(
+            provider,
+            "whatsapp_transport_enabled",
+            getattr(provider, "whatsapp_capability_enabled", False),
+        )
         and getattr(provider, "sender_id", None)
     )
 

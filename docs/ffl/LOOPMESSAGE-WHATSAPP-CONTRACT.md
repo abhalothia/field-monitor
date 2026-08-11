@@ -2,6 +2,14 @@
 
 Status: **BLOCKED — sandbox proof is unavailable.**
 
+The selected-number Hermes-to-FFL transport bridge is implemented dark as of
+11 August 2026. This proves only the internal routing contract: LoopMessage is
+authenticated at Hermes, exact WhatsApp contacts and `ffl:` callbacks are
+forwarded unchanged under a separate five-minute HMAC, and FFL durably
+deduplicates the provider event. It does not prove the missing WhatsApp
+template, reply, media, sender, or delivery wire fields below and therefore
+does not enable production traffic.
+
 This repository does not contain credentials for a named non-production
 LoopMessage sandbox account or an authorized test contact. No message was sent
 while establishing this boundary. Public material did not provide an exact,

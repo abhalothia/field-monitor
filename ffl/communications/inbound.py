@@ -12,10 +12,15 @@ import json
 from typing import Any, Dict, Optional
 
 from ffl.communications import persistence
+from ffl.communications.campaigns import complete_workflow_response
 from ffl.communications.commands import execute_admin_read_command
 from ffl.communications.interactions import (
     find_interaction_for_inbound,
     mark_interaction_responded,
+)
+from ffl.communications.reflections import (
+    capture_reflection_candidate,
+    is_daily_reflection_interaction,
 )
 
 
@@ -119,6 +124,40 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         return _review(conn, event_id, "context_review", "interaction_unresolved")
 
     intent = _intent(event)
+    # A daily reflection is intentionally multimodal and may arrive as several
+    # exact replies (photo, voice note, then text).  Each message becomes a
+    # review candidate on the already-bound allocation; raw prose remains only
+    # in the sealed receipt and no answer is promoted automatically.
+    if is_daily_reflection_interaction(conn, interaction.id) and intent != "opt_out":
+        candidate = persistence.create_candidate(
+            conn,
+            event_id,
+            interaction.legacy_prompt_id,
+            interaction.allocation_id,
+            interaction.work_item_id,
+            endpoint["id"],
+            "signal",
+            {
+                "intent": "submit_evidence",
+                "redacted_summary": "daily_farm_reflection_received",
+                "message_type": event["message_type"],
+                "attachment_ids": [attachment["id"] for attachment in attachments],
+                "context_resolved": True,
+                "interaction_run_id": interaction.id,
+                "observed_at": event.get("raw", {}).get("observed_at"),
+            },
+        )
+        capture_reflection_candidate(
+            conn,
+            interaction_run_id=interaction.id,
+            event_id=event_id,
+            candidate_id=candidate["id"],
+        )
+        _mark_responded(conn, interaction.id)
+        return _persist_outcome(
+            conn, event_id, "review_candidate", interaction_run_id=interaction.id,
+            candidate_id=candidate["id"],
+        )
     if intent is None:
         return _review(conn, event_id, "context_review", "intent_unrecognized")
     # An opt-out must always be honored once the interaction itself is exact;
@@ -215,6 +254,8 @@ def _outcome(row: Dict[str, Any]) -> InboundOutcome:
 
 
 def _mark_responded(conn, interaction_run_id: str) -> None:
+    if complete_workflow_response(conn, interaction_run_id):
+        return
     try:
         mark_interaction_responded(conn, interaction_run_id)
     except ValueError:

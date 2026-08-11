@@ -14,6 +14,13 @@ from ffl.communications.persistence import (
     set_scoped_consent,
     verify_endpoint,
 )
+from ffl.communications.campaigns import (
+    complete_workflow_response,
+    process_due_workflow_steps,
+    schedule_due_weekly_workflows,
+)
+from ffl.communications.fake import FakeLoopMessageProvider
+from ffl.communications.outbox import dispatch_due_workflows
 from ffl.communications.workflows import (
     create_workflow_draft,
     create_workflow_runs,
@@ -27,6 +34,7 @@ from ffl.persistence.database import translate_sqlite_sql
 
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION = ROOT / "db" / "postgres" / "0021_agro_communications_control_plane.sql"
+FOLLOWUP_MIGRATION = ROOT / "db" / "postgres" / "0032_agro_communication_workflow_followups.sql"
 
 
 @pytest.fixture
@@ -84,7 +92,7 @@ def workflow_context(ffl_db, crop_allocation):
         )
     template = create_template(
         ffl_db, "weekly-farmer", 1, "hi-IN", "weekly_farmer_checkin", "Weekly check-in",
-        admin.id,
+        admin.id, provider_template_id="weekly-farmer-v1", provider_approval_state="approved",
     )
     publish_template(ffl_db, template["id"], admin.id)
     return type("WorkflowContext", (), {
@@ -128,10 +136,125 @@ def test_weekly_farmer_workflow_creates_one_run_per_eligible_allocation(workflow
         (workflow_context.profile["id"], workflow_context.second.id),
     ])
     assert all(run.context_token for run in runs)
+    steps = workflow_context.conn.execute(
+        "SELECT kind, due_at, status FROM communication_workflow_run_steps ORDER BY workflow_run_id, sequence_number",
+    ).fetchall()
+    assert len(steps) == 6
+    assert [step["kind"] for step in steps].count("reminder") == 4
+    assert [step["kind"] for step in steps].count("escalation") == 2
+    assert {step["status"] for step in steps} == {"pending"}
     assert create_workflow_runs(
         workflow_context.conn, version.id, due_at="2026-08-10T04:00:00+00:00",
         now="2026-08-10T04:00:00+00:00",
     ) == ()
+
+
+def test_weekly_scheduler_is_safe_on_every_worker_tick(workflow_context):
+    publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    due = "2026-08-10T04:00:00+00:00"
+
+    first = schedule_due_weekly_workflows(workflow_context.conn, due)
+    second = schedule_due_weekly_workflows(workflow_context.conn, due)
+
+    assert len(first) == 2
+    assert second == ()
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS count FROM communication_workflow_runs",
+    ).fetchone()["count"] == 2
+
+
+def test_due_reminders_use_the_same_exactly_once_outbox(workflow_context):
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    runs = create_workflow_runs(
+        workflow_context.conn, version.id,
+        due_at="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
+    )
+    provider = FakeLoopMessageProvider()
+    initial = dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+    )
+
+    reminders = process_due_workflow_steps(
+        workflow_context.conn, provider, "2026-08-11T04:00:00+00:00",
+    )
+    duplicate = process_due_workflow_steps(
+        workflow_context.conn, provider, "2026-08-11T04:00:00+00:00",
+    )
+
+    assert len(runs) == len(initial) == 2
+    assert len(reminders) == 2
+    assert {step.status for step in reminders} == {"dispatched"}
+    assert duplicate == ()
+    assert len(provider.sent) == 4
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS count FROM communication_outbox WHERE status = 'dispatched'",
+    ).fetchone()["count"] == 4
+
+
+def test_correlated_response_cancels_unsent_reminders_and_escalation(workflow_context):
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    create_workflow_runs(
+        workflow_context.conn, version.id,
+        due_at="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
+    )
+    provider = FakeLoopMessageProvider()
+    dispatch_due_workflows(workflow_context.conn, provider, "2026-08-10T04:00:00+00:00")
+    process_due_workflow_steps(workflow_context.conn, provider, "2026-08-11T04:00:00+00:00")
+    reminder = workflow_context.conn.execute(
+        """SELECT interaction_run_id FROM communication_workflow_run_steps
+           WHERE kind = 'reminder' AND status = 'dispatched'
+           ORDER BY workflow_run_id, sequence_number LIMIT 1""",
+    ).fetchone()
+
+    assert complete_workflow_response(workflow_context.conn, reminder["interaction_run_id"])
+    workflow_run = workflow_context.conn.execute(
+        """SELECT workflow_run_id FROM communication_workflow_run_steps
+           WHERE interaction_run_id = ?""",
+        (reminder["interaction_run_id"],),
+    ).fetchone()
+    statuses = workflow_context.conn.execute(
+        """SELECT kind, status FROM communication_workflow_run_steps
+           WHERE workflow_run_id = ? ORDER BY sequence_number""",
+        (workflow_run["workflow_run_id"],),
+    ).fetchall()
+
+    assert [tuple(row) for row in statuses] == [
+        ("reminder", "dispatched"),
+        ("reminder", "cancelled"),
+        ("escalation", "cancelled"),
+    ]
+    assert workflow_context.conn.execute(
+        "SELECT status FROM communication_interaction_runs WHERE id = ?",
+        (reminder["interaction_run_id"],),
+    ).fetchone()["status"] == "responded"
+
+
+def test_unanswered_run_opens_internal_escalation_at_deadline(workflow_context):
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    create_workflow_runs(
+        workflow_context.conn, version.id,
+        due_at="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
+    )
+    provider = FakeLoopMessageProvider()
+    dispatch_due_workflows(workflow_context.conn, provider, "2026-08-10T04:00:00+00:00")
+
+    results = process_due_workflow_steps(
+        workflow_context.conn, provider, "2026-08-13T04:00:00+00:00",
+    )
+
+    assert sum(step.kind == "escalation" and step.status == "open" for step in results) == 2
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS count FROM communication_workflow_run_steps WHERE status = 'open'",
+    ).fetchone()["count"] == 2
+    assert len(provider.sent) == 2
 
 
 def test_workflow_skips_revoked_or_out_of_quiet_hours_targets(workflow_context):
@@ -282,3 +405,9 @@ def test_postgres_workflow_relations_are_private_and_translate(workflow_context)
     assert translate_sqlite_sql(
         "SELECT * FROM communication_workflow_versions WHERE id = ?"
     ) == "SELECT * FROM agro_communication_workflow_versions WHERE id = %s"
+    followups = FOLLOWUP_MIGRATION.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS agro_communication_workflow_run_steps" in followups
+    assert "REVOKE ALL ON TABLE agro_communication_workflow_run_steps FROM PUBLIC" in followups
+    assert translate_sqlite_sql(
+        "SELECT * FROM communication_workflow_run_steps WHERE id = ?"
+    ) == "SELECT * FROM agro_communication_workflow_run_steps WHERE id = %s"

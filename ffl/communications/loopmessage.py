@@ -48,15 +48,30 @@ class LoopMessageProvider:
         )
 
     @property
-    def whatsapp_capability_enabled(self) -> bool:
+    def whatsapp_transport_enabled(self) -> bool:
         return bool(
             self.organization_api_key
-            and self.webhook_authorization
             and self.whatsapp_channel_enabled
             and self.sender_id
             and self.whatsapp_capability_proof == "sandbox-verified"
             and self.whatsapp_capability_proof_ref
         )
+
+    @property
+    def whatsapp_capability_enabled(self) -> bool:
+        """Complete direct-provider lane, retained for backwards compatibility."""
+        return bool(self.webhook_authorization and self.whatsapp_transport_enabled)
+
+    @property
+    def whatsapp_template_transport_enabled(self) -> bool:
+        """Stay false until the exact provider template wire contract exists.
+
+        A capability-proof environment flag cannot make an unimplemented
+        request shape safe.  The manager readiness surface consumes this fact
+        so it cannot claim that proactive outbound traffic is executable while
+        ``send_template`` still refuses every call.
+        """
+        return False
 
     def verify_webhook(self, authorization: Optional[str]) -> bool:
         if not self.webhook_authorization or authorization is None:
@@ -66,7 +81,7 @@ class LoopMessageProvider:
     def send_message(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> SendResult:
         if not self.organization_api_key:
             raise RuntimeError("LoopMessage credentials are not configured")
-        if not self.whatsapp_capability_enabled:
+        if not self.whatsapp_transport_enabled:
             raise RuntimeError("validated WhatsApp capability is not configured")
         payload = self.build_send_payload(contact, text, sender, passthrough)
         response = httpx.post(
@@ -142,12 +157,12 @@ class LoopMessageProvider:
         return AttachmentContent(bytes(content), media_type)
 
     def build_send_payload(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> Dict[str, Any]:
-        if not self.whatsapp_capability_enabled:
+        if not self.whatsapp_transport_enabled:
             raise RuntimeError("validated WhatsApp capability is not configured")
         payload: Dict[str, Any] = {
             "contact": contact,
             "text": text,
-            "passthrough": passthrough,
+            "passthrough": _outbound_passthrough(passthrough),
             "channel": "whatsapp",
         }
         selected_sender = sender or self.sender_id
@@ -168,11 +183,12 @@ class LoopMessageProvider:
         if channel is not None and channel != "whatsapp":
             raise ValueError("LoopMessage inbound channel is not WhatsApp")
         sender = payload.get("sender")
-        if self.whatsapp_capability_enabled:
+        if event == "message_inbound" and self.whatsapp_transport_enabled:
             if not isinstance(sender, str) or not sender:
                 raise ValueError("LoopMessage WhatsApp webhook requires sender")
             if not hmac.compare_digest(sender, self.sender_id):
                 raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
+        passthrough = payload.get("passthrough") if isinstance(payload.get("passthrough"), str) else None
         return {
             "event_id": webhook_id,
             "message_id": str(payload.get("message_id", "")),
@@ -186,7 +202,7 @@ class LoopMessageProvider:
             # The private receipt retains the provider payload for recovery,
             # but ordinary event storage gets only this non-reversible marker.
             "sender_fingerprint": _sender_fingerprint(sender) if isinstance(sender, str) else None,
-            "passthrough": payload.get("passthrough") if isinstance(payload.get("passthrough"), str) else None,
+            "passthrough": _inbound_passthrough(passthrough),
             # The provider correlation field is intentionally unmapped until
             # a non-production sandbox proves its exact wire location.
             "reply_to_message_id": None,
@@ -219,6 +235,18 @@ def _sender_fingerprint(sender: str) -> str:
 def _attachment_reference(event_id: str, source: str) -> str:
     digest = hashlib.sha256(("loopmessage:attachment:" + event_id + ":" + source).encode("utf-8")).hexdigest()
     return "loopmessage-attachment:" + digest
+
+
+def _outbound_passthrough(value: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 996:
+        raise ValueError("LoopMessage passthrough is invalid")
+    return "ffl:" + value
+
+
+def _inbound_passthrough(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    return value[4:] if value.startswith("ffl:") else value
 
 
 def _require_public_host(hostname: str) -> None:

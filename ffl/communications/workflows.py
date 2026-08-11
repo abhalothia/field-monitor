@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -24,7 +25,9 @@ from ffl.communications.policy import may_dispatch
 _PURPOSE = "weekly_farmer_checkin"
 _WORKFLOW_STATES = frozenset({"draft", "published", "paused"})
 _AUDIENCE_KEYS = frozenset({"portal_id", "portal_role", "active_allocation"})
-_TRIGGER_KEYS = frozenset({"kind", "day_of_week"})
+_TRIGGER_KEYS = frozenset({
+    "kind", "day_of_week", "follow_up_hours", "escalate_after_hours",
+})
 _INTENTS = frozenset({
     "confirm", "decline", "report_deviation", "submit_evidence", "request_callback", "help", "opt_out",
 })
@@ -98,6 +101,9 @@ def create_workflow_draft(
     deadline = _positive_int(response_deadline_hours, "response_deadline_hours")
     normalized_quiet_hours = _quiet_hours(quiet_hours)
     normalized_frequency_cap = _optional_positive_int(frequency_cap, "frequency_cap")
+    _validate_trigger_plan(
+        normalized_trigger, deadline, escalation_owner_id,
+    )
     if purpose != _PURPOSE:
         raise ValueError("only weekly_farmer_checkin workflows are supported")
     _person_exists(conn, owner_id, "workflow owner")
@@ -117,8 +123,6 @@ def create_workflow_draft(
         )
         version_number = 1
     else:
-        if workflow["owner_id"] != owner_id:
-            raise ValueError("workflow owner cannot change across versions")
         workflow_id = workflow["id"]
         version_number = int(conn.execute(
             "SELECT COALESCE(MAX(version), 0) AS maximum FROM communication_workflow_versions WHERE workflow_id = ?",
@@ -163,6 +167,9 @@ def publish_weekly_farmer_workflow(
     owner_id: str,
     portal_id: Optional[str] = None,
     template_id: Optional[str] = None,
+    day_of_week: int = 0,
+    follow_up_hours: Sequence[int] = (24, 48),
+    escalate_after_hours: Optional[int] = 72,
 ) -> WorkflowVersion:
     """Create and publish the bounded first workflow without guessing inputs.
 
@@ -177,6 +184,7 @@ def publish_weekly_farmer_workflow(
         if len(portals) != 1:
             raise ValueError("weekly workflow requires an explicit portal_id")
         portal_id = portals[0]["id"]
+    portal_id = _identifier(portal_id, "weekly workflow portal_id")
     if template_id is None:
         templates = conn.execute(
             """SELECT id FROM communication_templates
@@ -186,12 +194,29 @@ def publish_weekly_farmer_workflow(
         if len(templates) != 1:
             raise ValueError("weekly workflow requires an explicit template_id")
         template_id = templates[0]["id"]
+    workflow_key = "weekly-farmer-checkin:" + hashlib.sha256(
+        portal_id.encode("utf-8"),
+    ).hexdigest()[:24]
+    active = conn.execute(
+        """SELECT 1
+           FROM communication_workflows workflow
+           JOIN communication_workflow_versions version ON version.workflow_id = workflow.id
+           WHERE workflow.workflow_key = ? AND version.status = 'published'""",
+        (workflow_key,),
+    ).fetchone()
+    if active is not None:
+        raise ValueError("a weekly workflow is already published for this portal")
     draft = create_workflow_draft(
         conn,
-        workflow_key="weekly-farmer-checkin",
+        workflow_key=workflow_key,
         owner_id=owner_id,
         purpose=_PURPOSE,
-        trigger={"kind": _PURPOSE},
+        trigger={
+            "kind": _PURPOSE,
+            "day_of_week": day_of_week,
+            "follow_up_hours": list(follow_up_hours),
+            "escalate_after_hours": escalate_after_hours,
+        },
         audience={"portal_id": portal_id, "portal_role": "farmer", "active_allocation": True},
         template_id=template_id,
         expected_intents=("confirm", "report_deviation", "submit_evidence", "request_callback", "help"),
@@ -345,6 +370,7 @@ def create_workflow_runs(
                         version.id, interaction.id, weekly_window, created_at.isoformat(),
                     ),
                 )
+                _capture_run_steps(conn, workflow_run_id, version, created_at)
             except sqlite3.IntegrityError:
                 conn.rollback()
                 # Suppress only a confirmed competing weekly-run capture. Any
@@ -395,6 +421,53 @@ def workflow_version(conn, workflow_version_id: str) -> WorkflowVersion:
     )
 
 
+def workflow_versions_overview(
+    conn,
+    *,
+    portal_id: str,
+) -> tuple[dict[str, Any], ...]:
+    """Return contact-free workflow controls for exactly one portal."""
+    portal_id = _identifier(portal_id, "portal_id")
+    rows = conn.execute(
+        """SELECT version.id
+           FROM communication_workflow_versions version
+           ORDER BY version.created_at DESC, version.id DESC""",
+    ).fetchall()
+    result = []
+    for row in rows:
+        version = workflow_version(conn, str(row["id"]))
+        if version.audience.get("portal_id") != portal_id:
+            continue
+        run_summary = conn.execute(
+            """SELECT COUNT(*) AS run_count, MAX(created_at) AS latest_run_at
+               FROM communication_workflow_runs WHERE workflow_version_id = ?""",
+            (version.id,),
+        ).fetchone()
+        escalation_summary = conn.execute(
+            """SELECT COUNT(*) AS open_count
+               FROM communication_workflow_run_steps step
+               JOIN communication_workflow_runs run ON run.id = step.workflow_run_id
+               WHERE run.workflow_version_id = ? AND step.kind = 'escalation'
+                 AND step.status = 'open'""",
+            (version.id,),
+        ).fetchone()
+        result.append({
+            "id": version.id,
+            "workflow_key": version.workflow_key,
+            "version": version.version,
+            "purpose": version.purpose,
+            "status": version.status,
+            "trigger": dict(version.trigger),
+            "template_id": version.template_id,
+            "response_deadline_hours": version.response_deadline_hours,
+            "run_count": int(run_summary["run_count"]),
+            "latest_run_at": run_summary["latest_run_at"],
+            "open_escalation_count": int(escalation_summary["open_count"]),
+            "published_at": version.published_at,
+        })
+    return tuple(result)
+
+
 def _validate_publishable(conn, version: WorkflowVersion) -> None:
     if version.purpose != _PURPOSE:
         raise ValueError("unsupported workflow purpose")
@@ -404,6 +477,9 @@ def _validate_publishable(conn, version: WorkflowVersion) -> None:
     _positive_int(version.response_deadline_hours, "response_deadline_hours")
     _quiet_hours(version.quiet_hours)
     _optional_positive_int(version.frequency_cap, "frequency_cap")
+    _validate_trigger_plan(
+        version.trigger, version.response_deadline_hours, version.escalation_owner_id,
+    )
     _template(conn, version.template_id, version.purpose, published=True)
 
 
@@ -465,7 +541,79 @@ def _trigger(value: Mapping[str, Any]) -> Mapping[str, Any]:
     result = {"kind": _PURPOSE}
     if day is not None:
         result["day_of_week"] = day
+    follow_ups = value.get("follow_up_hours")
+    if follow_ups is not None:
+        if (
+            not isinstance(follow_ups, (list, tuple))
+            or not follow_ups
+            or len(follow_ups) > 3
+            or any(
+                not isinstance(offset, int) or isinstance(offset, bool) or offset <= 0
+                for offset in follow_ups
+            )
+            or list(follow_ups) != sorted(set(follow_ups))
+        ):
+            raise ValueError("workflow follow-up hours are invalid")
+        result["follow_up_hours"] = list(follow_ups)
+    escalation = value.get("escalate_after_hours")
+    if escalation is not None:
+        if not isinstance(escalation, int) or isinstance(escalation, bool) or escalation <= 0:
+            raise ValueError("workflow escalation hours are invalid")
+        result["escalate_after_hours"] = escalation
     return result
+
+
+def _validate_trigger_plan(
+    trigger: Mapping[str, Any],
+    response_deadline_hours: int,
+    escalation_owner_id: Optional[str],
+) -> None:
+    follow_ups = tuple(trigger.get("follow_up_hours", ()))
+    escalation = trigger.get("escalate_after_hours")
+    if any(offset >= response_deadline_hours for offset in follow_ups):
+        raise ValueError("workflow follow-ups must precede the response deadline")
+    if escalation is not None:
+        if escalation > response_deadline_hours:
+            raise ValueError("workflow escalation cannot follow the response deadline")
+        if follow_ups and escalation <= follow_ups[-1]:
+            raise ValueError("workflow escalation must follow every reminder")
+        if escalation_owner_id is None:
+            raise ValueError("workflow escalation requires an escalation owner")
+
+
+def _capture_run_steps(
+    conn, workflow_run_id: str, version: WorkflowVersion, created_at: datetime,
+) -> None:
+    sequence = 0
+    timestamp = created_at.isoformat()
+    for offset in version.trigger.get("follow_up_hours", ()):
+        sequence += 1
+        conn.execute(
+            """INSERT INTO communication_workflow_run_steps
+               (id, workflow_run_id, sequence_number, kind, due_at, status,
+                interaction_run_id, owner_id, resolved_by_person_id, resolution_note,
+                created_at, updated_at)
+               VALUES (?, ?, ?, 'reminder', ?, 'pending', NULL, NULL, NULL, NULL, ?, ?)""",
+            (
+                str(uuid.uuid4()), workflow_run_id, sequence,
+                (created_at + timedelta(hours=offset)).isoformat(), timestamp, timestamp,
+            ),
+        )
+    escalation = version.trigger.get("escalate_after_hours")
+    if escalation is not None:
+        sequence += 1
+        conn.execute(
+            """INSERT INTO communication_workflow_run_steps
+               (id, workflow_run_id, sequence_number, kind, due_at, status,
+                interaction_run_id, owner_id, resolved_by_person_id, resolution_note,
+                created_at, updated_at)
+               VALUES (?, ?, ?, 'escalation', ?, 'pending', NULL, ?, NULL, NULL, ?, ?)""",
+            (
+                str(uuid.uuid4()), workflow_run_id, sequence,
+                (created_at + timedelta(hours=escalation)).isoformat(),
+                version.escalation_owner_id, timestamp, timestamp,
+            ),
+        )
 
 
 def _intents(value: Sequence[str]) -> Tuple[str, ...]:

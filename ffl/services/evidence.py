@@ -22,6 +22,12 @@ ALLOWED_MEDIA_TYPES = {
     "application/zip",
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/ogg",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/webm",
+    "audio/wav",
 }
 MAX_DIRECT_EVIDENCE_BYTES = 3 * 1024 * 1024
 

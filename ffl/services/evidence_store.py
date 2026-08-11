@@ -31,6 +31,9 @@ class EvidenceStore(Protocol):
     def put_content_addressed(self, content_hash: str, content: bytes, media_type: str) -> str:
         """Retain bytes once and return a non-public immutable reference."""
 
+    def get_content_addressed(self, storage_reference: str, content_hash: str) -> bytes:
+        """Read immutable bytes after the application has authorized access."""
+
 
 class LocalEvidenceStore:
     """Small filesystem store for local development and deterministic tests."""
@@ -44,6 +47,22 @@ class LocalEvidenceStore:
         _write_content_once(self.directory / content_hash, content)
         return str(self.directory / content_hash)
 
+    def get_content_addressed(self, storage_reference: str, content_hash: str) -> bytes:
+        expected = (self.directory / content_hash).resolve()
+        try:
+            supplied = Path(storage_reference).resolve()
+        except (TypeError, ValueError, OSError) as error:
+            raise EvidenceStoreError("private evidence reference is invalid") from error
+        if supplied != expected or expected.parent != self.directory.resolve():
+            raise EvidenceStoreError("private evidence reference is invalid")
+        try:
+            content = expected.read_bytes()
+        except OSError as error:
+            raise EvidenceStoreError("private evidence is unavailable") from error
+        if hashlib.sha256(content).hexdigest() != content_hash:
+            raise EvidenceStoreError("private evidence integrity check failed")
+        return content
+
 
 class UnavailableEvidenceStore:
     """Fail closed instead of silently storing evidence in Vercel's /tmp."""
@@ -52,6 +71,9 @@ class UnavailableEvidenceStore:
         self.detail = detail
 
     def put_content_addressed(self, content_hash: str, content: bytes, media_type: str) -> str:
+        raise EvidenceStoreUnavailable(self.detail)
+
+    def get_content_addressed(self, storage_reference: str, content_hash: str) -> bytes:
         raise EvidenceStoreUnavailable(self.detail)
 
 
@@ -128,6 +150,19 @@ class SupabasePrivateEvidenceStore:
         if read_status == 200 and hashlib.sha256(established).hexdigest() == content_hash:
             return "supabase://{0}/{1}".format(self.bucket, object_path)
         raise EvidenceStoreError("existing private evidence object does not match its content hash")
+
+    def get_content_addressed(self, storage_reference: str, content_hash: str) -> bytes:
+        expected_path = self._object_path(content_hash)
+        if storage_reference != "supabase://{0}/{1}".format(self.bucket, expected_path):
+            raise EvidenceStoreError("private evidence reference is invalid")
+        status, content = self._requester(
+            "GET", self._object_url("authenticated", expected_path), None, self._headers()
+        )
+        if status != 200:
+            raise EvidenceStoreError("private evidence is unavailable")
+        if hashlib.sha256(content).hexdigest() != content_hash:
+            raise EvidenceStoreError("private evidence integrity check failed")
+        return content
 
 
 def evidence_store_from_environment() -> EvidenceStore:
