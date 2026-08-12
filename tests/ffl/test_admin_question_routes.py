@@ -44,11 +44,11 @@ def test_aakash_owner_and_daksh_admin_can_ask_the_same_grounded_questions(tmp_pa
         )
         _active_membership(
             app.state.conn, portal_id="fortune-portal", person_id=aakash.id,
-            phone_e164="+919354568742", role="owner", now=now,
+            phone_e164="+15550101001", role="owner", now=now,
         )
         _active_membership(
             app.state.conn, portal_id="fortune-portal", person_id=daksh.id,
-            phone_e164="+16092975251", role="admin", now=now,
+            phone_e164="+15550101002", role="admin", now=now,
         )
 
         for person, expected_role in ((aakash, "owner"), (daksh, "admin")):

@@ -289,6 +289,12 @@ def _dispatch_details(conn, provider: CommunicationsProvider, run_id: str, now: 
     template = conn.execute("SELECT * FROM communication_templates WHERE id = ?", (template_id,)).fetchone()
     if not _approved_template(template, row, provider):
         return None
+    # The provider configuration can prove that a WhatsApp lane exists, but
+    # that is not proof that this adapter has the exact approved-template
+    # request contract.  Suppress before claiming an outbox attempt so an
+    # intentionally unimplemented send cannot become a false "unknown".
+    if not provider.whatsapp_template_transport_enabled:
+        return {"allowed": False, "code": "template_transport_not_enabled"}, template, row, {}
     parameters: Dict[str, str] = {}
     if not _valid_parameters(parameters):
         return None

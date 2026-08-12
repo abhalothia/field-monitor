@@ -13,6 +13,7 @@ from ffl.communications import inbound as inbound_module
 from ffl.communications import persistence
 from ffl.communications.fake import FakeLoopMessageProvider
 from ffl.communications.interactions import context_token_for_run, find_interaction_for_dispatch_callback, interaction_run
+from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.outbox import (
     _valid_parameters,
     dispatch_due_workflows,
@@ -125,6 +126,31 @@ def test_hermes_forwarded_inbound_does_not_require_duplicate_direct_webhook_auth
 
     assert result.status == "dispatched"
     assert len(provider.sent) == 1
+
+
+def test_dispatch_suppresses_unimplemented_template_transport_before_claiming_send(dispatch_context):
+    provider = LoopMessageProvider(
+        organization_api_key="configured-loopmessage-key",
+        sender_id="configured-whatsapp-sender",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="verified-contract-evidence",
+    )
+    assert provider.whatsapp_transport_enabled is True
+    assert provider.whatsapp_template_transport_enabled is False
+
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        datetime(2026, 8, 10, 4, 0, tzinfo=timezone.utc),
+        context_token=dispatch_context.run.context_token,
+    )
+
+    outbox = persistence.outbox_entry(dispatch_context.conn, dispatch_context.run.interaction_run_id)
+    assert result.status == "suppressed"
+    assert result.reason == "template_transport_not_enabled"
+    assert outbox["status"] == "suppressed"
+    assert outbox["policy_code"] == "template_transport_not_enabled"
+    assert outbox["final_send_reserved_at"] is None
 
 
 def test_dispatch_refuses_revoked_consent_without_calling_provider(dispatch_context):

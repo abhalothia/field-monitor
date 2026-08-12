@@ -1828,25 +1828,100 @@ def review_candidate(conn: sqlite3.Connection, candidate_id: str, status: str, r
     return get_candidate(conn, candidate_id)  # type: ignore[return-value]
 
 
-def inbox(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    rows = conn.execute("SELECT id, kind, status, allocation_id, work_item_id, created_at FROM communication_candidates WHERE status = 'review' ORDER BY created_at").fetchall()
+def inbox(conn: sqlite3.Connection, portal_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Return review candidates, optionally limited to one proven portal.
+
+    Historic/unresolved events have no portal authority and deliberately do
+    not appear in a customer portal view.  Internal manager callers can still
+    review that operational backlog without inferring a tenant from a phone.
+    """
+    if portal_id is None:
+        rows = conn.execute(
+            "SELECT id, kind, status, allocation_id, work_item_id, created_at "
+            "FROM communication_candidates WHERE status = 'review' ORDER BY created_at",
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT candidate.id, candidate.kind, candidate.status,
+                      candidate.allocation_id, candidate.work_item_id, candidate.created_at
+               FROM communication_candidates candidate
+               JOIN communication_inbound_outcomes outcome
+                 ON outcome.candidate_id = candidate.id
+               JOIN communication_interaction_runs interaction
+                 ON interaction.id = outcome.interaction_run_id
+               JOIN communication_profiles profile ON profile.id = interaction.profile_id
+               WHERE candidate.status = 'review' AND profile.portal_id = ?
+               ORDER BY candidate.created_at""",
+            (portal_id,),
+        ).fetchall()
     return [dict(row) for row in rows]
 
 
-def health(conn: sqlite3.Connection) -> Dict[str, int]:
-    failed = conn.execute("SELECT count(*) FROM communication_prompts WHERE status = 'failed'").fetchone()[0]
-    awaiting = conn.execute("SELECT count(*) FROM communication_prompts WHERE status IN ('accepted', 'delivered')").fetchone()[0]
-    review = conn.execute("SELECT count(*) FROM communication_candidates WHERE status = 'review'").fetchone()[0]
-    unknown = conn.execute("SELECT count(*) FROM communication_prompts WHERE status = 'unknown'").fetchone()[0]
-    retryable_receipts = conn.execute("SELECT count(*) FROM communication_receipts WHERE status = 'retryable'").fetchone()[0]
-    unavailable_media = conn.execute("SELECT count(*) FROM communication_attachments WHERE status = 'unavailable'").fetchone()[0]
-    failed_media = conn.execute("SELECT count(*) FROM communication_attachments WHERE status = 'failed'").fetchone()[0]
-    identity_reviews = conn.execute(
-        "SELECT count(*) FROM communication_inbound_reviews WHERE state = 'identity_review'",
-    ).fetchone()[0]
-    context_reviews = conn.execute(
-        "SELECT count(*) FROM communication_inbound_reviews WHERE state = 'context_review'",
-    ).fetchone()[0]
+def health(conn: sqlite3.Connection, portal_id: Optional[str] = None) -> Dict[str, int]:
+    """Report global or portal-proven communications health without leakage."""
+    if portal_id is None:
+        failed = conn.execute("SELECT count(*) FROM communication_prompts WHERE status = 'failed'").fetchone()[0]
+        awaiting = conn.execute("SELECT count(*) FROM communication_prompts WHERE status IN ('accepted', 'delivered')").fetchone()[0]
+        review = conn.execute("SELECT count(*) FROM communication_candidates WHERE status = 'review'").fetchone()[0]
+        unknown = conn.execute("SELECT count(*) FROM communication_prompts WHERE status = 'unknown'").fetchone()[0]
+        retryable_receipts = conn.execute("SELECT count(*) FROM communication_receipts WHERE status = 'retryable'").fetchone()[0]
+        unavailable_media = conn.execute("SELECT count(*) FROM communication_attachments WHERE status = 'unavailable'").fetchone()[0]
+        failed_media = conn.execute("SELECT count(*) FROM communication_attachments WHERE status = 'failed'").fetchone()[0]
+        identity_reviews = conn.execute(
+            "SELECT count(*) FROM communication_inbound_reviews WHERE state = 'identity_review'",
+        ).fetchone()[0]
+        context_reviews = conn.execute(
+            "SELECT count(*) FROM communication_inbound_reviews WHERE state = 'context_review'",
+        ).fetchone()[0]
+    else:
+        prompt_count = """SELECT count(*)
+                          FROM communication_prompts prompt
+                          JOIN communication_interaction_runs interaction
+                            ON interaction.legacy_prompt_id = prompt.id
+                          JOIN communication_profiles profile ON profile.id = interaction.profile_id
+                          WHERE profile.portal_id = ? AND prompt.status {condition}"""
+        event_count = """SELECT count(*)
+                         FROM {table} item
+                         JOIN communication_inbound_outcomes outcome ON outcome.event_id = item.event_id
+                         JOIN communication_interaction_runs interaction
+                           ON interaction.id = outcome.interaction_run_id
+                         JOIN communication_profiles profile ON profile.id = interaction.profile_id
+                         WHERE profile.portal_id = ? AND {condition}"""
+        failed = conn.execute(prompt_count.format(condition="= 'failed'"), (portal_id,)).fetchone()[0]
+        awaiting = conn.execute(
+            prompt_count.format(condition="IN ('accepted', 'delivered')"), (portal_id,),
+        ).fetchone()[0]
+        unknown = conn.execute(prompt_count.format(condition="= 'unknown'"), (portal_id,)).fetchone()[0]
+        review = conn.execute(
+            """SELECT count(*)
+               FROM communication_candidates candidate
+               JOIN communication_inbound_outcomes outcome ON outcome.candidate_id = candidate.id
+               JOIN communication_interaction_runs interaction
+                 ON interaction.id = outcome.interaction_run_id
+               JOIN communication_profiles profile ON profile.id = interaction.profile_id
+               WHERE profile.portal_id = ? AND candidate.status = 'review'""",
+            (portal_id,),
+        ).fetchone()[0]
+        retryable_receipts = conn.execute(
+            event_count.format(table="communication_receipts", condition="item.status = 'retryable'"),
+            (portal_id,),
+        ).fetchone()[0]
+        unavailable_media = conn.execute(
+            event_count.format(table="communication_attachments", condition="item.status = 'unavailable'"),
+            (portal_id,),
+        ).fetchone()[0]
+        failed_media = conn.execute(
+            event_count.format(table="communication_attachments", condition="item.status = 'failed'"),
+            (portal_id,),
+        ).fetchone()[0]
+        identity_reviews = conn.execute(
+            event_count.format(table="communication_inbound_reviews", condition="item.state = 'identity_review'"),
+            (portal_id,),
+        ).fetchone()[0]
+        context_reviews = conn.execute(
+            event_count.format(table="communication_inbound_reviews", condition="item.state = 'context_review'"),
+            (portal_id,),
+        ).fetchone()[0]
     return {
         "failed_delivery_count": failed,
         "unknown_delivery_count": unknown,

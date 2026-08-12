@@ -72,6 +72,11 @@ class ProviderAmbiguousError(RuntimeError):
 class CommunicationsProvider(Protocol):
     name: str
 
+    @property
+    def whatsapp_template_transport_enabled(self) -> bool:
+        """Whether this adapter can safely submit the approved template wire format."""
+        ...
+
     def verify_webhook(self, authorization: Optional[str]) -> bool:
         ...
 

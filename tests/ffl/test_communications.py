@@ -2,11 +2,13 @@ from pathlib import Path
 import hashlib
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ffl.app import create_app
+from ffl.api import routes as routes_module
 from ffl.communications import persistence
 from ffl.communications import private
 from ffl.communications.fake import FakeLoopMessageProvider
@@ -819,3 +821,48 @@ def test_manager_candidate_detail_is_narrow_redacted_and_not_an_archive(tmp_path
         rejected = client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id))
         assert rejected.status_code == 200
         assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 404
+
+
+def test_portal_manager_cannot_read_or_mutate_another_portals_communications(tmp_path, monkeypatch):
+    for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        _inbound(
+            client, provider, "tenant-isolation-event", text="REPORT_DEVIATION",
+            reply_to_message_id=prompt["provider_message_id"],
+        )
+        candidate_id = client.get("/api/v1/communications/inbox").json()["candidates"][0]["id"]
+        conn.execute(
+            "INSERT INTO customer_portals VALUES (?, ?, ?, ?, 'active', ?)",
+            ("other-portal", "other-portal", "Other Portal", "other.example.test", "2026-08-11T12:00:00+00:00"),
+        )
+        conn.commit()
+
+        monkeypatch.setattr(
+            routes_module, "active_portal_principal",
+            lambda request: SimpleNamespace(portal_id="other-portal"),
+        )
+        assert client.get("/api/v1/communications/inbox").json()["candidates"] == []
+        assert client.get("/api/v1/communications/health").json()["review_required_count"] == 0
+        assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 404
+        assert client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id)).status_code == 404
+        assert client.post("/api/v1/communications/prompts/{}/no-response".format(prompt["id"])).status_code == 404
+        assert client.post(
+            "/api/v1/communication-endpoints",
+            json={
+                "person_id": seed["operator_id"], "provider": "loopmessage",
+                "address": "+15550109999", "locale": "hi-IN",
+            },
+        ).status_code == 404
+        assert conn.execute(
+            "SELECT status FROM communication_candidates WHERE id = ?", (candidate_id,),
+        ).fetchone()["status"] == "review"
+
+        monkeypatch.setattr(
+            routes_module, "active_portal_principal",
+            lambda request: SimpleNamespace(portal_id="legacy-prompt-portal"),
+        )
+        visible = client.get("/api/v1/communications/inbox").json()["candidates"]
+        assert [item["id"] for item in visible] == [candidate_id]
+        assert client.get("/api/v1/communications/health").json()["review_required_count"] == 1
+        assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 200
+        assert client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id)).status_code == 200

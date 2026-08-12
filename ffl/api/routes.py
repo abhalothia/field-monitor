@@ -195,6 +195,55 @@ def _reflection_portal(conn, reflection_id: str) -> Optional[str]:
     return None if row is None else str(row["portal_id"])
 
 
+def _candidate_portal(conn, candidate_id: str) -> Optional[str]:
+    """Return a candidate's proven portal, never deriving it from contact data."""
+    row = conn.execute(
+        """SELECT profile.portal_id
+           FROM communication_candidates candidate
+           JOIN communication_inbound_outcomes outcome ON outcome.candidate_id = candidate.id
+           JOIN communication_interaction_runs interaction
+             ON interaction.id = outcome.interaction_run_id
+           JOIN communication_profiles profile ON profile.id = interaction.profile_id
+           WHERE candidate.id = ?""",
+        (candidate_id,),
+    ).fetchone()
+    return None if row is None else str(row["portal_id"])
+
+
+def _prompt_portal(conn, prompt_id: str) -> Optional[str]:
+    """Return a legacy prompt's portal only when its run captured that authority."""
+    row = conn.execute(
+        """SELECT profile.portal_id
+           FROM communication_prompts prompt
+           JOIN communication_interaction_runs interaction ON interaction.legacy_prompt_id = prompt.id
+           JOIN communication_profiles profile ON profile.id = interaction.profile_id
+           WHERE prompt.id = ?""",
+        (prompt_id,),
+    ).fetchone()
+    return None if row is None else str(row["portal_id"])
+
+
+def _require_communication_resource_portal(request: Request, portal_id: Optional[str]) -> None:
+    """Fail closed for portal callers when an historic resource has no scope."""
+    principal = active_portal_principal(request)
+    if principal is not None and portal_id != principal.portal_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="communication resource not found")
+
+
+def _require_internal_communication_configuration(request: Request) -> None:
+    """Keep global legacy configuration out of a tenant-scoped browser.
+
+    These compatibility routes predate portal ownership and their records have
+    no portal key.  A portal manager uses the portal-scoped workflow/control
+    APIs instead; only an internal manager may operate the legacy lane.
+    """
+    if active_portal_principal(request) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="legacy communication configuration is unavailable",
+        )
+
+
 def _runtime_rows(conn, table: str, where: str = "", params: tuple = ()) -> list[dict]:
     query = "SELECT * FROM {0}".format(table)
     if where:
@@ -431,6 +480,7 @@ def transition_exception(exception_id: str, payload: TransitionRequest, request:
 
 @router.post("/work-items/{work_item_id}/communication-prompts", status_code=status.HTTP_201_CREATED)
 def create_communication_prompt(work_item_id: str, payload: CommunicationPromptRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         return communications_service.send_work_prompt(
             _connection(request), _communication_provider(request), work_item_id, payload.endpoint_id,
@@ -442,6 +492,7 @@ def create_communication_prompt(work_item_id: str, payload: CommunicationPromptR
 
 @router.post("/communication-endpoints", status_code=status.HTTP_201_CREATED)
 def create_communication_endpoint(payload: CommunicationEndpointRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         return _redact_endpoint(communications_persistence.create_endpoint(_connection(request), payload.person_id, payload.provider, payload.address, payload.locale))
     except ValueError as error:
@@ -450,6 +501,7 @@ def create_communication_endpoint(payload: CommunicationEndpointRequest, request
 
 @router.post("/communication-endpoints/{endpoint_id}/consents")
 def grant_communication_consent(endpoint_id: str, payload: CommunicationConsentRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         consent = communications_persistence.set_consent(_connection(request), endpoint_id, payload.purpose, True, payload.evidence, manager_id)
         return {key: consent[key] for key in ("id", "endpoint_id", "purpose", "status", "granted_at", "revoked_at")}
@@ -459,6 +511,7 @@ def grant_communication_consent(endpoint_id: str, payload: CommunicationConsentR
 
 @router.post("/communication-endpoints/{endpoint_id}/consents/{purpose}/revoke")
 def revoke_communication_consent(endpoint_id: str, purpose: str, payload: CommunicationConsentRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         consent = communications_persistence.set_consent(_connection(request), endpoint_id, purpose, False, payload.evidence, manager_id)
         return {key: consent[key] for key in ("id", "endpoint_id", "purpose", "status", "granted_at", "revoked_at")}
@@ -468,6 +521,7 @@ def revoke_communication_consent(endpoint_id: str, purpose: str, payload: Commun
 
 @router.post("/communication-templates", status_code=status.HTTP_201_CREATED)
 def create_communication_template(payload: CommunicationTemplateRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         return communications_persistence.create_template(_connection(request), payload.template_key, payload.version, payload.locale, payload.purpose, payload.body, manager_id, payload.provider_template_id, payload.provider_approval_state)
     except ValueError as error:
@@ -476,6 +530,7 @@ def create_communication_template(payload: CommunicationTemplateRequest, request
 
 @router.post("/communication-templates/{template_id}/publish")
 def publish_communication_template(template_id: str, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_internal_communication_configuration(request)
     try:
         return communications_persistence.publish_template(_connection(request), template_id, manager_id)
     except ValueError as error:
@@ -527,11 +582,19 @@ async def forwarded_loopmessage_webhook(request: Request) -> dict:
 
 @router.get("/communications/inbox")
 def communications_inbox(request: Request, manager_id: str = Depends(require_manager)) -> dict:
-    return {"candidates": communications_persistence.inbox(_connection(request))}
+    del manager_id
+    principal = active_portal_principal(request)
+    return {"candidates": communications_persistence.inbox(
+        _connection(request), portal_id=None if principal is None else principal.portal_id,
+    )}
 
 
 @router.get("/communications/candidates/{candidate_id}")
 def communication_candidate_detail(candidate_id: str, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    del manager_id
+    _require_communication_resource_portal(
+        request, _candidate_portal(_connection(request), candidate_id),
+    )
     try:
         return communications_service.candidate_review_detail(_connection(request), candidate_id)
     except ValueError as error:
@@ -540,7 +603,11 @@ def communication_candidate_detail(candidate_id: str, request: Request, manager_
 
 @router.get("/communications/health")
 def communications_health(request: Request, manager_id: str = Depends(require_manager)) -> dict:
-    return communications_persistence.health(_connection(request))
+    del manager_id
+    principal = active_portal_principal(request)
+    return communications_persistence.health(
+        _connection(request), portal_id=None if principal is None else principal.portal_id,
+    )
 
 
 @router.get("/communications/readiness")
@@ -563,7 +630,7 @@ def communications_control(
         return {
             "portal": {"id": selected_portal_id, "name": str(portal["display_name"])},
             "readiness": _communications_readiness(request),
-            "health": communications_persistence.health(_connection(request)),
+            "health": communications_persistence.health(_connection(request), portal_id=selected_portal_id),
             "reflection_queue": list(reflection_review_queue(
                 _connection(request), portal_id=selected_portal_id,
             )),
@@ -797,6 +864,7 @@ def resolve_communication_workflow_escalation(
 
 @router.post("/communications/prompts/{prompt_id}/no-response")
 def mark_communication_no_response(prompt_id: str, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_communication_resource_portal(request, _prompt_portal(_connection(request), prompt_id))
     try:
         return communications_service.mark_no_response(_connection(request), prompt_id, manager_id)
     except ValueError as error:
@@ -805,6 +873,9 @@ def mark_communication_no_response(prompt_id: str, request: Request, manager_id:
 
 @router.post("/communications/candidates/{candidate_id}/accept")
 def accept_communication_candidate(candidate_id: str, payload: CandidateAcceptRequest, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_communication_resource_portal(
+        request, _candidate_portal(_connection(request), candidate_id),
+    )
     try:
         return communications_service.accept_candidate(
             _connection(request), candidate_id, manager_id, payload.signal_template_id,
@@ -817,6 +888,9 @@ def accept_communication_candidate(candidate_id: str, payload: CandidateAcceptRe
 
 @router.post("/communications/candidates/{candidate_id}/reject")
 def reject_communication_candidate(candidate_id: str, request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    _require_communication_resource_portal(
+        request, _candidate_portal(_connection(request), candidate_id),
+    )
     try:
         return communications_service.reject_candidate(_connection(request), candidate_id, manager_id)
     except ValueError as error:

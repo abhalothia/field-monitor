@@ -27,6 +27,11 @@ class FakeLoopMessageProvider(LoopMessageProvider):
         self.ambiguous_after_accept = False
         self.synchronous_error_code: Optional[int] = None
 
+    @property
+    def whatsapp_template_transport_enabled(self) -> bool:
+        """The deterministic fake implements the template send seam in-process."""
+        return self.whatsapp_transport_enabled
+
     def send_message(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> SendResult:
         if self.synchronous_error_code is not None:
             raise ProviderRejectedError(self.synchronous_error_code)
