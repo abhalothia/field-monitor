@@ -16,8 +16,10 @@ from ffl.communications import loopmessage as loopmessage_module
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.ports import AttachmentContent, MessageStatus, ProviderAmbiguousError, ProviderRejectedError
 from ffl.communications.service import (
-    process_pending_communications, reconcile_outbound_messages, retain_inbound_attachment, send_work_prompt,
+    process_pending_communication_media, process_pending_communications,
+    reconcile_outbound_messages, retain_inbound_attachment, send_work_prompt,
 )
+from ffl.communications.forwarding import forwarded_webhook_signature
 from ffl.communications.worker import run_once
 from ffl.persistence.schema import create_schema
 from ffl.persistence import repository
@@ -548,6 +550,42 @@ def test_private_worker_processes_receipts_and_retains_media_with_count_only_ale
         assert repository.get_work_item(conn, work.id).status == "planned"
 
 
+def test_hermes_forwarded_media_retains_without_a_duplicate_provider_webhook_secret(tmp_path, monkeypatch):
+    for client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
+        source_url = "https://evidence.example.invalid/forwarded-voice.ogg"
+        provider.webhook_authorization = None
+        provider.attachments[source_url] = AttachmentContent(b"forwarded voice", "audio/ogg")
+        forward_secret = "forwarded-media-secret-at-least-thirty-two-characters"
+        forwarded_at = "1786410000"
+        client.app.state.hermes_loopmessage_forward_secret = forward_secret
+        monkeypatch.setattr("ffl.communications.forwarding.time.time", lambda: float(forwarded_at))
+        raw_body = json.dumps({
+            "event": "message_inbound", "channel": "whatsapp", "contact": "+15550000001",
+            "sender": "fake-whatsapp-sender", "text": "voice update", "message_type": "audio",
+            "attachments": [source_url], "message_id": "forwarded-media-message",
+            "webhook_id": "forwarded-media-webhook",
+        }, separators=(",", ":")).encode("utf-8")
+
+        accepted = client.post(
+            "/api/v1/communications/loopmessage/forwarded", content=raw_body,
+            headers={
+                "Content-Type": "application/json", "X-FFL-Forwarded-At": forwarded_at,
+                "X-FFL-Forward-Signature": forwarded_webhook_signature(
+                    forward_secret, forwarded_at, raw_body,
+                ),
+            },
+        )
+
+        assert accepted.status_code == 200
+        assert provider.whatsapp_capability_enabled is False
+        assert provider.whatsapp_transport_enabled is True
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
+        assert process_pending_communication_media(conn, provider, "test-receipt-key") == {
+            "retained": 1, "retryable": 0, "failed": 0,
+        }
+        assert conn.execute("SELECT status FROM communication_attachments").fetchone()[0] == "retained"
+
+
 def test_private_worker_requires_context_token_key_before_scheduling(ffl_db, monkeypatch):
     persistence.create_communications_schema(ffl_db)
     monkeypatch.delenv("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
@@ -795,6 +833,21 @@ def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection(monkeypatch):
     )
     with pytest.raises(ProviderAmbiguousError):
         provider.send_message("+15550000001", "prompt", None, "passthrough")
+
+
+def test_loopmessage_rejects_group_messages_and_unattributed_reactions():
+    provider = LoopMessageProvider(
+        "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
+    )
+    base = {
+        "channel": "whatsapp", "contact": "+15550000001", "webhook_id": "reaction-webhook",
+        "message_id": "reaction-message", "event": "message_reaction",
+    }
+    with pytest.raises(ValueError, match="requires sender"):
+        provider.normalize_webhook(base)
+    with pytest.raises(ValueError, match="group messages"):
+        provider.normalize_webhook({**base, "sender": "sender-1", "group": {"id": "group-1"}})
 
 
 def test_manager_candidate_detail_is_narrow_redacted_and_not_an_archive(tmp_path):

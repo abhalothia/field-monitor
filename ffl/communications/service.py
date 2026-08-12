@@ -292,7 +292,11 @@ def process_pending_communication_media(
     fetch never leaks the URL and cannot make a candidate publishable; transient
     failures remain eligible for the next worker run.
     """
-    if not getattr(provider, "whatsapp_capability_enabled", False):
+    # Hermes may be the authenticated ingress while FFL owns only the
+    # separately signed forwarded receipt.  Requiring a second direct webhook
+    # authorization here would strand valid forwarded image/voice evidence in
+    # ``unavailable`` forever, despite the transport itself being proven.
+    if not getattr(provider, "whatsapp_transport_enabled", False):
         return {"retained": 0, "retryable": 0, "failed": 0}
     retained = 0
     retryable = 0

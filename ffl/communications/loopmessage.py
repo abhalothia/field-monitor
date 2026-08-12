@@ -182,8 +182,14 @@ class LoopMessageProvider:
         channel = payload.get("channel")
         if channel is not None and channel != "whatsapp":
             raise ValueError("LoopMessage inbound channel is not WhatsApp")
+        # Field Monitor has a direct-message-only authority model.  A group
+        # message cannot prove which approved person supplied an observation
+        # or consented to its disclosure, so never admit it to the receipt
+        # workflow even when a perimeter selector was misconfigured.
+        if payload.get("group") is not None:
+            raise ValueError("LoopMessage group messages are not supported")
         sender = payload.get("sender")
-        if event == "message_inbound" and self.whatsapp_transport_enabled:
+        if event in {"message_inbound", "message_reaction"} and self.whatsapp_transport_enabled:
             if not isinstance(sender, str) or not sender:
                 raise ValueError("LoopMessage WhatsApp webhook requires sender")
             if not hmac.compare_digest(sender, self.sender_id):
