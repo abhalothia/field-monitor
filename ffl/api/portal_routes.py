@@ -27,9 +27,32 @@ from ffl.portal_auth import (
     end_portal_session,
     portal_session_configuration_is_present,
 )
+from ffl.services.personal_workspace import personal_workspace
 
 
 router = APIRouter(prefix="/api/v1/portal")
+
+
+_PHONE_COUNTRIES = (
+    {"country": "IN", "name": "India", "dial_code": "+91", "example": "98765 43210"},
+    {"country": "US", "name": "United States", "dial_code": "+1", "example": "609 297 5251"},
+    {"country": "AE", "name": "United Arab Emirates", "dial_code": "+971", "example": "50 123 4567"},
+    {"country": "GB", "name": "United Kingdom", "dial_code": "+44", "example": "7700 900123"},
+    {"country": "SG", "name": "Singapore", "dial_code": "+65", "example": "8123 4567"},
+    {"country": "AU", "name": "Australia", "dial_code": "+61", "example": "412 345 678"},
+)
+_PHONE_COUNTRY_CODES = frozenset(item["country"] for item in _PHONE_COUNTRIES)
+
+
+def _phone_entry_default(request: Request) -> str:
+    """Use edge geography only as a form convenience, never as identity authority."""
+
+    country = request.headers.get("x-vercel-ip-country", "").strip().upper()
+    return country if country in _PHONE_COUNTRY_CODES else "IN"
+
+
+def _portal_next_path(portal_role: str) -> str:
+    return "/manager" if portal_role in {"owner", "admin"} else "/portal"
 
 
 class PhoneCodeRequest(BaseModel):
@@ -83,6 +106,10 @@ def portal_bootstrap(request: Request) -> dict:
         "phone_sign_in": {
             "enabled": bool(provider.configured and portal_session_configuration_is_present(request.app)),
             "delivery_channel": provider.delivery_channel if provider.configured else None,
+        },
+        "phone_entry": {
+            "default_country": _phone_entry_default(request),
+            "countries": list(_PHONE_COUNTRIES),
         },
     }
 
@@ -140,7 +167,7 @@ def verify_phone_code(payload: VerifyPhoneCodeRequest, request: Request) -> dict
     return {
         "status": "authenticated",
         "portal_role": principal.portal_role,
-        "next_path": "/manager" if principal.is_manager else "/",
+        "next_path": _portal_next_path(principal.portal_role),
         "expires_at": expires_at,
     }
 
@@ -153,9 +180,20 @@ def portal_session(request: Request) -> dict:
         "authenticated": True,
         "person_name": principal.person_name,
         "portal_role": principal.portal_role,
-        "next_path": "/manager" if principal.is_manager else "/",
+        "next_path": _portal_next_path(principal.portal_role),
         "expires_at": session["expires_at"],
     }
+
+
+@router.get("/my/overview")
+def portal_my_overview(request: Request) -> dict:
+    """Return only the phone-authenticated person's explicitly assigned work."""
+
+    principal = portal_principal_from_request(request)
+    return personal_workspace(
+        _connection(request), person_id=principal.person_id,
+        person_name=principal.person_name, role=principal.portal_role,
+    )
 
 
 @router.post("/auth/logout")

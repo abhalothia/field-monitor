@@ -45,11 +45,14 @@ h1 { max-width: 430px; margin: 0; font-size: clamp(32px, 7vw, 48px); line-height
 
 form { display: grid; gap: 10px; }
 label { font-size: 14px; font-weight: 700; }
-input {
+input, select {
   width: 100%; min-height: 54px; padding: 12px 14px; border: 1px solid #aab4ac;
   border-radius: 10px; background: #fff; color: #173b2c; font: inherit; font-size: 18px;
 }
-input:focus { outline: 3px solid rgba(55, 113, 81, .25); border-color: #27724d; }
+input:focus, select:focus { outline: 3px solid rgba(55, 113, 81, .25); border-color: #27724d; }
+.phone-entry { display: grid; grid-template-columns: minmax(155px, .75fr) minmax(0, 1.25fr); gap: 10px; }
+.phone-entry select { font-size: 15px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .field-help { margin: -2px 0 10px; color: #68746c; font-size: 13px; line-height: 1.45; }
 button {
   min-height: 52px; border: 0; border-radius: 10px; padding: 12px 18px; background: #173b2c;
@@ -60,8 +63,13 @@ button:disabled { cursor: wait; opacity: .62; }
 .quiet-action { min-height: 42px; padding: 6px; background: transparent; color: #315b47; }
 .quiet-action:hover { background: #edf1ea; }
 .signed-in-copy { margin: 0 0 10px; color: #59655e; line-height: 1.55; }
+.workspace-items { display: grid; gap: 10px; margin: 18px 0; }
+.workspace-item { padding: 14px; border: 1px solid #d8d5c8; border-radius: 12px; background: #fff; }
+.workspace-item strong, .workspace-item span { display: block; }
+.workspace-item span { margin-top: 5px; color: #68746c; font-size: 13px; }
 .portal-message { min-height: 23px; margin: 18px 0 0; color: #a13d2d; font-size: 14px; line-height: 1.45; }
 .portal-message.ok { color: #27724d; }
 .portal-foot { margin: 0; color: #7c857e; font-size: 13px; }
 
 @media (min-width: 680px) { .portal-shell { padding: 42px; } }
+@media (max-width: 480px) { .phone-entry { grid-template-columns: 1fr; } }

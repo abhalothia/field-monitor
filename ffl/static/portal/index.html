@@ -18,8 +18,15 @@
 
         <form id="phone-form" novalidate>
           <label for="phone">Mobile number</label>
-          <input id="phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="+91 98765 43210" required>
-          <p class="field-help">Enter the number registered for your AGRO CEO access.</p>
+          <div class="phone-entry">
+            <label class="sr-only" for="country-code">Country code</label>
+            <select id="country-code" name="country-code" aria-label="Country code">
+              <option value="IN" data-dial-code="+91">India +91</option>
+              <option value="US" data-dial-code="+1">United States +1</option>
+            </select>
+            <input id="phone" name="phone" type="tel" inputmode="tel" autocomplete="tel-national" placeholder="98765 43210" required>
+          </div>
+          <p class="field-help">Enter your approved number after the country code. You can also paste a full + number.</p>
           <button id="request-code" type="submit">Send code</button>
         </form>
 
@@ -32,7 +39,9 @@
         </form>
 
         <section id="signed-in-state" hidden aria-live="polite">
+          <h2 id="workspace-title"></h2>
           <p id="signed-in-copy" class="signed-in-copy"></p>
+          <div id="workspace-items" class="workspace-items"></div>
           <button id="sign-out" class="quiet-action" type="button">Sign out</button>
         </section>
 

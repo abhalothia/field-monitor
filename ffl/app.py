@@ -304,7 +304,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
             "/", "/portal", "/login",
             "/api/v1/portal/bootstrap", "/api/v1/portal/session",
             "/api/v1/portal/auth/request-code", "/api/v1/portal/auth/verify-code",
-            "/api/v1/portal/auth/logout",
+            "/api/v1/portal/auth/logout", "/api/v1/portal/my/overview",
         }
         if portal_host:
             # Customer subdomains are phone-first.  The shared pilot password

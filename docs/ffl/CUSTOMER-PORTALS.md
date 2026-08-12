@@ -62,16 +62,20 @@ permission to contact or authenticate someone.
 
 ## Sign-in flow
 
-1. The person opens their customer hostname and enters an E.164 phone number.
+1. The person opens their customer hostname, selects a country code, and enters
+   their mobile number. India is the safe default; a supported Vercel edge
+   country may change only the form default. Edge geography is never identity,
+   eligibility, tenant, or role authority.
 2. AGRO CEO checks whether that number was explicitly invited to this portal.
    Unknown numbers receive the same generic acknowledgement, but no provider
    call occurs.
 3. Only an invited phone triggers a Supabase phone OTP request.
 4. Supabase verifies the code. AGRO CEO binds the returned Auth subject to the
    invited identity, opens a signed HttpOnly session, and routes by role.
-5. Owner/admin opens `/manager`; farmer and field-worker profile/history
-   surfaces are the next client views and will only read their own reviewed
-   records.
+5. Owner/admin opens `/manager`. Farmer and field-worker accounts remain on the
+   customer portal and read only the work and information requests assigned to
+   their verified person. The same personal-workspace projection is shared
+   with the older named-ID surface; neither login method expands its scope.
 
 Phone OTP is passwordless; there is no role selector and no customer-specific
 password. Supabase supports SMS directly and WhatsApp through the Twilio or
@@ -79,6 +83,12 @@ Twilio Verify providers. WhatsApp is selected by
 `FFL_PORTAL_OTP_CHANNEL=whatsapp` only after that provider is configured in
 Supabase. Configure country rate limits, CAPTCHA, and Indian TRAI/DLT
 requirements before enabling delivery.
+
+The first country list is intentionally short: India, United States, United
+Arab Emirates, United Kingdom, Singapore, and Australia. A user may always
+paste a complete E.164 `+` number. The server still normalizes and checks that
+complete number against the private invitation record before contacting the
+OTP provider; the country picker never reveals or creates an approved account.
 
 ## Required Vercel and Supabase configuration
 

@@ -132,6 +132,17 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
     assert bootstrap.json() == {
         "portal": {"slug": "fortune", "name": "Fortune Rice"},
         "phone_sign_in": {"enabled": True, "delivery_channel": "sms"},
+        "phone_entry": {
+            "default_country": "IN",
+            "countries": [
+                {"country": "IN", "name": "India", "dial_code": "+91", "example": "98765 43210"},
+                {"country": "US", "name": "United States", "dial_code": "+1", "example": "609 297 5251"},
+                {"country": "AE", "name": "United Arab Emirates", "dial_code": "+971", "example": "50 123 4567"},
+                {"country": "GB", "name": "United Kingdom", "dial_code": "+44", "example": "7700 900123"},
+                {"country": "SG", "name": "Singapore", "dial_code": "+65", "example": "8123 4567"},
+                {"country": "AU", "name": "Australia", "dial_code": "+61", "example": "412 345 678"},
+            ],
+        },
     }
     assert anonymous.status_code == 401
     assert unknown.json() == known.json() == {"status": "code_requested"}
@@ -142,6 +153,56 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
     assert manager_session.json()["auth_method"] == "phone"
     assert logout.json() == {"status": "signed_out"}
     assert signed_out.status_code == 401
+
+
+def test_phone_entry_uses_supported_edge_country_only_as_a_form_default(tmp_path):
+    app, _provider, _portal = _portal_app(tmp_path)
+
+    with TestClient(app, base_url="https://fortune.agroceo.com") as client:
+        us = client.get("/api/v1/portal/bootstrap", headers={"x-vercel-ip-country": "US"})
+        unsupported = client.get("/api/v1/portal/bootstrap", headers={"x-vercel-ip-country": "FR"})
+
+    assert us.json()["phone_entry"]["default_country"] == "US"
+    assert unsupported.json()["phone_entry"]["default_country"] == "IN"
+
+
+def test_phone_authenticated_field_worker_gets_only_the_personal_portal(tmp_path):
+    app, provider, portal = _portal_app(tmp_path)
+    app.state.conn.execute(
+        "INSERT INTO people (id, name, role, created_at) VALUES (?, ?, ?, ?)",
+        ("worker-person", "Test Field Worker", "field_operator", "2026-08-04T12:00:00+00:00"),
+    )
+    app.state.conn.execute(
+        """INSERT INTO portal_memberships
+           (id, portal_id, person_id, identity_id, portal_role, membership_status,
+            invited_at, activated_at, created_at)
+           VALUES (?, ?, ?, NULL, 'field_worker', 'identity_pending', NULL, NULL, ?)""",
+        ("worker-membership", portal.id, "worker-person", "2026-08-04T12:00:00+00:00"),
+    )
+    app.state.conn.commit()
+    invite_phone_identity(
+        app.state.conn, portal_id=portal.id, person_id="worker-person", phone_e164="+15550100222",
+        observed_at="2026-08-04T12:01:00+00:00",
+    )
+
+    with TestClient(app, base_url="https://fortune.agroceo.com") as client:
+        requested = client.post("/api/v1/portal/auth/request-code", json={"phone": "+15550100222"})
+        authenticated = client.post(
+            "/api/v1/portal/auth/verify-code", json={"phone": "+15550100222", "code": "123456"},
+        )
+        session = client.get("/api/v1/portal/session")
+        own = client.get("/api/v1/portal/my/overview")
+        company_board = client.get("/api/v1/portfolio")
+
+    assert requested.json() == {"status": "code_requested"}
+    assert provider.requested == ["+15550100222"]
+    assert authenticated.json()["next_path"] == "/portal"
+    assert session.json()["portal_role"] == "field_worker"
+    assert own.json() == {
+        "person": {"name": "Test Field Worker", "role": "field_worker"},
+        "work": [], "requests": [],
+    }
+    assert company_board.status_code == 401
 
 
 def test_phone_and_hostname_input_are_strict():
