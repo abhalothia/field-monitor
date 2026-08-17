@@ -12,8 +12,8 @@ from ffl.api import routes as routes_module
 from ffl.communications import persistence
 from ffl.communications import private
 from ffl.communications.fake import FakeLoopMessageProvider
-from ffl.communications import loopmessage as loopmessage_module
 from ffl.communications.loopmessage import LoopMessageProvider
+from ffl.communications.loopmessage_client import LoopMessageApiClient
 from ffl.communications.ports import AttachmentContent, MessageStatus, ProviderAmbiguousError, ProviderRejectedError
 from ffl.communications.service import (
     process_pending_communication_media, process_pending_communications,
@@ -794,7 +794,7 @@ def test_healthy_receipt_claim_cannot_be_stolen_by_replay_or_competing_worker(tm
         assert process_pending_communications(conn, provider, "test-receipt-key") == 1
 
 
-def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_error_before_raise(tmp_path, monkeypatch):
+def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_error_before_raise(tmp_path):
     class RejectedResponse:
         status_code = 400
         is_success = False
@@ -802,11 +802,13 @@ def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_erro
         def json(self):
             return {"success": False, "error_code": 500}
 
-    monkeypatch.setattr(loopmessage_module.httpx, "post", lambda *args, **kwargs: RejectedResponse())
     with pytest.raises(ProviderRejectedError) as rejected:
         LoopMessageProvider(
             "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
             whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
+            api_client=LoopMessageApiClient(
+                "organization-key", request=lambda *args, **kwargs: RejectedResponse(),
+            ),
         ).send_message("+15550000001", "prompt", None, "passthrough")
     assert rejected.value.error_code == 500
 
@@ -818,7 +820,7 @@ def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_erro
         assert len(provider.sent) == 0
 
 
-def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection(monkeypatch):
+def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection():
     class AmbiguousResponse:
         status_code = 503
         is_success = False
@@ -826,10 +828,12 @@ def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection(monkeypatch):
         def json(self):
             return {"success": False, "error_code": 500}
 
-    monkeypatch.setattr(loopmessage_module.httpx, "post", lambda *args, **kwargs: AmbiguousResponse())
     provider = LoopMessageProvider(
         "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
         whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
+        api_client=LoopMessageApiClient(
+            "organization-key", request=lambda *args, **kwargs: AmbiguousResponse(),
+        ),
     )
     with pytest.raises(ProviderAmbiguousError):
         provider.send_message("+15550000001", "prompt", None, "passthrough")

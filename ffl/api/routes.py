@@ -1,6 +1,5 @@
 from dataclasses import asdict
 
-import json
 import sqlite3
 from typing import Any, Dict, Optional
 
@@ -12,6 +11,7 @@ from ffl.communications import persistence as communications_persistence
 from ffl.communications import service as communications_service
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
 from ffl.communications.forwarding import verify_forwarded_webhook
+from ffl.communications.loopmessage_ingress import decode_loopmessage_webhook
 from ffl.communications.auth import active_portal_principal, require_manager
 from ffl.communications.campaigns import (
     resolve_workflow_escalation,
@@ -544,11 +544,9 @@ async def loopmessage_webhook(request: Request) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid LoopMessage webhook authorization")
     try:
         raw_body = await request.body()
-        payload = json.loads(raw_body.decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("LoopMessage webhook body must be a JSON object")
+        payload = decode_loopmessage_webhook(raw_body)
         event, created = communications_service.receive_webhook(_connection(request), provider, payload, request.app.state.communication_receipt_key)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+    except ValueError as error:
         communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body if "raw_body" in locals() else b"")
         return {"status": "quarantined"}
     return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
@@ -567,14 +565,12 @@ async def forwarded_loopmessage_webhook(request: Request) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid Hermes webhook forwarding authorization")
     provider = _communication_provider(request)
     try:
-        payload = json.loads(raw_body.decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("LoopMessage webhook body must be a JSON object")
+        payload = decode_loopmessage_webhook(raw_body)
         event, created = communications_service.receive_webhook(
             _connection(request), provider, payload,
             request.app.state.communication_receipt_key, trusted_forward=True,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+    except ValueError as error:
         communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body)
         return {"status": "quarantined"}
     return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}

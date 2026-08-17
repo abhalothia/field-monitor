@@ -1,6 +1,6 @@
 # PRD 07 — Field Communications and WhatsApp
 
-**Status:** Transport bridge, bounded workflows, daily reflection timeline, and manager communication control are implemented; provider template proof, reviewed farmer/field roster and consent activation, deployment, and the live pilot remain gated
+**Status:** Fortune-owned direct LoopMessage transport, bounded workflows, daily reflection timeline, and manager communication control are implemented; exact sender proof, reviewed roster/consent activation, private deployment, and the live pilot remain gated
 
 ## Objective
 
@@ -10,25 +10,35 @@ Make the FFL operating loop feel immediate in the channel field teams already us
 
 The magic is not a chatbot. It is a trustworthy handoff: one clear bilingual prompt knows the relevant work and crop stage; one field response becomes a linked, reviewable FFL candidate; one human owns the next action. The team should never have to reconstruct a decision from a lost chat, and the product must never mistake a message read for field work performed.
 
-The first pilot reuses the WhatsApp-capable LoopMessage sender and authenticated public webhook currently operated by Hermes. Hermes is only a transport demultiplexer: after authenticating LoopMessage, it forwards an unchanged selected WhatsApp event to FFL under a separate HMAC. It never sends the event to Butler, resolves a Butler principal, exposes assistant data, or shares the LoopMessage webhook credential with FFL. This is a temporary sender handoff seam, not a personal-assistant product dependency.
+The first pilot uses a dedicated WhatsApp-capable LoopMessage sender whose
+authenticated webhook points directly to Fortune's private FFL ingress.
+Fortune owns provider authentication, receipt durability, identity/RBAC
+resolution, evidence retention, outbound requests, and delivery reconciliation.
+Hermes and Butler are not dependencies. The old signed forwarding route remains
+dormant rollback compatibility only.
 
-## Transport decision — 11 August 2026
+## Transport decision — 17 August 2026
 
-The selected-number bridge is the approved first route:
+Direct provider ingress is the approved route:
 
 ```mermaid
 flowchart LR
-  LM[LoopMessage sender + authenticated webhook] --> H[Hermes exact selector]
-  H -->|iMessage and all unselected traffic| B[Existing Butler path unchanged]
-  H -->|WhatsApp + selected contact + exact sender| F[Signed FFL forwarded ingress]
-  H -->|ffl: delivery passthrough| F
+  LM[Dedicated LoopMessage WhatsApp sender] -->|Exact Authorization| F[Private FFL direct ingress]
   F --> R[Sealed receipt + idempotent event]
   R --> I[FFL identity, portal role, and operating scope]
+  I -->|Known + exact context| C[Admin read or review candidate]
+  I -->|Unknown endpoint| Q[Identity review]
 ```
 
-The selector is dark unless all of these are configured: enable flag, HTTPS FFL URL, a 32-character-or-longer shared forward secret, exact E.164 contact allowlist, and exact LoopMessage sender allowlist. Group messages, missing or non-WhatsApp channel authority, unknown senders, and unselected contacts remain on the existing Hermes fail-closed path. FFL outbound passthrough values use the `ffl:` namespace so delivery callbacks return to FFL without relying on an optional callback channel or sender field.
-
-Forwarding failure returns 503 to LoopMessage so its normal webhook retry policy protects the event. FFL verifies timestamp freshness and the exact raw-body HMAC before JSON parsing, persists the sealed receipt before acknowledgement, and deduplicates by provider webhook ID.
+The route is dark unless the private HTTPS service, dashboard-configured
+authorization value, organization API key, exact sender-name ID, WhatsApp
+capability proof, receipt/context keys, evidence storage, and scheduled worker
+are all present. There is no transport contact allowlist: every direct contact
+on the dedicated Fortune sender reaches the sealed identity-resolution boundary.
+Unknown endpoints receive no authority and enter `identity_review`. Exact
+sender mismatch, another supplied channel, groups, oversized bodies, and
+malformed payloads are quarantined. FFL returns promptly after durable receipt
+acceptance and deduplicates provider retries by `webhook_id`.
 
 ## Users and promises
 
@@ -131,7 +141,9 @@ The original provider event remains attributable and append-only. Corrections ar
 
 ### Inbound reliability
 
-- Hermes verifies LoopMessage's configured static Authorization value with a timing-safe comparison before the selector runs. FFL independently verifies `v1.<unix-seconds>.<raw-body>` with HMAC-SHA256 and a five-minute freshness window before parsing. The provider secret is never forwarded.
+- FFL verifies LoopMessage's dashboard-configured static Authorization value
+  with a timing-safe comparison before parsing. Nginx exposes only the exact
+  webhook route and bounds the body; the application repeats the one-MiB bound.
 - Persist the minimal receipt atomically, then acknowledge promptly. Route slow media retrieval, transcription, normalization, and candidate creation through a recoverable background worker; no event is lost because FFL took too long to respond.
 - Quarantine invalid signatures, malformed messages, unsupported types, unresolvable endpoints, duplicate conflicts, and exhausted processing retries. Managers can see and resolve the queue without the item silently disappearing.
 - Persist observed/created time supplied by the operator separately from provider-received time and FFL-processed time.
@@ -174,29 +186,39 @@ The original provider event remains attributable and append-only. Corrections ar
 - An opt-out, invalid signature, unavailable template, undelivered prompt, or ambiguous sender is visible and cannot falsely show a work item as completed.
 - A manager can trace a WhatsApp-originated operating record to its provider event, consent, template/version, timestamps, and evidence in under two minutes.
 - The native field PWA remains fully usable when WhatsApp is unavailable, declined, delayed, or unsuitable.
-- An unselected number, mismatched sender, iMessage/SMS/RCS payload, group message, stale signature, or forged signature reaches neither FFL data nor the Butler brain.
-- A selected inbound or `ffl:` delivery callback reaches FFL exactly once even when LoopMessage retries after a downstream outage.
+- An unknown number gains no authority; a mismatched sender, iMessage/SMS/RCS
+  payload, group message, or forged authorization reaches no FFL domain data.
+- An inbound or `ffl:` delivery callback reaches FFL exactly once even when
+  LoopMessage retries after an outage.
 
 ## Activation sequence
 
-1. Capture sanitized WhatsApp text, reply, voice, image, opt-out, template-send, and delivery/failure fixtures for the exact Hermes sender.
-2. Apply the FFL communications migrations and configure the private receipt worker.
+1. Capture sanitized WhatsApp text, reaction, voice, image, opt-out, send, and
+   delivery/failure fixtures for the exact Fortune sender.
+2. Apply the FFL communications migrations and configure the private ingress,
+   receipt worker, receipt/context keys, and evidence storage.
 3. Import reviewed person/role/scope/phone/consent mappings; do not derive them from raw TrackWick party roles.
-4. Configure the same forward secret on Hermes and FFL, keep forwarding disabled, and verify readiness without values appearing in output.
-5. Add 10 farmers, two field workers, and one admin to the exact E.164 contact allowlist.
-6. Enable forwarding and run inbound-only canaries. Confirm unknown contacts remain suppressed and Butler receives none of the selected WhatsApp events.
+4. Record the old LoopMessage dashboard webhook, configure the direct Fortune
+   URL and dedicated Authorization header, and verify readiness without values.
+5. Start with one OTP-activated admin and a separately verified communications
+   endpoint; keep campaigns and outbound disabled.
+6. Run direct inbound-only canaries. Confirm unknown contacts enter identity
+   review, known contacts resolve correctly, and Butler receives no event.
 7. Apply migrations `0032_agro_communication_workflow_followups.sql` and
    `0033_agro_daily_farm_reflections.sql`; enable one approved weekly template
    and one approved daily-reflection template through the manager-only APIs.
 8. Start with two named admins, but activate a login only after that person's
    phone completes the existing OTP binding. Review delivery, daily evidence,
    scoring, opt-out, duplicate, and review-queue truth every day.
-9. Expand the allowlist only after zero cross-scope disclosures, duplicate sends, or ambiguous automatic writes.
-10. When Hermes retires LoopMessage, move the sender webhook directly to FFL or a dedicated transport gateway; retain the same FFL receipt contract and remove only the temporary forwarding hop.
+9. Enroll additional reviewed endpoints only after zero cross-scope disclosures,
+   duplicate sends, or ambiguous automatic writes.
+10. Remove the dormant legacy forwarding route only after the direct rail is
+    live-proven and no old `ffl:` callback can still arrive through it.
 
 ## Non-goals
 
 - A general-purpose AI agent, unbounded WhatsApp chat, group ingestion, contact synchronization, or marketing automation.
 - Autonomous agronomic advice, pesticide/irrigation instruction, trial assignment, decision approval, or record publication through a message.
-- Use of the Butler brain, principal store, memory, conversations, tools, or personal-assistant authorization for FFL work. The temporary authenticated transport hop is the only permitted dependency.
+- Use of the Hermes/Butler brain, principal store, memory, conversations, tools,
+  transport, or personal-assistant authorization for FFL work.
 - Treating message delivery/read status as consent, attendance, work completion, or agronomic evidence.

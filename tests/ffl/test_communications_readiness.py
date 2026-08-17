@@ -28,6 +28,9 @@ def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_atte
     assert report == {
         "provider": "loopmessage",
         "transport": "whatsapp_only",
+        "ingress_mode": "direct_provider",
+        "direct_provider_ingress": True,
+        "legacy_forwarding_ingress": False,
         "status": "inbound_ready",
         "live_inbound_eligible": True,
         "live_outbound_eligible": False,
@@ -110,5 +113,8 @@ def test_hermes_forward_authorization_can_replace_direct_provider_webhook_author
 
     assert report["checks"]["webhook_authorization_configured"] is True
     assert report["status"] == "inbound_ready"
+    assert report["ingress_mode"] == "legacy_hermes_forward"
+    assert report["direct_provider_ingress"] is False
+    assert report["legacy_forwarding_ingress"] is True
     assert report["live_inbound_eligible"] is True
     assert report["live_outbound_eligible"] is False

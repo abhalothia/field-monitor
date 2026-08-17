@@ -23,9 +23,9 @@ FFL_EVIDENCE_DIR=/srv/ffl/evidence
 FFL_COMMUNICATION_RECEIPT_KEY=<private receipt key>
 FFL_COMMUNICATION_CONTEXT_TOKEN_KEY=<32+ byte private deterministic context-token key>
 FFL_LOOPMESSAGE_ORGANIZATION_API_KEY=<organization API key>
-FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION=<optional for direct provider ingress; omit for Hermes-only forwarding>
-FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET=<same independent forwarding secret configured in Hermes>
-FFL_LOOPMESSAGE_SENDER_ID=<exact WhatsApp-capable Hermes sender-name id during the bridge>
+FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION=<dedicated provider webhook authorization value>
+FFL_LOOPMESSAGE_SENDER_ID=<exact WhatsApp-capable Fortune sender-name id>
+FFL_LOOPMESSAGE_API_BASE_URL=https://a.loopmessage.com
 FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED=true
 FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF=sandbox-verified
 FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF=<reviewed sandbox evidence ref>
@@ -47,56 +47,40 @@ of the following at runtime: the organization key, a dedicated sender ID,
 immutable validation reference. A true flag by itself does nothing.
 
 The organization key, sender ID, enabled flag, proof literal, proof reference,
-receipt key, context-token key, and private worker must be present. Inbound authorization requires
-either the direct LoopMessage dashboard header or the independently signed
-Hermes forwarding secret; an absent lane or failed proof fails closed.
+direct webhook authorization, receipt key, context-token key, and private
+worker must be present. An absent or failed fact fails closed.
 
-## Hermes selected-number bridge
+## Direct provider ingress
 
-Configure these only in the private Hermes worker environment:
+The active endpoint is:
 
-```ini
-FIELD_MONITOR_LOOPMESSAGE_FORWARD_ENABLED=false
-FIELD_MONITOR_LOOPMESSAGE_FORWARD_URL=https://<private-ffl-host>/api/v1/communications/loopmessage/forwarded
-FIELD_MONITOR_LOOPMESSAGE_FORWARD_SECRET=<32+ character independent secret>
-FIELD_MONITOR_LOOPMESSAGE_CONTACT_ALLOWLIST=+15551230001,+15551230002
-FIELD_MONITOR_LOOPMESSAGE_SENDER_ALLOWLIST=<exact LoopMessage sender-name id>
+```text
+https://<private-ffl-host>/api/v1/communications/loopmessage/webhook
 ```
 
-The contact allowlist contains participant numbers, not the sender number.
-Normalize each value to E.164 and keep the list small during the pilot. The
-sender allowlist is an exact LoopMessage sender-name ID; a phone number is not
-a sender ID. Do not reuse the LoopMessage organization key, dashboard webhook
-authorization, receipt key, or any Butler credential as the forward secret.
+Configure that exact HTTPS URL and the dedicated authorization value in the
+LoopMessage dashboard for every available message event. LoopMessage calls
+Fortune directly; Hermes and Butler are not part of this path. The endpoint
+accepts all direct contacts on the exact configured Fortune WhatsApp sender,
+then resolves each contact against Fortune's separately verified endpoint and
+RBAC records. There is no contact allowlist in the transport edge: an unknown
+contact becomes `identity_review` and gains no identity or farm authority.
 
-Turn the flag on only after the FFL URL is reachable over HTTPS and its
-readiness report passes. A selected downstream failure intentionally returns
-503 to LoopMessage. Do not replace this with a 200-and-drop path.
+Install `deploy/hetzner/ffl-loopmessage-ingress.service` and the narrow Nginx
+location in `deploy/hetzner/ffl-loopmessage-nginx.conf.example`. The ingress
+binds only to localhost; Nginx terminates public TLS and exposes only the
+webhook route. Do not use Vercel or another serverless runtime for the live
+receipt/worker pair.
 
-Hermes routes only:
+The legacy signed `/forwarded` endpoint remains dormant rollback compatibility
+only. Do not configure `FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET` during normal
+direct operation and do not run both ingress paths at once.
 
-- `message_inbound` or `message_reaction` with exact lowercase `whatsapp`, an
-  allowlisted contact, the exact sender, and no group object; and
-- delivery lifecycle events whose passthrough begins with `ffl:`.
-
-Everything else continues through the existing Hermes handler. The forwarded
-body is byte-for-byte identical, but the original provider Authorization
-header is not forwarded. FFL verifies the five-minute timestamp and HMAC,
-then uses the provider `webhook_id` for durable deduplication.
-
-### Bridge retirement
-
-When Hermes shuts down LoopMessage, first pause FFL outbound, drain `ffl:`
-callbacks, point the sender's webhook directly to FFL or a dedicated transport
-gateway, configure direct webhook authorization, run the same sanitized
-fixtures, and only then disable the Hermes forwarding flag. Do not remove the
-bridge while accepted FFL sends still have unresolved delivery callbacks.
-
-Before setting those variables for a live account, a named FFL operator must
+Before setting these variables for a live account, a named FFL operator must
 record an account-level sandbox proof that the configured sender accepts
-`channel: whatsapp`, can use the selected externally approved WhatsApp
-template, and produces a status/callback that can be associated through FFL's
-passthrough ID. The proof must also show that each WhatsApp inbound includes a
+`channel: whatsapp` for one ordinary reply and produces a status/callback that
+can be associated through FFL's passthrough ID. The proof must also show that
+each WhatsApp inbound includes a
 `sender` field exactly equal to `FFL_LOOPMESSAGE_SENDER_ID`; delivery callbacks
 may instead bind through the `ffl:` passthrough namespace. Use a
 non-production test contact and the LoopMessage dashboard for this controlled
@@ -105,9 +89,10 @@ ticket/record ID in `FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF`. If the
 provider/account cannot emit that exact sender field on WhatsApp inbound,
 leave inbound disabled; FFL will quarantine all inbound payloads.
 
-LoopMessage's current public webhook channel documentation lists iMessage, SMS,
-and RCS rather than WhatsApp. Therefore FFL accepts no inbound delivery before
-this account-level proof exists. After it exists, an omitted inbound `channel`
+LoopMessage's current send documentation includes WhatsApp, while its public
+webhook field table still lists only iMessage, SMS, and RCS. Therefore FFL
+accepts no inbound delivery before this account-level proof exists. After it
+exists, an omitted inbound `channel`
 is tolerated for the documented schema variance, but a supplied channel must
 be exactly `whatsapp`. Every inbound payload must also carry the exact
 configured `sender`; missing or mismatched sender values, and any other
@@ -115,16 +100,23 @@ channel, are quarantined with HTTP 200 and never enter the candidate workflow.
 Ordinary communication records retain only a sender fingerprint, never the raw
 sender value.
 
+This proof activates only inbound and ordinary in-window admin replies.
+Proactive campaigns remain blocked until the separate provider-approved
+WhatsApp template request contract is implemented and sandbox-proven.
+
 ## Schedule and authorization
 
 Use the checked-in `deploy/hetzner/ffl-communications-worker.service` and
-`.timer` templates. Replace only the installation paths; do not add secrets to
-the unit file. Run as the dedicated unprivileged `ffl-communications` user.
+`.timer` templates plus `ffl-loopmessage-ingress.service`. Replace only the
+installation paths; do not add secrets to the unit file. Run both services as
+the dedicated unprivileged `ffl-communications` user.
 
 ```bash
+sudo install -m 0644 deploy/hetzner/ffl-loopmessage-ingress.service /etc/systemd/system/
 sudo install -m 0644 deploy/hetzner/ffl-communications-worker.service /etc/systemd/system/
 sudo install -m 0644 deploy/hetzner/ffl-communications-worker.timer /etc/systemd/system/
 sudo systemctl daemon-reload
+sudo systemctl enable --now ffl-loopmessage-ingress.service
 sudo systemctl enable --now ffl-communications-worker.timer
 ```
 

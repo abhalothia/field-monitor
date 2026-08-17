@@ -1,0 +1,24 @@
+[Unit]
+Description=Fortune direct LoopMessage webhook ingress
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ffl-communications
+Group=ffl-communications
+WorkingDirectory=/srv/ffl/app
+EnvironmentFile=/etc/ffl/communications-worker.env
+ExecStart=/srv/ffl/app/.venv/bin/uvicorn ffl.app:app --host 127.0.0.1 --port 8071 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/srv/ffl/data /srv/ffl/evidence
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

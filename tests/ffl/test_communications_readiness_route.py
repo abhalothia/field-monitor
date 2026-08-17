@@ -33,6 +33,7 @@ def test_readiness_route_is_manager_only_and_never_leaks_runtime_values(tmp_path
         assert ready.status_code == 200
         report = ready.json()
         assert report["status"] == "inbound_ready"
+        assert report["ingress_mode"] == "direct_provider"
         assert report["live_inbound_eligible"] is True
         assert report["live_outbound_eligible"] is False
         assert report["gaps"] == ["whatsapp_template_send_not_implemented"]
@@ -79,4 +80,5 @@ def test_readiness_accepts_the_independently_signed_hermes_forward_lane(tmp_path
         ).json()
 
         assert report["status"] == "inbound_ready"
+        assert report["ingress_mode"] == "legacy_hermes_forward"
         assert report["checks"]["webhook_authorization_configured"] is True

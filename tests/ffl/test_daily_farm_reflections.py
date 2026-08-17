@@ -184,7 +184,7 @@ def test_reviewed_multimodal_reflection_drives_farm_timeline(
 
 def test_daily_reflection_accepts_an_exact_unstructured_photo_for_review(ffl_db, crop_allocation):
     _admin, _farmer, _farm, _profile, endpoint, _workflow = _context(ffl_db, crop_allocation)
-    run = schedule_due_daily_reflections(ffl_db, "2026-08-11T13:00:00+00:00")[0]
+    run = schedule_due_daily_reflections(ffl_db, "2098-08-11T13:00:00+00:00")[0]
     record_interaction_dispatch(
         ffl_db, run.interaction_run_id, "daily-provider-message", status="accepted",
     )
@@ -203,7 +203,7 @@ def test_daily_reflection_accepts_an_exact_unstructured_photo_for_review(ffl_db,
             "text": "Here is today's north field", "message_type": "image",
             "attachments": ["https://provider.invalid/private-photo"],
             "reply_to_message_id": "daily-provider-message", "passthrough": None,
-            "raw": {"observed_at": "2026-08-11T13:58:00+00:00"},
+            "raw": {"observed_at": "2098-08-11T13:58:00+00:00"},
         },
         stored,
     )

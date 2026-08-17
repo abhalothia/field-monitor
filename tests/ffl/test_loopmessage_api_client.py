@@ -1,0 +1,110 @@
+import httpx
+import pytest
+
+from ffl.communications.loopmessage_client import LoopMessageApiClient
+from ffl.communications.ports import ProviderAmbiguousError, ProviderRejectedError
+
+
+def _response(status: int, body=None) -> httpx.Response:
+    return httpx.Response(
+        status,
+        json={} if body is None else body,
+        request=httpx.Request("POST", "https://a.loopmessage.com/test"),
+    )
+
+
+def test_client_sends_the_exact_conversation_api_request_and_records_acceptance():
+    observed = {}
+
+    def request(method, url, **kwargs):
+        observed.update({"method": method, "url": url, **kwargs})
+        return _response(200, {"success": True, "message_id": "provider-message-1"})
+
+    client = LoopMessageApiClient("organization-key", request=request)
+    result = client.send_message({
+        "contact": "+15550000001",
+        "text": "Farm update",
+        "sender": "sender-id",
+        "channel": "whatsapp",
+        "passthrough": "ffl:interaction-token",
+    })
+
+    assert result.provider_message_id == "provider-message-1"
+    assert result.status == "accepted"
+    assert observed["method"] == "POST"
+    assert observed["url"] == "https://a.loopmessage.com/api/v1/message/send/"
+    assert observed["headers"] == {
+        "Authorization": "organization-key",
+        "Content-Type": "application/json",
+    }
+    assert observed["json"]["channel"] == "whatsapp"
+    assert observed["follow_redirects"] is False
+
+
+def test_client_uses_current_code_field_for_definite_rejection():
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(400, {"success": False, "code": 321}),
+    )
+
+    with pytest.raises(ProviderRejectedError) as rejected:
+        client.send_message({"contact": "+15550000001", "text": "test"})
+
+    assert rejected.value.error_code == 321
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (503, {"success": False, "code": 100}),
+        (302, {}),
+        (200, {"success": True}),
+    ],
+)
+def test_client_keeps_uncertain_send_outcomes_ambiguous(status, body):
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(status, body),
+    )
+
+    with pytest.raises(ProviderAmbiguousError):
+        client.send_message({"contact": "+15550000001", "text": "test"})
+
+
+def test_client_reads_documented_status_without_exposing_provider_prose():
+    observed = {}
+
+    def request(method, url, **kwargs):
+        observed.update({"method": method, "url": url})
+        return _response(200, {
+            "message_id": "provider-message-1",
+            "status": "delivered",
+            "error_code": None,
+            "message": "provider prose must not escape",
+        })
+
+    status = LoopMessageApiClient("organization-key", request=request).get_message_status(
+        "provider-message-1",
+    )
+
+    assert status is not None
+    assert status.provider_message_id == "provider-message-1"
+    assert status.status == "delivered"
+    assert observed == {
+        "method": "GET",
+        "url": "https://a.loopmessage.com/v1/message/status/provider-message-1/",
+    }
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://a.loopmessage.com",
+        "https://user:pass@a.loopmessage.com",
+        "https://a.loopmessage.com/api",
+        "https://a.loopmessage.com?key=value",
+    ],
+)
+def test_client_rejects_non_origin_api_base_urls(base_url):
+    with pytest.raises(ValueError, match="HTTPS origin"):
+        LoopMessageApiClient("organization-key", base_url)

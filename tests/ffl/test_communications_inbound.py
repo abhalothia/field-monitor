@@ -101,3 +101,25 @@ def test_exact_confirm_stays_out_of_signal_and_exception_acceptance_lanes(tmp_pa
         assert persistence.get_candidate_for_event(conn, outcome.event_id) is None
         assert conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM exception_records").fetchone()[0] == 0
+
+
+def test_reaction_is_review_only_context_and_does_not_close_the_interaction(tmp_path):
+    for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        event, stored = _event(conn, provider, {
+            "event": "message_reaction", "contact": "+15550000001", "text": "",
+            "message_type": "reaction", "reaction": "like",
+            "message_id": prompt["provider_message_id"], "webhook_id": "reaction-event",
+            "sender": "fake-whatsapp-sender",
+        })
+
+        outcome = process_inbound_event(conn, provider, event, stored)
+
+        assert outcome.kind == "context_review"
+        assert persistence.get_candidate_for_event(conn, outcome.event_id) is None
+        review = persistence.get_inbound_review_for_event(conn, outcome.event_id)
+        assert review is not None
+        assert review["reason"] == "reaction_received"
+        assert conn.execute(
+            "SELECT status FROM communication_prompts WHERE id = ?", (prompt["id"],),
+        ).fetchone()["status"] == "accepted"

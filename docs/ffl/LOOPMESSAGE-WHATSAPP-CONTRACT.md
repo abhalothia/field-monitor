@@ -1,21 +1,21 @@
 # LoopMessage WhatsApp contract boundary
 
-Status: **BLOCKED — sandbox proof is unavailable.**
+Status: **DIRECT ADAPTER SOURCE+TESTED; ACCOUNT/SENDER LIVE PROOF BLOCKED.**
 
-The selected-number Hermes-to-FFL transport bridge is implemented dark as of
-11 August 2026. This proves only the internal routing contract: LoopMessage is
-authenticated at Hermes, exact WhatsApp contacts and `ffl:` callbacks are
-forwarded unchanged under a separate five-minute HMAC, and FFL durably
-deduplicates the provider event. It does not prove the missing WhatsApp
-template, reply, media, sender, or delivery wire fields below and therefore
-does not enable production traffic.
+Fortune's direct LoopMessage transport is implemented dark as of 17 August
+2026. LoopMessage can call Fortune's private webhook directly; Fortune verifies
+the dashboard Authorization value, exact WhatsApp sender/channel/direct-message
+shape, seals the receipt, and deduplicates by `webhook_id`. The private worker
+then resolves Fortune identity/RBAC/context and retains media. Hermes and
+Butler are not in the active path.
 
 This repository does not contain credentials for a named non-production
 LoopMessage sandbox account or an authorized test contact. No message was sent
-while establishing this boundary. Public material did not provide an exact,
-verified WhatsApp template-send and reply wire contract, so the production
-adapter does not construct a template JSON payload and `send_template()` fails
-closed.
+while establishing this boundary. Current public documentation establishes
+ordinary sends, WhatsApp channel selection, webhooks, attachments, reactions,
+and status lookup. It still does not establish a purpose-specific WhatsApp
+template request or a campaign request with an exact sender/channel binding,
+so proactive/template transport remains disabled.
 
 ## Required proof record
 
@@ -24,11 +24,14 @@ It does not claim that the similarly named fields are LoopMessage JSON keys.
 
 | Capability | Sandbox result | Required adapter field |
 |---|---|---|
-| Template send | BLOCKED — no sandbox account/test contact; provider message ID not observed | template ID, locale, parameter map, passthrough |
-| Inbound reply | BLOCKED — parent message/correlation field not observed | `reply_to_message_id` |
-| Delivery callback | BLOCKED — status and configured sender callback not observed | provider message ID, status, sender |
-| Media | BLOCKED — media retrieval flow not observed | opaque attachment reference |
-| Opt-out | BLOCKED — provider event/text behavior not observed | `opt_out` intent |
+| Direct webhook auth/deduplication | SOURCE+TESTED; private deployment pending | Authorization header, `webhook_id` |
+| Inbound text | SOURCE+TESTED; exact sender/account canary pending | contact, message ID, text, sender, channel |
+| Reaction | SOURCE+TESTED as review-only context; canary pending | reacted-to message ID, reaction retained only in sealed receipt |
+| Delivery/status | SOURCE+TESTED; provider callback canary pending | provider message ID, status, passthrough |
+| Media | SOURCE+TESTED with HTTPS/SSRF/size bounds; real image/voice canary pending | opaque attachment reference |
+| Ordinary reply | SOURCE+TESTED with no-resend ambiguity; real in-window canary pending | contact, text, sender, WhatsApp channel, passthrough |
+| Proactive/template campaign | BLOCKED — no exact sender/channel/template wire contract | template ID, locale, parameter map, passthrough |
+| Opt-out | BLOCKED — exact provider/account behavior not observed | `opt_out` intent |
 
 ## Frozen internal behavior
 
@@ -40,9 +43,12 @@ It does not claim that the similarly named fields are LoopMessage JSON keys.
   the constrained FFL intents (or no intent), and opaque attachment references.
 - The deterministic fake recognizes exact `STOP` text as `opt_out` and accepts
   the fake-only top-level `reply_to_message_id` used by contract tests.
-- The real adapter deliberately returns no reply correlation or inferred intent
-  mapping and refuses template sends because the provider behaviors and
-  production wire locations remain unverified.
+- The real adapter uses a reaction's documented message ID only to resolve
+  context. A reaction never confirms work, writes farm truth, or closes the
+  interaction.
+- The real adapter deliberately returns no ordinary reply correlation or
+  inferred opt-out mapping and refuses template sends because those exact
+  provider/account behaviors remain unverified.
 - Raw payloads, contact addresses, and remote media URLs remain available only
   during sealed-receipt processing; routine event storage receives redacted
   metadata and opaque references.
@@ -50,7 +56,7 @@ It does not claim that the similarly named fields are LoopMessage JSON keys.
 ## Evidence needed to unblock
 
 Using a named, non-production LoopMessage sandbox account and authorized test
-contact, capture immutable non-secret evidence for all five rows above. Record
+contact, capture immutable non-secret evidence for every pending row above. Record
 the sandbox account label, UTC observation time, API/version reference, sanitized
 request/response field paths, configured sender callback behavior, and provider
 message/event IDs in redacted form. Only then may the real adapter map and send

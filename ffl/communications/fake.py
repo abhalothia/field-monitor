@@ -72,9 +72,10 @@ class FakeLoopMessageProvider(LoopMessageProvider):
 
     def normalize_webhook(self, payload: Dict[str, Any]) -> NormalizedInboundEvent:
         normalized = super().normalize_webhook(payload)
-        reply_to_message_id = payload.get("reply_to_message_id")
-        if reply_to_message_id is not None and not isinstance(reply_to_message_id, str):
-            raise ValueError("fake reply_to_message_id must be a string")
-        normalized["reply_to_message_id"] = reply_to_message_id
+        if "reply_to_message_id" in payload:
+            reply_to_message_id = payload.get("reply_to_message_id")
+            if reply_to_message_id is not None and not isinstance(reply_to_message_id, str):
+                raise ValueError("fake reply_to_message_id must be a string")
+            normalized["reply_to_message_id"] = reply_to_message_id
         normalized["intent"] = "opt_out" if normalized["text"].strip().upper() == "STOP" else None
         return normalized

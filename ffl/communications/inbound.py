@@ -93,8 +93,12 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
     # exactly one active portal authority, and an allow-listed command shape.
     # A farmer or worker using identical wording continues through the normal
     # review-only field route below.
-    admin_query = execute_admin_read_command(
-        conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
+    admin_query = (
+        execute_admin_read_command(
+            conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
+        )
+        if event.get("event_type") == "message_inbound"
+        else None
     )
     if admin_query is not None:
         stored_query = persistence.create_admin_query(
@@ -122,6 +126,17 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
     )
     if interaction is None:
         return _review(conn, event_id, "context_review", "interaction_unresolved")
+
+    # A reaction is useful timeline/context evidence, but it is never an
+    # instruction, work confirmation, opt-out, or farm-truth write.  The raw
+    # reaction stays in the sealed receipt while this redacted fact enters the
+    # review trail.  It also does not close the interaction: the participant
+    # can still answer the actual question afterward.
+    if event.get("event_type") == "message_reaction":
+        return _review(
+            conn, event_id, "context_review", "reaction_received",
+            interaction_run_id=interaction.id,
+        )
 
     intent = _intent(event)
     # A daily reflection is intentionally multimodal and may arrive as several

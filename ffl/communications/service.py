@@ -439,7 +439,7 @@ def _process_event(
                 _suppress_opted_out_endpoint(conn, prompt["endpoint_id"], "LoopMessage error_code 500")
         persistence.update_event_status(conn, stored["id"], "processed")
         return
-    if event["event_type"] != "message_inbound":
+    if event["event_type"] not in {"message_inbound", "message_reaction"}:
         persistence.update_event_status(conn, stored["id"], "processed")
         return
 

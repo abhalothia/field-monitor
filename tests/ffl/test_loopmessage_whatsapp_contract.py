@@ -68,3 +68,30 @@ def test_normalized_attachment_references_are_opaque():
 
     assert len(event["attachment_references"]) == 1
     assert source_url not in event["attachment_references"][0]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"message_id": ""},
+        {"contact": "15550000001"},
+        {"passthrough": "x" * 1001},
+        {"text": {"unexpected": "shape"}},
+        {"attachments": ["https://example.invalid/a"] * 11},
+    ],
+)
+def test_real_provider_rejects_malformed_direct_webhook_shapes(overrides):
+    provider = LoopMessageProvider(
+        "organization-key", "webhook-token", "sender-1",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="test-sandbox-proof",
+    )
+    payload = {
+        "event": "message_inbound", "webhook_id": "evt-1", "message_id": "msg-1",
+        "contact": "+15550000001", "sender": "sender-1", "text": "update",
+    }
+    payload.update(overrides)
+
+    with pytest.raises(ValueError):
+        provider.normalize_webhook(payload)

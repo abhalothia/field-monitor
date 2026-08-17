@@ -1,6 +1,6 @@
 """Daily, review-first WhatsApp farm reflections.
 
-Hermes/LoopMessage is only the transport.  This module owns the typed daily
+LoopMessage is only the transport.  This module owns the typed daily
 schedule, exact farm/allocation correlation, multimodal evidence trail, and
 human review.  Reported condition scores are deterministic labels, never a
 diagnosis or an automatic mutation of canonical farm truth.

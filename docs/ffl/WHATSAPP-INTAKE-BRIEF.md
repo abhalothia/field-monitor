@@ -1,6 +1,6 @@
-# WhatsApp intake brief — draft only
+# WhatsApp intake brief
 
-**Status:** selected-number transport is implemented dark; no production forwarding, template send, customer import, or live campaign is enabled by this brief.
+**Status:** direct Fortune-owned LoopMessage transport is implemented dark; no production provider cutover, template send, customer import, or live campaign is enabled by this brief.
 
 ## The job
 
@@ -13,7 +13,11 @@ WhatsApp is an assistive operating channel. It is not the FFL system of record:
 - an accepted candidate still goes through the canonical signal/exception validation path;
 - a group chat is not an evidence source. Start with consented, individually attributable numbers only.
 
-The pilot temporarily reuses Hermes's WhatsApp-capable LoopMessage sender and public webhook. Hermes authenticates LoopMessage and forwards only exact allowlisted WhatsApp contacts or `ffl:` delivery callbacks to FFL with a separate raw-body HMAC. No Butler brain, principal, memory, conversation, tool, assistant data, or provider webhook credential crosses the boundary. FFL remains the only farm authority and can later receive the sender webhook directly without changing its receipt workflow.
+The pilot uses a dedicated WhatsApp-capable LoopMessage sender whose webhook
+calls Fortune's private FFL ingress directly. Fortune authenticates the
+provider, seals and deduplicates every event, resolves its own RBAC/context,
+retains evidence, and owns replies/status checks. Hermes and Butler are not in
+the path. Unknown contacts enter identity review and receive no authority.
 
 ## First four asks
 
@@ -46,8 +50,12 @@ Voice, photo, and files must be retained through the private evidence lifecycle 
 ## Gates before a separate enablement PRD
 
 1. Named operating farm, block/allocation context, field-owner roster, and consent/opt-out history.
-2. The exact Hermes WhatsApp sender, approved production template ID, sandbox capability proof, sender binding on inbound, and `ffl:` passthrough proof on callbacks.
-3. Provider webhook authorisation terminates at Hermes; a distinct FFL forwarding secret authenticates the internal hop. Private durable receipt, atomic idempotency, recovery worker, and alerting remain mandatory.
+2. The exact Fortune LoopMessage sender, approved production template ID,
+   sandbox capability proof, sender binding on inbound, and `ffl:` passthrough
+   proof on callbacks.
+3. Provider webhook authorization terminates at the private FFL ingress.
+   Private durable receipt, atomic idempotency, recovery worker, and alerting
+   remain mandatory.
 4. Hindi/English template review by field operations; plain-text clarification and no-response fallback paths.
 5. Manager review route that exposes only linked, redacted context and evidence metadata—not a general conversation archive.
 6. Explicit pilot approval before any real outbound message or inbound production acceptance.
