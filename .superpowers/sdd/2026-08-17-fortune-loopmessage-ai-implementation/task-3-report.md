@@ -75,3 +75,29 @@ Result: 737 passed, 1 warning in 38.73s.
 Result: clean.
 
 Fixes: status lookup now requires transport proof; every webhook event requires the configured sender; normalized raw evidence retains only bounded `api_version` and validated integer `error_code`; and fake operations validate capability, content, and configured sender before recording.
+
+## Fix round 2
+
+RED:
+
+Added `test_attachment_download_requires_transport_proof_before_http`; before this fix, production attachment download performed HTTP without capability gating.
+
+GREEN:
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest tests/ffl/test_loopmessage_whatsapp_contract.py tests/ffl/test_loopmessage_direct_takeover.py -q`
+
+Result: 38 passed, 1 warning in 0.93s.
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest tests/ffl/test_loopmessage_whatsapp_contract.py tests/ffl/test_loopmessage_direct_takeover.py tests/ffl/test_communications_commands.py tests/ffl/test_communications_outbox.py tests/ffl/test_communications.py -q`
+
+Result: 81 passed, 1 warning in 5.49s.
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest -q`
+
+Result: 738 passed, 1 warning in 40.67s.
+
+`git diff --check`
+
+Result: clean.
+
+Production and fake inbound attachment paths now require validated transport capability before any external or attachment operation.

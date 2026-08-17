@@ -220,6 +220,15 @@ def test_status_lookup_requires_transport_proof_before_client_call():
     assert client.calls == []
 
 
+def test_attachment_download_requires_transport_proof_before_http(monkeypatch):
+    provider = proven_provider(whatsapp_capability_proof=None)
+    def unexpected_http(*args, **kwargs):
+        raise AssertionError("HTTP must not be attempted without capability proof")
+    monkeypatch.setattr("ffl.communications.loopmessage.httpx.stream", unexpected_http)
+    with pytest.raises(RuntimeError, match="capability"):
+        provider.download_inbound_attachment("https://media.example/photo.jpg")
+
+
 @pytest.mark.parametrize("event", ["message_delivered", "message_failed", "message_scheduled", "unknown"])
 @pytest.mark.parametrize("sender", [None, "wrong-sender", "fortune-sender"])
 def test_every_admitted_webhook_event_requires_configured_sender(event, sender):

@@ -169,6 +169,7 @@ class LoopMessageProvider:
         as untrusted input: HTTPS only, no credentials/redirects, no private IP
         targets, and a bounded response body.
         """
+        self._require_transport()
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("inbound attachment URL is not an allowed HTTPS URL")

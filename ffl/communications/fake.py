@@ -117,6 +117,7 @@ class FakeLoopMessageProvider(LoopMessageProvider):
         return self.statuses.get(provider_message_id)
 
     def download_inbound_attachment(self, url: str) -> AttachmentContent:
+        self._require_transport()
         if url not in self.attachments:
             raise RuntimeError("injected attachment download failure")
         return self.attachments[url]
