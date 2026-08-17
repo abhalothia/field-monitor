@@ -5,6 +5,7 @@ from ffl.communications.ports import (
     AttachmentContent, MessageStatus, NormalizedInboundEvent, ProviderAmbiguousError,
     ProviderRejectedError, SendResult,
 )
+from ffl.communications.loopmessage_contract import PresenceRequest, ReactionRequest, VoiceMessageRequest
 
 
 class FakeLoopMessageProvider(LoopMessageProvider):
@@ -32,17 +33,44 @@ class FakeLoopMessageProvider(LoopMessageProvider):
         """The deterministic fake implements the template send seam in-process."""
         return self.whatsapp_transport_enabled
 
-    def send_message(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> SendResult:
+    def send_message(
+        self, contact: str, text: str, sender: Optional[str], passthrough: str,
+        *, attachments: tuple[str, ...] = (), reply_to_id: Optional[str] = None,
+    ) -> SendResult:
         if self.synchronous_error_code is not None:
             raise ProviderRejectedError(self.synchronous_error_code)
         message_id = "fake-message-{}".format(len(self.sent) + 1)
-        self.sent.append({"contact": contact, "text": text, "sender": sender or "", "passthrough": passthrough})
+        self.sent.append({"contact": contact, "text": text, "sender": self.sender_id or "", "passthrough": passthrough, "attachments": list(attachments), "reply_to_id": reply_to_id})
         self.statuses[message_id] = MessageStatus(message_id, "processing")
         if self.crash_after_accept:
             raise KeyboardInterrupt("injected process crash after provider acceptance")
         if self.ambiguous_after_accept:
             raise ProviderAmbiguousError("injected ambiguous outcome after provider acceptance")
         return SendResult(provider_message_id=message_id, status="accepted")
+
+    def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
+        message_id = "fake-message-{}".format(len(self.sent) + 1)
+        self.sent.append({"contact": request.contact, "sender": self.sender_id or "", "audio_url": request.audio_url, "reply_to_id": request.reply_to_id, "passthrough": request.passthrough})
+        self.statuses[message_id] = MessageStatus(message_id, "processing")
+        return SendResult(message_id, "accepted")
+
+    def send_reaction(self, request: ReactionRequest) -> SendResult:
+        message_id = "fake-message-{}".format(len(self.sent) + 1)
+        self.sent.append({"contact": request.contact, "sender": self.sender_id or "", "message_id": request.message_id, "reaction": request.reaction, "passthrough": request.passthrough})
+        self.statuses[message_id] = MessageStatus(message_id, "processing")
+        return SendResult(message_id, "accepted")
+
+    def send_presence(self, request: PresenceRequest) -> bool:
+        self.sent.append({"presence": True, "contact": request.contact, "sender": self.sender_id or "", "message_id": request.message_id})
+        return True
+
+    def get_audience_status(self, contact: str):
+        from ffl.communications.loopmessage_contract import AudienceStatus
+        return AudienceStatus(contact, "unknown")
+
+    def get_sender_details(self, sender_id: str):
+        from ffl.communications.loopmessage_contract import SenderDetails
+        return SenderDetails(sender_id, "active")
 
     def send_template(
         self, contact: str, sender: str, template_id: str, locale: str,

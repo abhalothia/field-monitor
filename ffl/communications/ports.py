@@ -1,6 +1,11 @@
 from dataclasses import dataclass
 from typing import Any, Dict, Literal, Optional, Protocol, TypedDict
 
+from ffl.communications.loopmessage_contract import (
+    AudienceStatus, PresenceRequest, ReactionRequest, SenderDetails,
+    VoiceMessageRequest,
+)
+
 
 ConstrainedIntent = Literal[
     "confirm", "decline", "report_deviation", "submit_evidence",
@@ -80,7 +85,25 @@ class CommunicationsProvider(Protocol):
     def verify_webhook(self, authorization: Optional[str]) -> bool:
         ...
 
-    def send_message(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> SendResult:
+    def send_message(
+        self, contact: str, text: str, sender: Optional[str], passthrough: str,
+        *, attachments: tuple[str, ...] = (), reply_to_id: Optional[str] = None,
+    ) -> SendResult:
+        ...
+
+    def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
+        ...
+
+    def send_reaction(self, request: ReactionRequest) -> SendResult:
+        ...
+
+    def send_presence(self, request: PresenceRequest) -> bool:
+        ...
+
+    def get_audience_status(self, contact: str) -> AudienceStatus:
+        ...
+
+    def get_sender_details(self, sender_id: str) -> SenderDetails:
         ...
 
     def send_template(
