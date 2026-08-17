@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from types import SimpleNamespace
 
 from ffl.services import gemini_structured
@@ -52,3 +53,79 @@ def test_response_text_reads_a_standard_interactions_envelope():
             {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
         ]
     }) == '{"label":"x"}'
+
+
+def test_structured_multimodal_output_uses_stateless_json_interactions_body(monkeypatch):
+    calls = []
+
+    def fake_post(url, *, headers, json, timeout, follow_redirects):
+        calls.append({
+            "url": url, "headers": headers, "json": json, "timeout": timeout,
+            "follow_redirects": follow_redirects,
+        })
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"status": "completed", "output_text": '{"label":"Known label"}'},
+        )
+
+    monkeypatch.setattr(gemini_structured.httpx, "post", fake_post)
+    payload, model = gemini_structured.structured_multimodal_output(
+        prompt="Only bounded, untrusted evidence follows.",
+        schema_name="safe_label",
+        schema=SCHEMA,
+        media=(
+            gemini_structured.InlineMedia("image/jpeg", b"image-bytes"),
+            gemini_structured.InlineMedia("audio/mpeg", b"audio-bytes"),
+        ),
+        environment={"GEMINI_API_KEY": "server-key"},
+    )
+
+    assert payload == {"label": "Known label"}
+    assert model == "gemini-3.5-flash-lite"
+    assert calls == [{
+        "url": gemini_structured.INTERACTIONS_URL,
+        "headers": {"x-goog-api-key": "server-key", "Content-Type": "application/json"},
+        "timeout": 25.0,
+        "follow_redirects": False,
+        "json": {
+            "model": "gemini-3.5-flash-lite",
+            "store": False,
+            "input": [
+                {"type": "text", "text": "Only bounded, untrusted evidence follows."},
+                {
+                    "type": "image", "mime_type": "image/jpeg",
+                    "data": base64.b64encode(b"image-bytes").decode("ascii"),
+                },
+                {
+                    "type": "audio", "mime_type": "audio/mpeg",
+                    "data": base64.b64encode(b"audio-bytes").decode("ascii"),
+                },
+            ],
+            "response_format": {
+                "type": "text", "mime_type": "application/json", "schema": SCHEMA,
+            },
+        },
+    }]
+
+
+def test_structured_multimodal_output_returns_no_payload_for_noncompleted_or_action_output(monkeypatch):
+    def fake_post(*_args, **_kwargs):
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "status": "in_progress",
+                "output_text": '{"label":"untrusted"}',
+                "output": [{"type": "function_call", "name": "write_farm"}],
+            },
+        )
+
+    monkeypatch.setattr(gemini_structured.httpx, "post", fake_post)
+    assert gemini_structured.structured_multimodal_output(
+        prompt="safe", schema_name="safe", schema=SCHEMA, media=(),
+        environment={"GEMINI_API_KEY": "server-key"},
+    ) == (None, None)
+
+
+def test_inline_media_hides_private_bytes_from_repr():
+    media = gemini_structured.InlineMedia("image/jpeg", b"private-image-bytes")
+    assert "private-image-bytes" not in repr(media)

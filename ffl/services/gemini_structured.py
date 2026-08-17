@@ -7,8 +7,11 @@ every returned field before any private record is changed.
 
 from __future__ import annotations
 
+import base64
+from dataclasses import dataclass, field
 import json
 import os
+import re
 from typing import Any, Mapping
 
 import httpx
@@ -16,12 +19,32 @@ import httpx
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class InlineMedia:
+    """A bounded inline input block for a single stateless interaction."""
+
+    mime_type: str
+    data: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.mime_type) is not str
+            or not self.mime_type.startswith(("image/", "audio/"))
+            or type(self.data) is not bytes
+            or not self.data
+            or len(self.data) > 3 * 1024 * 1024
+        ):
+            raise ValueError("inline media is invalid")
 
 
 def configured_model(environment: Mapping[str, str] | None = None) -> str:
     """Return the one bounded Gemini model choice, without browser input."""
     environment = os.environ if environment is None else environment
-    return str(environment.get("FFL_GEMINI_MODEL") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    configured = str(environment.get("FFL_GEMINI_MODEL") or DEFAULT_MODEL).strip()
+    return configured if _MODEL.fullmatch(configured) is not None else DEFAULT_MODEL
 
 
 def structured_output(
@@ -43,6 +66,8 @@ def structured_output(
     del schema_name
     environment = os.environ if environment is None else environment
     api_key = str(environment.get("GEMINI_API_KEY") or "").strip()
+    if model is not None and type(model) is not str:
+        return None, None
     selected_model = (model or configured_model(environment)).strip()
     if not api_key or not selected_model:
         return None, None
@@ -68,6 +93,72 @@ def structured_output(
     except json.JSONDecodeError:
         return None, None
     return (dict(payload), selected_model) if isinstance(payload, Mapping) else (None, None)
+
+
+def structured_multimodal_output(
+    *,
+    prompt: str,
+    schema_name: str,
+    schema: Mapping[str, Any],
+    media: tuple[InlineMedia, ...],
+    model: str | None = None,
+    timeout_seconds: float = 25.0,
+    environment: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Make one private, stateless structured Interactions API request.
+
+    This deliberately has no tool, file, agent, environment, redirect, or
+    interaction-history option.  Callers supply only already-bounded inline
+    evidence and still validate the decoded payload themselves.
+    """
+    del schema_name
+    environment = os.environ if environment is None else environment
+    api_key = str(environment.get("GEMINI_API_KEY") or "").strip()
+    if model is not None and type(model) is not str:
+        return None, None
+    selected_model = (model or configured_model(environment)).strip()
+    if not api_key or _MODEL.fullmatch(selected_model) is None:
+        return None, None
+    if (
+        type(prompt) is not str
+        or not prompt
+        or type(media) is not tuple
+        or len(media) > 3
+        or any(type(item) is not InlineMedia for item in media)
+        or type(timeout_seconds) not in {int, float}
+        or not 0 < timeout_seconds <= 25.0
+    ):
+        return None, None
+    try:
+        response = httpx.post(
+            INTERACTIONS_URL,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "model": selected_model,
+                "store": False,
+                "input": [
+                    {"type": "text", "text": prompt},
+                    *(_inline_block(item) for item in media),
+                ],
+                "response_format": {
+                    "type": "text", "mime_type": "application/json", "schema": _json_value(schema),
+                },
+            },
+            timeout=timeout_seconds,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        body = response.json()
+    except (httpx.HTTPError, ValueError, TypeError, OverflowError):
+        return None, None
+    text = _completed_response_text(body)
+    if text is None:
+        return None, None
+    try:
+        payload = json.loads(strip_code_fence(text))
+    except (TypeError, json.JSONDecodeError):
+        return None, None
+    return (dict(payload), selected_model) if type(payload) is dict else (None, None)
 
 
 def response_text(payload: Any) -> str | None:
@@ -139,3 +230,43 @@ def _model_content_text(value: Any) -> str | None:
             if found:
                 return found
     return None
+
+
+def _inline_block(item: InlineMedia) -> dict[str, str]:
+    return {
+        "type": "image" if item.mime_type.startswith("image/") else "audio",
+        "data": base64.b64encode(item.data).decode("ascii"),
+        "mime_type": item.mime_type,
+    }
+
+
+def _json_value(value: Any) -> Any:
+    """Copy a MappingProxy-backed schema into an ordinary JSON value."""
+    if isinstance(value, Mapping):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_json_value(item) for item in value]
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def _completed_response_text(payload: Any) -> str | None:
+    if type(payload) is not dict or payload.get("status") != "completed" or _has_action(payload):
+        return None
+    return response_text(payload)
+
+
+def _has_action(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        if any(key in value for key in ("tool_calls", "function_call", "action", "actions")):
+            return True
+        kind = value.get("type")
+        if isinstance(kind, str) and kind.lower() in {
+            "tool_call", "function_call", "action", "computer_call", "agent",
+        }:
+            return True
+        return any(_has_action(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_action(item) for item in value)
+    return False

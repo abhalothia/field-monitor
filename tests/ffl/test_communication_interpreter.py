@@ -6,6 +6,8 @@ import math
 import pytest
 
 from ffl.communications.communication_interpreter import (
+    CONDITIONS,
+    INTERPRETATION_SCHEMA,
     MAX_EVIDENCE_BYTES,
     CommunicationInterpreter,
     InterpretationDraft,
@@ -296,3 +298,10 @@ def test_draft_has_no_public_constructor_and_result_requires_exact_draft_type():
 
 def test_protocol_is_a_no_tool_shape():
     assert {"enabled", "version", "interpret"}.issubset(CommunicationInterpreter.__dict__)
+
+
+def test_canonical_interaction_schema_is_immutable_and_uses_task_five_vocabularies():
+    condition_schema = INTERPRETATION_SCHEMA["oneOf"][1]["properties"]["condition"]
+    assert condition_schema["enum"] == tuple(sorted(CONDITIONS))
+    with pytest.raises(TypeError):
+        INTERPRETATION_SCHEMA["unexpected"] = {}  # type: ignore[index]

@@ -75,6 +75,92 @@ _CITED_OBSERVATION_FIELDS = frozenset({
 _PREFERENCE_ONLY_KEYS = frozenset({"communication_preference", "citations"})
 
 
+def _freeze_json(value: Any) -> Any:
+    """Return an immutable JSON-shaped value for the model response contract."""
+    if type(value) is dict:
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if type(value) is list:
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def interpretation_schema() -> Mapping[str, Any]:
+    """Return the one immutable JSON schema for the Task 5 output union.
+
+    Gemini receives this as response-format guidance only; ``validate_interpretation``
+    remains the authority at the untrusted JSON boundary.  Keeping this next to
+    the finite Task 5 vocabularies prevents adapters from drifting into their
+    own output language.
+    """
+    citation_references = {
+        "type": "array", "minItems": 1, "maxItems": MAX_CITATIONS_PER_FIELD,
+        "items": {"type": "string", "pattern": _OPAQUE_ID.pattern},
+        "uniqueItems": True,
+    }
+    citations = {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            field: citation_references for field in sorted(_CITED_OBSERVATION_FIELDS)
+        },
+    }
+    preference = {
+        "type": "object", "additionalProperties": False,
+        "required": ["kind", "value"],
+        "properties": {
+            "kind": {"type": "string", "enum": sorted(_PREFERENCE_KINDS)},
+            "value": {"oneOf": [{"type": "string", "pattern": _LOCALE.pattern}, {"type": "boolean"}]},
+        },
+    }
+    uncertainty = {
+        "type": "object", "additionalProperties": False,
+        "required": ["code", "citations"],
+        "properties": {
+            "code": {"type": "string", "enum": sorted(UNCERTAINTY_CODES)},
+            "citations": citation_references,
+        },
+    }
+    observation_properties = {
+        "condition": {"type": "string", "enum": sorted(CONDITIONS)},
+        "support_requested": {"type": "boolean"},
+        "citations": citations,
+        "uncertainties": {
+            "type": "array", "maxItems": MAX_UNCERTAINTIES, "items": uncertainty,
+        },
+        "crop_stage": {"type": "string", "enum": sorted(CROP_STAGES)},
+        "work_change": {"type": "string", "enum": sorted(WORK_CHANGES)},
+        "problem_type": {"type": "string", "enum": sorted(PROBLEM_TYPES)},
+        "work_status": {"type": "string", "enum": sorted(WORK_STATUSES)},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "communication_preference": preference,
+    }
+    return _freeze_json({
+        "oneOf": [
+            {
+                "type": "object", "additionalProperties": False,
+                "required": ["communication_preference", "citations"],
+                "properties": {
+                    "communication_preference": preference,
+                    "citations": {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["communication_preference"],
+                        "properties": {"communication_preference": citation_references},
+                    },
+                },
+            },
+            {
+                "type": "object", "additionalProperties": False,
+                "required": ["condition", "support_requested", "citations", "uncertainties"],
+                "properties": observation_properties,
+            },
+        ],
+    })
+
+
+# Adapters consume this single frozen instance.  The factory remains available
+# for code that needs a schema without importing a module-level value.
+INTERPRETATION_SCHEMA = interpretation_schema()
+
+
 def _opaque_id(value: Any, label: str) -> str:
     if type(value) is not str or _OPAQUE_ID.fullmatch(value) is None:
         raise ValueError(f"{label} must be an opaque bounded identifier")
@@ -455,8 +541,8 @@ def validate_interpretation(payload: Mapping[str, Any], request: InterpretationR
 
 
 __all__ = [
-    "ACTOR_ROLES", "CONDITIONS", "MAX_EVIDENCE_BYTES", "CommunicationInterpreter",
+    "ACTOR_ROLES", "CONDITIONS", "INTERPRETATION_SCHEMA", "MAX_EVIDENCE_BYTES", "CommunicationInterpreter",
     "CommunicationPreference", "InterpretationDraft", "InterpretationEvidence",
     "InterpretationRequest", "InterpretationResult", "InterpretationUncertainty",
-    "validate_interpretation",
+    "interpretation_schema", "validate_interpretation",
 ]
