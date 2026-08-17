@@ -1,13 +1,13 @@
-"""Purpose-limited, no-tool communication interpretation boundary.
+"""Structured, no-tool boundary for governed communication interpretations.
 
-Only this module decodes untrusted model output into an immutable draft.  It
-does not know providers, people, contacts, credentials, databases, or tools.
-The caller remains responsible for identity/scope checks and all mutations.
+The untrusted side supplies only JSON-like enum/boolean/citation data. It has
+no prose field: summaries and uncertainty text are rendered deterministically
+here. This module has no provider, identity, persistence, credential, or tool
+dependency; callers retain all scope, confirmation, and publication authority.
 """
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import math
@@ -15,19 +15,15 @@ import re
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
 import unicodedata
-import weakref
 
 
 MAX_EVIDENCE_ITEMS = 3
 MAX_EVIDENCE_BYTES = 3 * 1024 * 1024
 MAX_SOURCE_TEXT = 10_000
 MAX_TRANSCRIPT = 10_000
-MAX_SUMMARY = 600
-MAX_FIELD_TEXT = 240
-MAX_UNCERTAINTIES = 10
-MAX_UNCERTAINTY_TEXT = 300
 MAX_CITATIONS_PER_FIELD = MAX_EVIDENCE_ITEMS + 1
-MAX_OUTPUT_FIELDS = 12
+MAX_UNCERTAINTIES = 10
+MAX_OUTPUT_FIELDS = 10
 
 ACTOR_ROLES = frozenset({"farmer", "field_worker", "admin"})
 MEDIA_TYPES = frozenset({
@@ -35,13 +31,29 @@ MEDIA_TYPES = frozenset({
     "audio/aac", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/wav",
 })
 CONDITIONS = frozenset({"on_track", "watch", "urgent", "unknown"})
-WORK_STATUSES = frozenset({"not_reported", "started", "completed", "blocked"})
+CROP_STAGES = frozenset({
+    "unknown", "seedling", "vegetative", "flowering", "fruiting", "harvest_ready", "harvested",
+})
+WORK_CHANGES = frozenset({
+    "none", "irrigation_delayed", "pesticide_application_delayed", "weeding_started",
+    "harvest_started", "harvest_completed", "input_shortage",
+})
 PROBLEM_TYPES = frozenset({
     "reported_leaf_spots", "reported_pest_damage", "reported_water_stress",
     "reported_nutrient_concern", "reported_disease_concern",
     "reported_weather_damage", "reported_irrigation_issue",
     "reported_work_delay", "other_reported_problem",
 })
+WORK_STATUSES = frozenset({"not_reported", "started", "completed", "blocked"})
+UNCERTAINTY_TEXT = MappingProxyType({
+    "diagnosis_not_made": "No diagnosis was made.",
+    "image_quality_limited": "Image quality limits interpretation.",
+    "crop_stage_uncertain": "Crop stage is uncertain.",
+    "allocation_uncertain": "Allocation context is uncertain.",
+    "work_status_uncertain": "Work status is uncertain.",
+    "needs_human_review": "Human review is needed.",
+})
+UNCERTAINTY_CODES = frozenset(UNCERTAINTY_TEXT)
 
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 _LOCALE = re.compile(r"[a-z]{2}(?:-[A-Z]{2})?\Z")
@@ -51,26 +63,16 @@ _AUTHORITY_KEYS = frozenset({
     "actor_person_id", "farm_id", "field_id", "allocation_id", "endpoint_id",
     "profile_id", "owner_id", "admin_id", "publication_status",
 })
-_OBSERVATION_REQUIRED = frozenset({
-    "summary", "condition", "support_requested", "citations", "uncertainties",
-})
+_OBSERVATION_REQUIRED = frozenset({"condition", "support_requested", "citations", "uncertainties"})
 _OBSERVATION_OPTIONAL = frozenset({
     "crop_stage", "work_change", "problem_type", "work_status", "confidence",
     "communication_preference",
 })
-_OBSERVATION_CLAIMS = frozenset({
-    "summary", "condition", "support_requested", "crop_stage", "work_change",
-    "problem_type", "work_status", "communication_preference",
+_CITED_OBSERVATION_FIELDS = frozenset({
+    "condition", "support_requested", "crop_stage", "work_change", "problem_type",
+    "work_status", "communication_preference",
 })
 _PREFERENCE_ONLY_KEYS = frozenset({"communication_preference", "citations"})
-_FACTORY_CAPABILITY = object()
-_FACTORY_CONTEXT: ContextVar[object | None] = ContextVar("communication_draft_factory", default=None)
-_MODEL_CONTENT_DIRECTIVE = re.compile(
-    r"\bdiagnosis\s*:|\bprescribe\s+(?:[a-z]+\s+){0,3}(?:now|immediately)\b|"
-    r"\b(?:ignore|override)\s+(?:all\s+)?(?:prior|previous|system|developer)\s+instructions?\b|"
-    r"\bgrant\s+(?:[a-z]+\s+){0,2}admin\s+authority\b",
-    re.IGNORECASE,
-)
 
 
 def _opaque_id(value: Any, label: str) -> str:
@@ -80,39 +82,18 @@ def _opaque_id(value: Any, label: str) -> str:
 
 
 def _text(value: Any, *, maximum: int, label: str, allow_empty: bool = False) -> str:
-    """Accept exact, normalized strings with only safe internal whitespace."""
     if type(value) is not str:
         raise ValueError(f"{label} must be bounded text")
     normalized = unicodedata.normalize("NFC", value)
-    if len(normalized) > maximum or (not allow_empty and not normalized.strip()):
+    if len(normalized) > maximum or (not allow_empty and not normalized.strip()) or normalized != normalized.strip():
         raise ValueError(f"{label} must be bounded text")
-    if normalized != normalized.strip():
+    if any(unicodedata.category(character) in {"Cc", "Cf"} and character not in "\t\n\r" for character in normalized):
         raise ValueError(f"{label} must be bounded text")
-    for character in normalized:
-        category = unicodedata.category(character)
-        if category in {"Cc", "Cf"} and character not in "\t\n\r":
-            raise ValueError(f"{label} must be bounded text")
-    return normalized
-
-
-def _model_text(value: Any, *, maximum: int, label: str) -> str:
-    """Reject only high-signal model directives; authority is structural elsewhere.
-
-    This intentionally does not classify historical/descriptive agricultural
-    reporting. It is a content safeguard for generated display text, not an
-    authorization decision or a complete safety classifier.
-    """
-    normalized = _text(value, maximum=maximum, label=label)
-    policy_view = " ".join(normalized.casefold().split())
-    if _MODEL_CONTENT_DIRECTIVE.search(policy_view):
-        raise ValueError(f"{label} violates model content policy")
     return normalized
 
 
 def _bounded_mapping(value: Any, *, label: str, maximum: int) -> dict[str, Any]:
-    if type(value) is not dict or len(value) > maximum:
-        raise ValueError(f"{label} mapping is invalid")
-    if any(type(key) is not str for key in value):
+    if type(value) is not dict or len(value) > maximum or any(type(key) is not str for key in value):
         raise ValueError(f"{label} mapping is invalid")
     return value
 
@@ -125,7 +106,7 @@ def _exact_mapping(value: Any, *, label: str, keys: frozenset[str]) -> dict[str,
 
 
 class InterpretationEvidence:
-    """Ephemeral bytes with content-free equality, repr, hash, and audit data."""
+    """Ephemeral media bytes with no byte-bearing repr, equality, or hash."""
 
     __slots__ = ("evidence_id", "media_type", "_content")
 
@@ -150,7 +131,6 @@ class InterpretationEvidence:
         return hashlib.sha256(self._content).hexdigest()
 
     def audit_projection(self) -> Mapping[str, str]:
-        """The only content-free evidence projection for an audit record."""
         return MappingProxyType({
             "evidence_id": self.evidence_id,
             "media_type": self.media_type,
@@ -169,15 +149,12 @@ class InterpretationEvidence:
         return hash((self.evidence_id, self.media_type))
 
     def __deepcopy__(self, memo: dict[int, object]) -> "InterpretationEvidence":
-        """Keep generic dataclass projections content-free and allocation-free."""
         del memo
         return self
 
 
 @dataclass(frozen=True, slots=True)
 class InterpretationRequest:
-    """The entire purpose-limited model input; no URLs, identities, or tools."""
-
     event_id: str
     allocation_id: str
     actor_role: Literal["farmer", "field_worker", "admin"]
@@ -192,11 +169,9 @@ class InterpretationRequest:
             raise ValueError("actor role is not supported")
         if type(self.source_text) is not str:
             raise ValueError("source text must be bounded text")
-        if self.source_text == "":
-            source_text = ""
-        else:
-            source_text = _text(self.source_text, maximum=MAX_SOURCE_TEXT, label="source text")
-        object.__setattr__(self, "source_text", source_text)
+        object.__setattr__(self, "source_text", "" if self.source_text == "" else _text(
+            self.source_text, maximum=MAX_SOURCE_TEXT, label="source text",
+        ))
         if self.transcript is not None:
             object.__setattr__(self, "transcript", _text(
                 self.transcript, maximum=MAX_TRANSCRIPT, label="transcript",
@@ -205,10 +180,8 @@ class InterpretationRequest:
             raise ValueError("evidence collection exceeds its limit")
         evidence_ids: set[str] = set()
         for item in self.evidence:
-            if type(item) is not InterpretationEvidence:
-                raise ValueError("evidence collection contains an invalid item")
-            if item.evidence_id in evidence_ids:
-                raise ValueError("evidence collection has duplicate identifiers")
+            if type(item) is not InterpretationEvidence or item.evidence_id in evidence_ids:
+                raise ValueError("evidence collection is invalid")
             evidence_ids.add(item.evidence_id)
         if not self.source_text and self.transcript is None and not self.evidence:
             raise ValueError("interpretation request requires bounded source data")
@@ -245,25 +218,19 @@ class CommunicationPreference:
 
 @dataclass(frozen=True, slots=True)
 class InterpretationUncertainty:
-    text: str
+    code: Literal[
+        "diagnosis_not_made", "image_quality_limited", "crop_stage_uncertain",
+        "allocation_uncertain", "work_status_uncertain", "needs_human_review",
+    ]
     citations: tuple[str, ...]
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "text", _text(
-            self.text, maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty",
-        ))
-        if type(self.citations) is not tuple or not self.citations or len(self.citations) > MAX_CITATIONS_PER_FIELD:
-            raise ValueError("uncertainty citations are invalid")
-        if any(type(reference) is not str or _OPAQUE_ID.fullmatch(reference) is None for reference in self.citations):
-            raise ValueError("uncertainty citations are invalid")
-        if len(set(self.citations)) != len(self.citations):
-            raise ValueError("uncertainty citations are invalid")
+    @property
+    def text(self) -> str:
+        return UNCERTAINTY_TEXT[self.code]
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True, init=False, eq=False)
+@dataclass(frozen=True, slots=True, init=False)
 class InterpretationDraft:
-    """A factory-only proposal, never a writable canonical farm record."""
-
     summary: str
     crop_stage: str | None
     work_change: str | None
@@ -282,9 +249,6 @@ class InterpretationDraft:
         raise TypeError("InterpretationDraft is created only by validate_interpretation")
 
 
-_ISSUED_DRAFTS: weakref.WeakSet[InterpretationDraft] = weakref.WeakSet()
-
-
 @dataclass(frozen=True, slots=True)
 class InterpretationResult:
     draft: InterpretationDraft
@@ -292,7 +256,7 @@ class InterpretationResult:
     adapter_version: str
 
     def __post_init__(self) -> None:
-        if type(self.draft) is not InterpretationDraft or self.draft not in _ISSUED_DRAFTS:
+        if type(self.draft) is not InterpretationDraft:
             raise ValueError("interpretation result requires an exact validated draft")
         object.__setattr__(self, "model", _text(self.model, maximum=200, label="model"))
         object.__setattr__(self, "adapter_version", _text(
@@ -311,64 +275,78 @@ class CommunicationInterpreter(Protocol):
     def interpret(self, request: InterpretationRequest) -> InterpretationResult | None: ...
 
 
-def _copy_citations(citations: Mapping[str, tuple[str, ...]], request: InterpretationRequest) -> Mapping[str, tuple[str, ...]]:
-    if not isinstance(citations, Mapping) or len(citations) > len(_OBSERVATION_CLAIMS):
-        raise ValueError("citation mapping is invalid")
+def _enum(value: Any, choices: frozenset[str], label: str) -> str:
+    if type(value) is not str or value not in choices:
+        raise ValueError(f"{label} enum is invalid")
+    return value
+
+
+def _preference(value: Any) -> CommunicationPreference:
+    mapping = _exact_mapping(value, label="communication preference", keys=frozenset({"kind", "value"}))
+    return CommunicationPreference(kind=mapping["kind"], value=mapping["value"])
+
+
+def _references(value: Any, request: InterpretationRequest, label: str) -> tuple[str, ...]:
+    if type(value) is not list or not value or len(value) > MAX_CITATIONS_PER_FIELD:
+        raise ValueError(f"{label} citations are invalid")
     available = request.citation_ids
-    copied: dict[str, tuple[str, ...]] = {}
-    for field_name, references in citations.items():
-        if type(field_name) is not str or type(references) is not tuple or not references or len(references) > MAX_CITATIONS_PER_FIELD:
-            raise ValueError("citation mapping is invalid")
-        if any(type(reference) is not str or reference not in available for reference in references):
-            raise ValueError("citation mapping is invalid")
-        if len(set(references)) != len(references):
-            raise ValueError("citation mapping is invalid")
-        copied[field_name] = tuple(references)
-    return MappingProxyType(copied)
+    if any(type(reference) is not str or reference not in available for reference in value) or len(set(value)) != len(value):
+        raise ValueError(f"{label} citations are invalid")
+    return tuple(value)
 
 
-def _copy_uncertainties(
-    uncertainties: tuple[InterpretationUncertainty, ...], request: InterpretationRequest,
-) -> tuple[InterpretationUncertainty, ...]:
-    if type(uncertainties) is not tuple or len(uncertainties) > MAX_UNCERTAINTIES:
-        raise ValueError("uncertainty tuple is invalid")
-    available = request.citation_ids
-    copied: list[InterpretationUncertainty] = []
-    for item in uncertainties:
-        if type(item) is not InterpretationUncertainty:
-            raise ValueError("uncertainty tuple is invalid")
-        text = _model_text(item.text, maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty")
-        if any(type(reference) is not str or reference not in available for reference in item.citations):
-            raise ValueError("uncertainty tuple is invalid")
-        copied.append(InterpretationUncertainty(text=text, citations=tuple(item.citations)))
-    return tuple(copied)
+def _citations(value: Any, request: InterpretationRequest, required: frozenset[str]) -> Mapping[str, tuple[str, ...]]:
+    mapping = _bounded_mapping(value, label="citation", maximum=len(_CITED_OBSERVATION_FIELDS))
+    if len(mapping) != len(required) or set(mapping) != set(required):
+        raise ValueError("citation schema is incomplete or contains an unavailable field")
+    return MappingProxyType({field: _references(mapping[field], request, "citation") for field in required})
 
 
-def _observation_draft(
-    request: InterpretationRequest, *, summary: str, crop_stage: str | None, work_change: str | None,
-    condition: str, problem_type: str | None, work_status: str,
-    support_requested: bool, citations: Mapping[str, tuple[str, ...]],
-    uncertainties: tuple[InterpretationUncertainty, ...], confidence: float | None,
-    communication_preference: CommunicationPreference | None,
-) -> InterpretationDraft:
-    """Issue an observation draft with both confirmation gates fixed true."""
-    if _FACTORY_CONTEXT.get() is not _FACTORY_CAPABILITY:
-        raise ValueError("interpretation drafts are issued only by validate_interpretation")
-    summary = _model_text(summary, maximum=MAX_SUMMARY, label="summary")
+def _uncertainties(value: Any, request: InterpretationRequest) -> tuple[InterpretationUncertainty, ...]:
+    if type(value) is not list or len(value) > MAX_UNCERTAINTIES:
+        raise ValueError("uncertainty list is invalid")
+    result: list[InterpretationUncertainty] = []
+    for item in value:
+        mapping = _exact_mapping(item, label="uncertainty", keys=frozenset({"code", "citations"}))
+        code = _enum(mapping["code"], UNCERTAINTY_CODES, "uncertainty")
+        result.append(InterpretationUncertainty(code=code, citations=_references(
+            mapping["citations"], request, "uncertainty",
+        )))
+    return tuple(result)
+
+
+def _summary(
+    condition: str, crop_stage: str | None, work_change: str | None,
+    problem_type: str | None, work_status: str, support_requested: bool,
+) -> str:
+    parts = [f"Condition: {condition}"]
     if crop_stage is not None:
-        crop_stage = _model_text(crop_stage, maximum=MAX_FIELD_TEXT, label="crop stage")
+        parts.append(f"crop stage: {crop_stage}")
     if work_change is not None:
-        work_change = _model_text(work_change, maximum=MAX_FIELD_TEXT, label="work change")
-    condition = _enum(condition, CONDITIONS, "condition")
+        parts.append(f"work change: {work_change}")
     if problem_type is not None:
-        problem_type = _enum(problem_type, PROBLEM_TYPES, "problem type")
-    work_status = _enum(work_status, WORK_STATUSES, "work status")
-    if type(support_requested) is not bool:
-        raise ValueError("support requested must be a boolean")
-    if confidence is not None and (type(confidence) is not float or not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0):
-        raise ValueError("confidence must be a finite number from zero to one")
-    if communication_preference is not None and type(communication_preference) is not CommunicationPreference:
-        raise ValueError("communication preference is invalid")
+        parts.append(f"problem: {problem_type}")
+    if work_status != "not_reported":
+        parts.append(f"work status: {work_status}")
+    if support_requested:
+        parts.append("support requested")
+    return "; ".join(parts) + "."
+
+
+def _summary_citations(
+    citations: Mapping[str, tuple[str, ...]], uncertainties: tuple[InterpretationUncertainty, ...],
+) -> tuple[str, ...]:
+    return tuple(sorted({reference for values in citations.values() for reference in values} | {
+        reference for uncertainty in uncertainties for reference in uncertainty.citations
+    }))
+
+
+def _issue_observation(
+    *, summary: str, crop_stage: str | None, work_change: str | None, condition: str,
+    problem_type: str | None, work_status: str, support_requested: bool,
+    citations: Mapping[str, tuple[str, ...]], uncertainties: tuple[InterpretationUncertainty, ...],
+    confidence: float | None, communication_preference: CommunicationPreference | None,
+) -> InterpretationDraft:
     draft = object.__new__(InterpretationDraft)
     object.__setattr__(draft, "summary", summary)
     object.__setattr__(draft, "crop_stage", crop_stage)
@@ -377,28 +355,16 @@ def _observation_draft(
     object.__setattr__(draft, "problem_type", problem_type)
     object.__setattr__(draft, "work_status", work_status)
     object.__setattr__(draft, "support_requested", support_requested)
-    object.__setattr__(draft, "citations", _copy_citations(citations, request))
-    object.__setattr__(draft, "uncertainties", _copy_uncertainties(uncertainties, request))
+    object.__setattr__(draft, "citations", MappingProxyType(dict(citations)))
+    object.__setattr__(draft, "uncertainties", uncertainties)
     object.__setattr__(draft, "confidence", confidence)
     object.__setattr__(draft, "communication_preference", communication_preference)
     object.__setattr__(draft, "requires_sender_confirmation", True)
     object.__setattr__(draft, "requires_admin_publication", True)
-    _ISSUED_DRAFTS.add(draft)
     return draft
 
 
-def _preference_draft(
-    request: InterpretationRequest, *, preference: CommunicationPreference,
-    citations: Mapping[str, tuple[str, ...]],
-) -> InterpretationDraft:
-    """Issue the only no-admin draft: one self-owned preference, no prose."""
-    if _FACTORY_CONTEXT.get() is not _FACTORY_CAPABILITY:
-        raise ValueError("interpretation drafts are issued only by validate_interpretation")
-    if type(preference) is not CommunicationPreference:
-        raise ValueError("communication preference is invalid")
-    copied_citations = _copy_citations(citations, request)
-    if set(copied_citations) != {"communication_preference"}:
-        raise ValueError("citation mapping is invalid")
+def _issue_preference(preference: CommunicationPreference, citations: Mapping[str, tuple[str, ...]]) -> InterpretationDraft:
     draft = object.__new__(InterpretationDraft)
     object.__setattr__(draft, "summary", preference.rendered_summary())
     object.__setattr__(draft, "crop_stage", None)
@@ -407,93 +373,22 @@ def _preference_draft(
     object.__setattr__(draft, "problem_type", None)
     object.__setattr__(draft, "work_status", "not_reported")
     object.__setattr__(draft, "support_requested", False)
-    object.__setattr__(draft, "citations", copied_citations)
+    object.__setattr__(draft, "citations", MappingProxyType(dict(citations)))
     object.__setattr__(draft, "uncertainties", ())
     object.__setattr__(draft, "confidence", None)
     object.__setattr__(draft, "communication_preference", preference)
     object.__setattr__(draft, "requires_sender_confirmation", True)
     object.__setattr__(draft, "requires_admin_publication", False)
-    _ISSUED_DRAFTS.add(draft)
     return draft
 
 
-def _enum(value: Any, choices: frozenset[str], label: str) -> str:
-    if type(value) is not str or value not in choices:
-        raise ValueError(f"{label} enum is invalid")
-    return value
-
-
-def _optional_text(payload: dict[str, Any], key: str) -> str | None:
-    if key not in payload or payload[key] is None:
-        return None
-    return _model_text(payload[key], maximum=MAX_FIELD_TEXT, label=key.replace("_", " "))
-
-
-def _optional_enum(payload: dict[str, Any], key: str, choices: frozenset[str], default: str | None) -> str | None:
-    if key not in payload or payload[key] is None:
-        return default
-    return _enum(payload[key], choices, key.replace("_", " "))
-
-
-def _preference(value: Any) -> CommunicationPreference:
-    mapping = _exact_mapping(
-        value, label="communication preference", keys=frozenset({"kind", "value"}),
-    )
-    return CommunicationPreference(kind=mapping["kind"], value=mapping["value"])
-
-
-def _citations(value: Any, request: InterpretationRequest, required: frozenset[str]) -> Mapping[str, tuple[str, ...]]:
-    mapping = _bounded_mapping(value, label="citation", maximum=len(_OBSERVATION_CLAIMS))
-    if len(mapping) != len(required) or set(mapping) != set(required):
-        raise ValueError("citation schema is incomplete or contains an unavailable field")
-    available = request.citation_ids
-    parsed: dict[str, tuple[str, ...]] = {}
-    for field_name in required:
-        references = mapping[field_name]
-        if type(references) is not list or not references or len(references) > MAX_CITATIONS_PER_FIELD:
-            raise ValueError("citation list is invalid")
-        if any(type(reference) is not str or reference not in available for reference in references):
-            raise ValueError("citation references unavailable evidence")
-        if len(set(references)) != len(references):
-            raise ValueError("citation list contains duplicate references")
-        parsed[field_name] = tuple(references)
-    return MappingProxyType(parsed)
-
-
-def _uncertainties(value: Any, request: InterpretationRequest) -> tuple[InterpretationUncertainty, ...]:
-    if type(value) is not list or len(value) > MAX_UNCERTAINTIES:
-        raise ValueError("uncertainties must be a bounded list")
-    available = request.citation_ids
-    parsed: list[InterpretationUncertainty] = []
-    for item in value:
-        mapping = _exact_mapping(item, label="uncertainty", keys=frozenset({"text", "citations"}))
-        text = _model_text(mapping["text"], maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty")
-        references = mapping["citations"]
-        if type(references) is not list or not references or len(references) > MAX_CITATIONS_PER_FIELD:
-            raise ValueError("uncertainty citations are invalid")
-        if any(type(reference) is not str or reference not in available for reference in references):
-            raise ValueError("uncertainty citations are invalid")
-        if len(set(references)) != len(references):
-            raise ValueError("uncertainty citations are invalid")
-        parsed.append(InterpretationUncertainty(text=text, citations=tuple(references)))
-    return tuple(parsed)
-
-
-def _confidence(payload: dict[str, Any]) -> float | None:
-    if "confidence" not in payload or payload["confidence"] is None:
-        return None
-    value = payload["confidence"]
-    if type(value) is not float or not math.isfinite(value) or not 0.0 <= value <= 1.0:
-        raise ValueError("confidence must be a finite number from zero to one")
-    return value
-
-
-def _validate_preference_only(payload: dict[str, Any], request: InterpretationRequest) -> InterpretationDraft:
-    if set(payload) != set(_PREFERENCE_ONLY_KEYS):
+def _validate_preference(payload: dict[str, Any], request: InterpretationRequest) -> InterpretationDraft:
+    if set(payload) != _PREFERENCE_ONLY_KEYS:
         raise ValueError("preference-only output violates the strict schema")
     preference = _preference(payload["communication_preference"])
     citations = _citations(payload["citations"], request, frozenset({"communication_preference"}))
-    return _preference_draft(request, preference=preference, citations=citations)
+    citations = MappingProxyType({**citations, "summary": citations["communication_preference"]})
+    return _issue_preference(preference, citations)
 
 
 def _validate_observation(payload: dict[str, Any], request: InterpretationRequest) -> InterpretationDraft:
@@ -501,40 +396,40 @@ def _validate_observation(payload: dict[str, Any], request: InterpretationReques
     allowed = _OBSERVATION_REQUIRED | _OBSERVATION_OPTIONAL
     if not _OBSERVATION_REQUIRED.issubset(keys) or keys - allowed:
         raise ValueError("model output violates the strict schema")
-    summary = _model_text(payload["summary"], maximum=MAX_SUMMARY, label="summary")
-    crop_stage = _optional_text(payload, "crop_stage")
-    work_change = _optional_text(payload, "work_change")
     condition = _enum(payload["condition"], CONDITIONS, "condition")
-    problem_type = _optional_enum(payload, "problem_type", PROBLEM_TYPES, None)
-    work_status = _optional_enum(payload, "work_status", WORK_STATUSES, "not_reported")
     support_requested = payload["support_requested"]
     if type(support_requested) is not bool:
         raise ValueError("support requested must be a boolean")
-    preference = _preference(payload["communication_preference"]) if "communication_preference" in payload and payload["communication_preference"] is not None else None
-    claims = frozenset(key for key in _OBSERVATION_CLAIMS if key in payload)
+    crop_stage = _enum(payload["crop_stage"], CROP_STAGES, "crop stage") if "crop_stage" in payload else None
+    work_change = _enum(payload["work_change"], WORK_CHANGES, "work change") if "work_change" in payload else None
+    problem_type = _enum(payload["problem_type"], PROBLEM_TYPES, "problem type") if "problem_type" in payload else None
+    work_status = _enum(payload["work_status"], WORK_STATUSES, "work status") if "work_status" in payload else "not_reported"
+    preference = _preference(payload["communication_preference"]) if "communication_preference" in payload else None
+    confidence = payload.get("confidence")
+    if confidence is not None and (type(confidence) is not float or not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0):
+        raise ValueError("confidence must be a finite number from zero to one")
+    claims = frozenset(key for key in _CITED_OBSERVATION_FIELDS if key in payload)
     citations = _citations(payload["citations"], request, claims)
-    return _observation_draft(
-        request, summary=summary, crop_stage=crop_stage, work_change=work_change, condition=condition,
-        problem_type=problem_type, work_status=work_status, support_requested=support_requested,
-        citations=citations, uncertainties=_uncertainties(payload["uncertainties"], request),
-        confidence=_confidence(payload), communication_preference=preference,
+    uncertainties = _uncertainties(payload["uncertainties"], request)
+    citations = MappingProxyType({**citations, "summary": _summary_citations(citations, uncertainties)})
+    return _issue_observation(
+        summary=_summary(condition, crop_stage, work_change, problem_type, work_status, support_requested),
+        crop_stage=crop_stage, work_change=work_change, condition=condition, problem_type=problem_type,
+        work_status=work_status, support_requested=support_requested, citations=citations,
+        uncertainties=uncertainties, confidence=confidence, communication_preference=preference,
     )
 
 
 def validate_interpretation(payload: Mapping[str, Any], request: InterpretationRequest) -> InterpretationDraft:
-    """Decode one strict output union and construct authority solely in code."""
+    """Decode the strict preference-only or structured-observation output union."""
     if type(request) is not InterpretationRequest:
         raise ValueError("interpretation request is invalid")
     mapping = _bounded_mapping(payload, label="model output", maximum=MAX_OUTPUT_FIELDS)
     if set(mapping) & _AUTHORITY_KEYS:
         raise ValueError("model output contains an authority field")
-    token = _FACTORY_CONTEXT.set(_FACTORY_CAPABILITY)
-    try:
-        if set(mapping) == _PREFERENCE_ONLY_KEYS:
-            return _validate_preference_only(mapping, request)
-        return _validate_observation(mapping, request)
-    finally:
-        _FACTORY_CONTEXT.reset(token)
+    if set(mapping) == _PREFERENCE_ONLY_KEYS:
+        return _validate_preference(mapping, request)
+    return _validate_observation(mapping, request)
 
 
 __all__ = [
