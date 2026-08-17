@@ -49,3 +49,29 @@ Result: clean.
 
 - Provider lookup methods are evidence-only and do not activate consent, endpoint verification, or workflow state.
 - The full suite emits the pre-existing Starlette/httpx deprecation warning.
+
+## Fix round 1
+
+RED:
+
+Added regressions first; the pre-fix run was expected to fail because status lookup was ungated, lifecycle senders were not enforced, and normalized `raw` retained the full payload.
+
+GREEN:
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest tests/ffl/test_loopmessage_whatsapp_contract.py tests/ffl/test_loopmessage_direct_takeover.py -q`
+
+Result: 37 passed, 1 warning in 0.65s.
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest tests/ffl/test_loopmessage_whatsapp_contract.py tests/ffl/test_loopmessage_direct_takeover.py tests/ffl/test_communications_commands.py tests/ffl/test_communications_outbox.py tests/ffl/test_communications.py -q`
+
+Result: 80 passed, 1 warning in 4.93s.
+
+`/Users/dakshbhatia/Documents/field-monitor/.venv/bin/pytest -q`
+
+Result: 737 passed, 1 warning in 38.73s.
+
+`git diff --check`
+
+Result: clean.
+
+Fixes: status lookup now requires transport proof; every webhook event requires the configured sender; normalized raw evidence retains only bounded `api_version` and validated integer `error_code`; and fake operations validate capability, content, and configured sender before recording.

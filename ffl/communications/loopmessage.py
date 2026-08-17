@@ -159,8 +159,7 @@ class LoopMessageProvider:
 
     def get_message_status(self, provider_message_id: str) -> Optional[MessageStatus]:
         """Use LoopMessage's documented status endpoint for an accepted message."""
-        if not self.organization_api_key:
-            raise RuntimeError("LoopMessage credentials are not configured")
+        self._require_transport()
         return self._api_client().get_message_status(provider_message_id)
 
     def download_inbound_attachment(self, url: str) -> AttachmentContent:
@@ -207,11 +206,16 @@ class LoopMessageProvider:
         # workflow even when a perimeter selector was misconfigured.
         if envelope.group_present:
             raise ValueError("LoopMessage group messages are not supported")
-        if envelope.event in {"message_inbound", "message_reaction"}:
-            if not envelope.sender:
-                raise ValueError("LoopMessage WhatsApp webhook requires sender")
-            if not self.sender_id or not hmac.compare_digest(envelope.sender, self.sender_id):
-                raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
+        if not envelope.sender:
+            raise ValueError("LoopMessage WhatsApp webhook requires sender")
+        if not self.sender_id or not hmac.compare_digest(envelope.sender, self.sender_id):
+            raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
+        receipt_fields: Dict[str, Any] = {}
+        api_version = payload.get("api_version")
+        if isinstance(api_version, str) and len(api_version) <= 35:
+            receipt_fields["api_version"] = api_version
+        if envelope.error_code is not None:
+            receipt_fields["error_code"] = envelope.error_code
         return {
             "event_id": envelope.webhook_id,
             "message_id": envelope.message_id,
@@ -233,7 +237,7 @@ class LoopMessageProvider:
             # the reaction itself remains review-only and never confirms work.
             "reply_to_message_id": envelope.message_id if envelope.event == "message_reaction" else None,
             "intent": None,
-            "raw": dict(payload),
+            "raw": receipt_fields,
         }
 
     def _api_client(self) -> LoopMessageApiClient:

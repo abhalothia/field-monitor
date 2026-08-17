@@ -210,3 +210,33 @@ def test_reaction_never_yields_intent_and_delivery_never_implies_work_completion
     assert reaction["intent"] is None
     assert delivery["intent"] is None
     assert delivery["event_type"] == "message_delivered"
+
+
+def test_status_lookup_requires_transport_proof_before_client_call():
+    client = RecordingLoopMessageClient()
+    provider = proven_provider(api_client=client, whatsapp_capability_proof=None)
+    with pytest.raises(RuntimeError):
+        provider.get_message_status("provider-message-1")
+    assert client.calls == []
+
+
+@pytest.mark.parametrize("event", ["message_delivered", "message_failed", "message_scheduled", "unknown"])
+@pytest.mark.parametrize("sender", [None, "wrong-sender", "fortune-sender"])
+def test_every_admitted_webhook_event_requires_configured_sender(event, sender):
+    payload = _payload(event=event, sender=sender)
+    provider = proven_provider()
+    if sender == "fortune-sender":
+        provider.normalize_webhook(payload)
+    else:
+        with pytest.raises(ValueError, match="sender"):
+            provider.normalize_webhook(payload)
+
+
+def test_nested_unknown_webhook_fields_are_not_projected_into_normalized_raw():
+    payload = _payload(
+        api_version="1.0", error_code=500,
+        future_provider_field={"secret": "must-not-retain"},
+        nested_unknown={"sender": "spoof"},
+    )
+    normalized = proven_provider().normalize_webhook(payload)
+    assert normalized["raw"] == {"api_version": "1.0", "error_code": 500}
