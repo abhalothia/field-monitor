@@ -12,6 +12,7 @@ from ffl.communications.communication_interpreter import (
     InterpretationEvidence,
     InterpretationRequest,
     InterpretationResult,
+    InterpretationUncertainty,
     validate_interpretation,
 )
 
@@ -130,6 +131,48 @@ def test_unknown_or_uncited_uncertainty_codes_are_rejected():
     ]:
         with pytest.raises(ValueError, match="uncertainty"):
             validate_interpretation(observation_payload(uncertainties=[uncertainty]), request_fixture())
+
+
+@pytest.mark.parametrize("code,citations", [
+    ("not-a-code", ("event-1",)),
+    (type("Code", (str,), {})("diagnosis_not_made"), ("event-1",)),
+    ("diagnosis_not_made", []),
+    ("diagnosis_not_made", ()),
+    ("diagnosis_not_made", tuple(type("Citation", (str,), {})("event-1") for _ in [0])),
+    ("diagnosis_not_made", ("bad citation",)),
+    ("diagnosis_not_made", ("event-1", "event-1")),
+])
+def test_direct_uncertainty_construction_rejects_malformed_values_with_fixed_error(code, citations):
+    with pytest.raises(ValueError, match="^interpretation uncertainty is invalid$"):
+        InterpretationUncertainty(code=code, citations=citations)
+
+
+def test_direct_uncertainty_is_deeply_immutable_and_bounded():
+    uncertainty = InterpretationUncertainty("diagnosis_not_made", ("event-1",))
+    assert uncertainty.text == "No diagnosis was made."
+    assert type(uncertainty.code) is str
+    assert type(uncertainty.citations) is tuple
+    with pytest.raises(AttributeError):
+        uncertainty.code = "needs_human_review"
+    with pytest.raises(AttributeError):
+        uncertainty.citations = ("event-2",)
+
+
+def test_direct_uncertainty_rejects_tuple_subclasses_and_oversized_identifiers():
+    CitationTuple = type("CitationTuple", (tuple,), {})
+    with pytest.raises(ValueError, match="^interpretation uncertainty is invalid$"):
+        InterpretationUncertainty("diagnosis_not_made", CitationTuple(("event-1",)))
+    with pytest.raises(ValueError, match="^interpretation uncertainty is invalid$"):
+        InterpretationUncertainty("diagnosis_not_made", ("x" * 201,))
+
+
+def test_duplicate_uncertainty_codes_are_rejected():
+    payload = observation_payload(uncertainties=[
+        {"code": "diagnosis_not_made", "citations": ["event-1"]},
+        {"code": "diagnosis_not_made", "citations": ["event-1"]},
+    ])
+    with pytest.raises(ValueError, match="uncertainty"):
+        validate_interpretation(payload, request_fixture())
 
 
 def test_preference_only_path_is_exact_and_code_rendered():

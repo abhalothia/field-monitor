@@ -224,6 +224,24 @@ class InterpretationUncertainty:
     ]
     citations: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        # Keep this boundary deliberately uniform: callers cannot create an
+        # uncertainty whose renderer might later leak a lookup KeyError.
+        if (
+            type(self.code) is not str
+            or self.code not in UNCERTAINTY_CODES
+            or type(self.citations) is not tuple
+            or not self.citations
+            or len(self.citations) > MAX_CITATIONS_PER_FIELD
+            or any(
+                type(citation) is not str
+                or _OPAQUE_ID.fullmatch(citation) is None
+                for citation in self.citations
+            )
+            or len(set(self.citations)) != len(self.citations)
+        ):
+            raise ValueError("interpretation uncertainty is invalid")
+
     @property
     def text(self) -> str:
         return UNCERTAINTY_TEXT[self.code]
@@ -306,9 +324,13 @@ def _uncertainties(value: Any, request: InterpretationRequest) -> tuple[Interpre
     if type(value) is not list or len(value) > MAX_UNCERTAINTIES:
         raise ValueError("uncertainty list is invalid")
     result: list[InterpretationUncertainty] = []
+    codes: set[str] = set()
     for item in value:
         mapping = _exact_mapping(item, label="uncertainty", keys=frozenset({"code", "citations"}))
         code = _enum(mapping["code"], UNCERTAINTY_CODES, "uncertainty")
+        if code in codes:
+            raise ValueError("uncertainty codes must be unique")
+        codes.add(code)
         result.append(InterpretationUncertainty(code=code, citations=_references(
             mapping["citations"], request, "uncertainty",
         )))
