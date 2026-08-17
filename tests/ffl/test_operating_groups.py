@@ -1,0 +1,195 @@
+from pathlib import Path
+
+import pytest
+
+from ffl.persistence import repository
+from ffl.services import operating_groups
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MIGRATION = ROOT / "db" / "postgres" / "0036_agro_operating_groups.sql"
+NOW = "2026-08-17T12:00:00+00:00"
+
+
+def _portal(conn, people):
+    conn.execute(
+        """INSERT INTO customer_portals
+           (id, slug, display_name, hostname, status, created_at)
+           VALUES ('fortune-portal', 'fortune', 'Fortune Rice',
+                   'fortune.agroceo.com', 'active', ?)""",
+        (NOW,),
+    )
+    for person, role in people:
+        identity_id = "identity-" + person.id
+        conn.execute(
+            """INSERT INTO portal_identities
+               (id, person_id, phone_e164, auth_subject, identity_status,
+                invited_at, verified_at, last_authenticated_at, created_at)
+               VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)""",
+            (
+                identity_id, person.id,
+                "+1555" + str(len(identity_id)).zfill(7) + str(len(role)),
+                "auth-" + person.id, NOW, NOW, NOW, NOW,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO portal_memberships
+               (id, portal_id, person_id, identity_id, portal_role,
+                membership_status, invited_at, activated_at, created_at)
+               VALUES (?, 'fortune-portal', ?, ?, ?, 'active', NULL, ?, ?)""",
+            ("membership-" + person.id, person.id, identity_id, role, NOW, NOW),
+        )
+    conn.commit()
+
+
+def test_private_group_migration_is_small_and_not_data_api_exposed():
+    sql = MIGRATION.read_text(encoding="utf-8")
+
+    assert "CREATE TABLE IF NOT EXISTS agro_operating_groups" in sql
+    assert "CREATE TABLE IF NOT EXISTS agro_operating_group_memberships" in sql
+    assert "UNIQUE (portal_id, group_key)" in sql
+    assert "WHERE status = 'active'" in sql
+    assert "REVOKE ALL ON TABLE agro_operating_groups FROM PUBLIC, anon, authenticated" in sql
+    assert "REVOKE ALL ON TABLE agro_operating_group_memberships FROM PUBLIC, anon, authenticated" in sql
+
+
+def test_people_can_belong_to_multiple_groups_and_audience_deduplicates(ffl_db):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    worker = repository.create_person(ffl_db, "Worker", "field_operator")
+    farmer = repository.create_person(ffl_db, "Farmer", "grower")
+    _portal(ffl_db, ((admin, "admin"), (worker, "field_worker"), (farmer, "farmer")))
+
+    meerut = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="meerut",
+        name="Meerut", group_type="district", created_by_person_id=admin.id,
+        district_context_key="up:meerut", now=NOW,
+    )
+    basmati = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="basmati-kharif",
+        name="Basmati Kharif", group_type="farmer_cohort",
+        created_by_person_id=admin.id, now=NOW,
+    )
+    operating_groups.add_member(
+        ffl_db, meerut.id, worker.id, "field_worker", "manual", admin.id,
+        starts_on="2026-08-17", now=NOW,
+    )
+    operating_groups.add_member(
+        ffl_db, meerut.id, farmer.id, "farmer", "manual", admin.id,
+        starts_on="2026-08-17", now=NOW,
+    )
+    operating_groups.add_member(
+        ffl_db, basmati.id, farmer.id, "farmer", "manual", admin.id,
+        starts_on="2026-08-17", now=NOW,
+    )
+
+    assert [group.group_key for group in operating_groups.groups_for_person(ffl_db, farmer.id)] == [
+        "basmati-kharif", "meerut",
+    ]
+    audience = operating_groups.resolve_audience(
+        ffl_db, portal_id="fortune-portal", group_keys=("meerut", "basmati-kharif"),
+        recipient_roles=("farmer",),
+    )
+    assert audience.person_ids == (farmer.id,)
+    assert [group["group_key"] for group in audience.groups] == ["basmati-kharif", "meerut"]
+    assert audience.membership_reasons[farmer.id] == ("basmati-kharif", "meerut")
+
+
+def test_group_member_kind_cannot_elevate_portal_authority(ffl_db):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    farmer = repository.create_person(ffl_db, "Farmer", "grower")
+    _portal(ffl_db, ((admin, "admin"), (farmer, "farmer")))
+    group = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=admin.id, now=NOW,
+    )
+
+    with pytest.raises(ValueError, match="portal role"):
+        operating_groups.add_member(
+            ffl_db, group.id, farmer.id, "admin", "manual", admin.id,
+            starts_on="2026-08-17", now=NOW,
+        )
+
+
+def test_district_reconciliation_uses_reviewed_scope_and_stable_key(ffl_db):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    worker = repository.create_person(ffl_db, "Worker", "field_operator")
+    _portal(ffl_db, ((admin, "admin"), (worker, "field_worker")))
+    unit = repository.create_operating_unit(ffl_db, "Meerut farm")
+    ffl_db.execute(
+        """INSERT INTO operating_unit_locations
+           (id, operating_unit_id, country_code, state_name, district_name,
+            district_context_key, subdistrict_name, village_name, pincode,
+            verification_method, verified_by_person_id, verified_at, status,
+            supersedes_location_id, created_at)
+           VALUES ('location-meerut', ?, 'IN', 'Uttar Pradesh', 'Meerut',
+                   'up:meerut', NULL, NULL, NULL, 'field_verified', ?, ?,
+                   'active', NULL, ?)""",
+        (unit.id, admin.id, NOW, NOW),
+    )
+    repository.create_person_operating_relationship(
+        ffl_db, worker.id, "operating_unit", unit.id, "field_operator",
+        "2026-08-01", reviewed_by_person_id=admin.id,
+    )
+    group = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="meerut",
+        name="Meerut", group_type="district", created_by_person_id=admin.id,
+        district_context_key="up:meerut", now=NOW,
+    )
+
+    result = operating_groups.reconcile_district_group(
+        ffl_db, group.id, reviewed_by_person_id=admin.id,
+        as_of="2026-08-17", now=NOW,
+    )
+
+    assert result == {"added": 1, "ended": 0, "active": 1}
+    assert operating_groups.resolve_audience(
+        ffl_db, portal_id="fortune-portal", group_keys=("meerut",),
+        recipient_roles=("field_worker",),
+    ).person_ids == (worker.id,)
+
+
+def test_district_reconciliation_preserves_manual_membership(ffl_db):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    worker = repository.create_person(ffl_db, "Worker", "field_operator")
+    _portal(ffl_db, ((admin, "admin"), (worker, "field_worker")))
+    unit = repository.create_operating_unit(ffl_db, "Meerut farm")
+    ffl_db.execute(
+        """INSERT INTO operating_unit_locations
+           (id, operating_unit_id, country_code, state_name, district_name,
+            district_context_key, subdistrict_name, village_name, pincode,
+            verification_method, verified_by_person_id, verified_at, status,
+            supersedes_location_id, created_at)
+           VALUES ('location-manual', ?, 'IN', 'Uttar Pradesh', 'Meerut',
+                   'up:meerut', NULL, NULL, NULL, 'field_verified', ?, ?,
+                   'active', NULL, ?)""",
+        (unit.id, admin.id, NOW, NOW),
+    )
+    repository.create_person_operating_relationship(
+        ffl_db, worker.id, "operating_unit", unit.id, "field_operator",
+        "2026-08-01", reviewed_by_person_id=admin.id,
+    )
+    group = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="meerut",
+        name="Meerut", group_type="district", created_by_person_id=admin.id,
+        district_context_key="up:meerut", now=NOW,
+    )
+    membership = operating_groups.add_member(
+        ffl_db, group.id, worker.id, "field_worker", "manual", admin.id,
+        starts_on="2026-08-17", now=NOW,
+    )
+
+    result = operating_groups.reconcile_district_group(
+        ffl_db, group.id, reviewed_by_person_id=admin.id,
+        as_of="2026-08-17", now=NOW,
+    )
+
+    assert result == {"added": 0, "ended": 0, "active": 1}
+    active = ffl_db.execute(
+        """SELECT id, membership_source FROM operating_group_memberships
+           WHERE group_id = ? AND status = 'active'""",
+        (group.id,),
+    ).fetchall()
+    assert [(row["id"], row["membership_source"]) for row in active] == [
+        (membership.id, "manual"),
+    ]

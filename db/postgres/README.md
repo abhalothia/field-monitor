@@ -117,3 +117,11 @@ fingerprint; raw question prose is not retained. The migration grants no
 browser access, SQL/tool execution, write capability, or phone-derived
 authority. Apply it after the customer portal and person migrations and keep
 the table outside the Data API.
+
+`0036_agro_operating_groups.sql` adds private internal groups and reviewed
+many-to-many memberships for code-defined agent audiences. District groups can
+be reconciled from existing reviewed operating relationships; team and farmer
+cohort membership remains explicit. A group is never a WhatsApp group chat,
+does not grant a portal role, and cannot establish identity, consent, or send
+authority from a phone number. Apply it after the customer portal, person, and
+operating-relationship migrations and keep both tables outside the Data API.

@@ -683,9 +683,38 @@ type ProfileSelection = {
   reauth?: boolean;
 };
 
-type OperatingAgent = { id: string; name: string; count: number; summary: string; status: "live" };
+type AgentStatus = "enabled" | "disabled" | "blocked";
+type AgentGroup = {
+  id: string;
+  group_key: string;
+  name: string;
+  group_type: "district" | "team" | "farmer_cohort";
+  status: string;
+  member_count: number;
+  members_by_role: Record<string, number>;
+};
+type OperatingAgent = {
+  id: string;
+  version: number;
+  name: string;
+  description: string;
+  count: number;
+  summary: string;
+  status: AgentStatus;
+  enabled: boolean;
+  definition_source: "code";
+  editable: false;
+  trigger: { kind: string; label: string };
+  group_keys: string[];
+  groups: AgentGroup[];
+  recipient_roles: string[];
+  recipient_count: number;
+  channel: "in_app" | "whatsapp_direct";
+  template_key: string | null;
+  blocker: string | null;
+};
 type CustomAgent = { id: string; name: string; instruction: string; enabled: boolean; status: "in_review" | "live"; updated_at: string };
-type AgentBoard = { agents: OperatingAgent[]; custom_agents: CustomAgent[] };
+type AgentBoard = { definition_source: "code"; editable: false; agents: OperatingAgent[]; custom_agents?: CustomAgent[] };
 
 type State = {
   profile: OperatingProfile | null;
@@ -1216,7 +1245,7 @@ export function CommandCentre({ view }: { view: View }) {
     }
   }
 
-  const notificationItems = (state.agents?.agents || []).filter((agent) => agent.count > 0).slice(0, 4);
+  const notificationItems = (state.agents?.agents || []).filter((agent) => agent.status === "enabled" && agent.count > 0).slice(0, 4);
 
   if (state.needsLaunchLogin) {
     return (
@@ -1257,7 +1286,7 @@ export function CommandCentre({ view }: { view: View }) {
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
-      {view === "actions" ? <OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /> : null}
+      {view === "actions" ? <><AgentsView agents={state.agents} /><OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /></> : null}
       {view === "settings" ? <SettingsView state={state} managerBusy={managerBusy} logout={endManagerSession} /> : null}
       <nav className="mobile-nav" aria-label="Primary views">
         {NAV.filter((item) => item.view !== "settings").map((item) => <Link key={item.view} href={item.href} aria-current={item.view === view ? "page" : undefined} className={item.view === view ? "active" : ""}>{t[item.view]}</Link>)}
@@ -3037,50 +3066,32 @@ function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
   </section>;
 }
 
-function AgentsView({ agents, reload }: {
-  agents: AgentBoard | null;
-  reload: () => void;
-}) {
-  const [instruction, setInstruction] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  async function createAgent(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true); setMessage(null);
-    try {
-      const response = await fetch("/api/v1/agents", {
-        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ instruction }),
-      });
-      const payload = await response.json().catch(() => null) as { detail?: string } | null;
-      if (!response.ok) throw new Error(payload?.detail || "Your request could not be saved.");
-      setInstruction(""); setMessage("Saved for review. It will not notify anyone until it is implemented and made live."); reload();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Your request could not be saved.");
-    } finally { setBusy(false); }
-  }
-
+function AgentsView({ agents }: { agents: AgentBoard | null }) {
+  const enabledCount = (agents?.agents || []).filter((agent) => agent.status === "enabled").length;
   return <section className="directory-workspace agents-workspace">
-    <div className="directory-toolbar people-toolbar"><div className="directory-title"><h1>Agents</h1><span>{count(agents?.agents.length)} live</span></div></div>
+    <div className="directory-toolbar people-toolbar"><div className="directory-title"><h1>Agents</h1><span>{agents ? `${count(enabledCount)} enabled · code-owned` : "Loading"}</span></div></div>
+    <div className="agent-readonly-note" role="note"><strong>Configured through Codex</strong><span>Admins can inspect every rule and audience here. Creating or editing agents in the app is intentionally unavailable for now.</span></div>
     <div className="agent-list">
       {(agents?.agents || []).map((agent) => <article className="agent-row" key={agent.id}>
-        <strong className="agent-count">{count(agent.count)}</strong>
+        <strong className="agent-count" aria-label={`${count(agent.count)} current matches`}>{count(agent.count)}</strong>
         <AgentIcon id={agent.id} />
-        <div><p className="agent-live"><i aria-hidden="true" />Live</p><h3>{agent.name}</h3><p>{agent.summary}</p></div>
-        <Link href={agent.id === "disease-watch" ? "/farms?state=reported" : "/farmers"} className="text-link">Open <span aria-hidden="true">→</span></Link>
+        <div className="agent-row-main">
+          <p className={`agent-state agent-state-${agent.status}`}>{agent.status}</p>
+          <h3>{agent.name}</h3>
+          <p>{agent.summary}</p>
+          <div className="agent-meta">
+            <span>{agent.trigger.label}</span>
+            <span>{agent.channel === "whatsapp_direct" ? "Direct WhatsApp" : "In-app"}</span>
+            <span>{agent.groups.length ? `${count(agent.groups.length)} group${agent.groups.length === 1 ? "" : "s"}` : "No groups"}</span>
+            <span>{count(agent.recipient_count)} recipient{agent.recipient_count === 1 ? "" : "s"}</span>
+          </div>
+          {agent.groups.length ? <p className="agent-groups">Groups: {agent.groups.map((group) => group.name).join(", ")}</p> : null}
+          {agent.blocker ? <p className="agent-blocker">{agent.blocker}</p> : null}
+        </div>
+        <Link href={agent.id === "disease-watch" ? "/farms?state=reported" : agent.id === "weekly-farm-reflection" ? "/campaigns" : "/farmers"} className="text-link">Inspect <span aria-hidden="true">→</span></Link>
       </article>)}
       {!agents ? <DirectoryLoadingState label="Opening agents" /> : null}
     </div>
-    <section className="agent-builder">
-      <div><p className="eyebrow">Request an agent</p><h3>What should we watch?</h3><p>Write it plainly. We save it as-is for review, then make it live only when the data and rule are ready.</p></div>
-      <form className="agent-command" onSubmit={createAgent}>
-        <label className="sr-only" htmlFor="agent-command">Agent request</label>
-        <input id="agent-command" value={instruction} onChange={(event) => setInstruction(event.target.value)} maxLength={500} minLength={8} placeholder="e.g. Tell me when a farm has no update for 14 days" required />
-        <button className="primary-action" disabled={busy}>{busy ? "Saving…" : "Add to review"} <span aria-hidden="true">→</span></button>
-      </form>
-      {message ? <p className="form-error" role="status">{message}</p> : null}
-      {agents?.custom_agents.length ? <div className="agent-review-list">{agents.custom_agents.map((agent) => <article className="agent-review-item" key={agent.id}><span>In review</span><p>{agent.instruction}</p></article>)}</div> : null}
-    </section>
   </section>;
 }
 

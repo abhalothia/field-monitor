@@ -1,5 +1,6 @@
 from ffl.persistence import repository
 from ffl.services import agent_notifications
+from ffl.services import operating_groups
 from fastapi.testclient import TestClient
 from ffl.app import create_app
 from datetime import datetime, timezone
@@ -40,46 +41,100 @@ def _seed_source(conn):
     return owner
 
 
-def test_agents_return_two_live_checks_and_save_custom_rule_for_review(ffl_db):
+def _active_portal_and_group(conn, owner):
+    now = "2026-08-17T12:00:00+00:00"
+    conn.execute(
+        """INSERT INTO customer_portals
+           (id, slug, display_name, hostname, status, created_at)
+           VALUES ('fortune-portal', 'fortune', 'Fortune Rice',
+                   'fortune.agroceo.com', 'active', ?)""",
+        (now,),
+    )
+    conn.execute(
+        """INSERT INTO portal_identities
+           (id, person_id, phone_e164, auth_subject, identity_status,
+            invited_at, verified_at, last_authenticated_at, created_at)
+           VALUES ('identity-manager', ?, '+15550100001', 'auth-manager',
+                   'active', ?, ?, ?, ?)""",
+        (owner.id, now, now, now, now),
+    )
+    conn.execute(
+        """INSERT INTO portal_memberships
+           (id, portal_id, person_id, identity_id, portal_role,
+            membership_status, invited_at, activated_at, created_at)
+           VALUES ('membership-manager', 'fortune-portal', ?, 'identity-manager', 'admin',
+                   'active', NULL, ?, ?)""",
+        (owner.id, now, now),
+    )
+    conn.commit()
+    group = operating_groups.create_group(
+        conn, portal_id="fortune-portal", group_key="pilot-operations",
+        name="Pilot operations", group_type="team",
+        created_by_person_id=owner.id, now=now,
+    )
+    operating_groups.add_member(
+        conn, group.id, owner.id, "admin", "manual", owner.id,
+        starts_on="2026-08-17", now=now,
+    )
+    return group
+
+
+def test_agents_are_typed_code_definitions_and_saved_text_never_becomes_live(ffl_db):
     owner = _seed_source(ffl_db)
+    _active_portal_and_group(ffl_db, owner)
     checks = agent_notifications.default_agents(ffl_db)
     assert [item["name"] for item in checks] == [
-        "No update in 7 days", "Disease reports",
+        "No update in 7 days", "Urgent reported problems",
     ]
     assert checks[0]["count"] == 1
     assert checks[1]["count"] == 1
-    assert checks[0]["status"] == checks[1]["status"] == "live"
+    assert checks[0]["status"] == checks[1]["status"] == "enabled"
 
     created = repository.create_agent_notification(
         ffl_db, owner.id, "Priority farmers", "Tell me when a farmer has repeated disease reports.",
     )
     changed = repository.update_agent_notification(ffl_db, created.id, enabled=False)
     assert changed.enabled is False
-    assert agent_notifications.board(ffl_db)["custom_agents"] == [{
+    board = agent_notifications.board(ffl_db)
+    assert board["definition_source"] == "code"
+    assert board["editable"] is False
+    assert [item["id"] for item in board["agents"]] == [
+        "weekly-farm-reflection", "farmer-no-update-7d", "disease-watch",
+    ]
+    weekly, no_update, disease = board["agents"]
+    assert weekly["status"] == "disabled"
+    assert weekly["groups"][0]["group_key"] == "pilot-operations"
+    assert weekly["editable"] is False
+    assert no_update["status"] == disease["status"] == "enabled"
+    assert no_update["recipient_count"] == disease["recipient_count"] == 1
+    assert no_update["recipient_roles"] == disease["recipient_roles"] == ["admin", "field_worker"]
+    assert board["custom_agents"] == [{
         "id": created.id, "name": "Priority farmers",
         "instruction": "Tell me when a farmer has repeated disease reports.",
         "enabled": False, "status": "in_review", "updated_at": changed.updated_at,
     }]
 
 
-def test_agent_routes_are_manager_only_and_allow_a_saved_rule(tmp_path):
+def test_agent_routes_are_manager_only_and_read_only(tmp_path):
     app = create_app(str(tmp_path / "agents.db"), manager_api_token="manager-secret")
     with TestClient(app) as client:
         manager = repository.create_person(app.state.conn, "Manager", "operations_lead")
         app.state.manager_person_id = manager.id
         assert client.get("/api/v1/agents").status_code == 403
-        created = client.post("/api/v1/agents", headers={"X-FFL-Manager-Token": "manager-secret"}, json={
+        blocked_post = client.post("/api/v1/agents", headers={"X-FFL-Manager-Token": "manager-secret"}, json={
             "instruction": "Tell me when disease reports repeat.",
         })
-        assert created.status_code == 201
-        assert created.json()["status"] == "in_review"
-        agent_id = created.json()["id"]
-        updated = client.patch(f"/api/v1/agents/{agent_id}", headers={"X-FFL-Manager-Token": "manager-secret"}, json={"enabled": False})
+        blocked_patch = client.patch(
+            "/api/v1/agents/farmer-no-update-7d",
+            headers={"X-FFL-Manager-Token": "manager-secret"}, json={"enabled": False},
+        )
         board = client.get("/api/v1/agents", headers={"X-FFL-Manager-Token": "manager-secret"})
 
-    assert updated.json()["enabled"] is False
-    assert board.json()["custom_agents"][0]["name"] == "Agent request"
-    assert board.json()["custom_agents"][0]["status"] == "in_review"
+    assert blocked_post.status_code == 405
+    assert blocked_patch.status_code in {404, 405}
+    assert board.json()["definition_source"] == "code"
+    assert board.json()["editable"] is False
+    assert all(agent["definition_source"] == "code" for agent in board.json()["agents"])
 
 
 def test_agent_activity_accepts_postgres_timestamp_values():
