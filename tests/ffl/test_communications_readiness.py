@@ -1,7 +1,11 @@
 import json
 
+from ffl.communications import persistence
+from ffl.communications.fake import FakeLoopMessageProvider
+from ffl.communications.service import refresh_provider_health
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
+from ffl.persistence.schema import create_schema
 
 
 def _provider(**overrides):
@@ -26,7 +30,11 @@ def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_atte
     report = whatsapp_readiness(config)
 
     assert report == {
-        "provider": "loopmessage",
+        "provider": {
+            "sender_found": False,
+            "sender_active": False,
+            "whatsapp_state": "unknown",
+        },
         "transport": "whatsapp_only",
         "status": "inbound_ready",
         "live_inbound_eligible": True,
@@ -95,3 +103,27 @@ def test_nonempty_proof_is_not_treated_as_a_validated_whatsapp_capability():
     assert report["gaps"] == ["whatsapp_sandbox_proof_not_verified"]
     assert report["live_inbound_eligible"] is False
     assert report["live_outbound_eligible"] is False
+
+
+def test_readiness_returns_only_content_free_provider_evidence(ffl_db):
+    create_schema(ffl_db)
+    persistence.create_communications_schema(ffl_db)
+    provider = FakeLoopMessageProvider()
+    assert refresh_provider_health(ffl_db, provider) is True
+    config = WhatsAppReadinessConfig.from_loopmessage_provider(
+        provider,
+        receipt_key_configured=True,
+        context_token_key_configured=True,
+        private_worker_attested=True,
+    )
+
+    report = whatsapp_readiness(config, persistence.provider_health(ffl_db, provider.name))
+
+    assert report["provider"] == {
+        "sender_found": True,
+        "sender_active": True,
+        "whatsapp_state": "active",
+    }
+    rendered = json.dumps(report)
+    for protected in ("+15550000001", "organization-api-secret", "dashboard-webhook-secret"):
+        assert protected not in rendered

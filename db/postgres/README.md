@@ -117,3 +117,9 @@ fingerprint; raw question prose is not retained. The migration grants no
 browser access, SQL/tool execution, write capability, or phone-derived
 authority. Apply it after the customer portal and person migrations and keep
 the table outside the Data API.
+
+`0037_agro_communication_provider_health.sql` adds the worker-owned,
+content-free sender-health snapshot. It holds only the provider name, sender
+presence/activity booleans, finite WhatsApp state, and check time. It does not
+store a sender ID, contact, URL, credential, raw provider response, consent, or
+traffic-enablement state; keep the table outside the Data API.

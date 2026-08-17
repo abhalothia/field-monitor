@@ -174,11 +174,40 @@ def receive_webhook(
         event["contact"], endpoint["id"] if endpoint else None,
         {
             "api_version": event["raw"].get("api_version"),
+            "error_code": event["raw"].get("error_code"),
             "message_type": event["message_type"],
             "sender_fingerprint": event["sender_fingerprint"],
         }, ciphertext,
     )
     return stored, created
+
+
+def refresh_provider_health(conn: sqlite3.Connection, provider: CommunicationsProvider) -> bool:
+    """Reduce a private sender lookup to a content-free operational snapshot."""
+    sender_id = getattr(provider, "sender_id", None)
+    if not isinstance(sender_id, str) or not sender_id:
+        persistence.record_provider_health(
+            conn, provider.name, sender_found=False, sender_active=False,
+            whatsapp_state="unknown",
+        )
+        return False
+    try:
+        details = provider.get_sender_details(sender_id)
+    except Exception:
+        persistence.record_provider_health(
+            conn, provider.name, sender_found=False, sender_active=False,
+            whatsapp_state="unknown",
+        )
+        return False
+    status = getattr(details, "status", "unknown")
+    channel = getattr(details, "channel", None)
+    sender_active = status == "active" and channel == "whatsapp"
+    whatsapp_state = "active" if sender_active else "outage" if status == "inactive" else "unknown"
+    persistence.record_provider_health(
+        conn, provider.name, sender_found=True, sender_active=sender_active,
+        whatsapp_state=whatsapp_state,
+    )
+    return sender_active
 
 
 def process_pending_communications(
@@ -423,14 +452,18 @@ def _process_event(
             # Compatibility for messages dispatched before interaction runs
             # existed.  New sends never put a prompt identifier in passthrough.
             prompt = persistence.find_prompt_for_passthrough(conn, event.get("passthrough"), provider.name, event["contact"])
+        if prompt is None and interaction is None:
+            # A lifecycle callback with no exact provider-message or protected
+            # token correlation is observational only.  Never let a contact or
+            # provider status create consent, endpoint, candidate, or work state.
+            persistence.update_event_status(conn, stored["id"], "review_required")
+            return
         if prompt is not None:
             lifecycle = {"message_failed": "failed", "message_delivered": "delivered", "message_scheduled": "scheduled", "unknown": "unknown"}
             try:
                 persistence.update_prompt(conn, prompt["id"], lifecycle[event["event_type"]], event["message_id"] or None)
             except ValueError:
                 pass
-            if event["event_type"] == "message_failed" and event["raw"].get("error_code") == 500:
-                _suppress_opted_out_endpoint(conn, prompt["endpoint_id"], "LoopMessage error_code 500")
         persistence.update_event_status(conn, stored["id"], "processed")
         return
     if event["event_type"] not in {"message_inbound", "message_reaction"}:

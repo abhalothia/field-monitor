@@ -9,7 +9,7 @@ addresses, receipt material, provider IDs, or message content.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional
 
 
 _SANDBOX_PROOF = "sandbox-verified"
@@ -36,6 +36,9 @@ class WhatsAppReadinessConfig:
     whatsapp_capability_proof_reference_configured: bool
     private_worker_attested: bool
     template_send_supported: bool = False
+    sender_found: bool = False
+    sender_active: bool = False
+    whatsapp_state: str = "unknown"
 
     @classmethod
     def from_loopmessage_provider(
@@ -76,7 +79,10 @@ class WhatsAppReadinessConfig:
         )
 
 
-def whatsapp_readiness(config: WhatsAppReadinessConfig) -> Dict[str, Any]:
+def whatsapp_readiness(
+    config: WhatsAppReadinessConfig,
+    provider_health: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """Return the manager-safe status for real inbound and outbound traffic.
 
     FFL intentionally requires the entire private operating lane before either
@@ -103,7 +109,13 @@ def whatsapp_readiness(config: WhatsAppReadinessConfig) -> Dict[str, Any]:
         outbound_gaps.append("whatsapp_template_send_not_implemented")
     outbound_eligible = not outbound_gaps
     return {
-        "provider": config.provider,
+        "provider": _provider_evidence(
+            provider_health if provider_health is not None else {
+                "sender_found": config.sender_found,
+                "sender_active": config.sender_active,
+                "whatsapp_state": config.whatsapp_state,
+            }
+        ),
         "transport": "whatsapp_only",
         "status": "ready" if outbound_eligible else (
             "inbound_ready" if inbound_eligible else "blocked"
@@ -136,3 +148,24 @@ def _gaps(checks: Dict[str, bool]) -> List[str]:
 
 def _is_configured(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _provider_evidence(provider_health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Reduce persisted worker evidence to the only readiness-safe facts."""
+    if not isinstance(provider_health, Mapping):
+        return {"sender_found": False, "sender_active": False, "whatsapp_state": "unknown"}
+    sender_found = provider_health.get("sender_found")
+    sender_active = provider_health.get("sender_active")
+    whatsapp_state = provider_health.get("whatsapp_state")
+    if (
+        not isinstance(sender_found, bool)
+        or not isinstance(sender_active, bool)
+        or whatsapp_state not in {"active", "degradation", "outage", "unknown"}
+        or (sender_active and not sender_found)
+    ):
+        return {"sender_found": False, "sender_active": False, "whatsapp_state": "unknown"}
+    return {
+        "sender_found": sender_found,
+        "sender_active": sender_active,
+        "whatsapp_state": whatsapp_state,
+    }

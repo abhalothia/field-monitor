@@ -21,6 +21,7 @@ from ffl.communications.service import (
     process_pending_communication_media,
     process_pending_communications,
     reconcile_outbound_messages,
+    refresh_provider_health,
 )
 from ffl.communications.outbox import dispatch_due_workflows
 from ffl.communications.campaigns import (
@@ -53,6 +54,7 @@ def run_once(
     # any allocation candidate can exist; the worker handles only the sealed
     # receipt and its redacted routing outcome.
     instant = now or datetime.now(timezone.utc)
+    provider_health_refreshed = refresh_provider_health(conn, provider)
     receipts = process_pending_communications(conn, provider, receipt_key)
     admin_query_replies = dispatch_admin_query_replies(conn, provider)
     media = process_pending_communication_media(conn, provider, receipt_key)
@@ -70,6 +72,7 @@ def run_once(
         "media_retained": media["retained"],
         "media_retryable": media["retryable"],
         "media_failed": media["failed"],
+        "provider_health_refreshed": int(provider_health_refreshed),
         "workflows_scheduled": len(scheduled),
         "daily_reflections_scheduled": len(daily_reflections),
         "workflows_dispatched": sum(1 for dispatch in dispatches if dispatch.status == "dispatched"),

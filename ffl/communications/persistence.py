@@ -349,6 +349,16 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             received_at TEXT NOT NULL,
             UNIQUE(provider, provider_event_id)
         );
+        CREATE TABLE IF NOT EXISTS communication_provider_health (
+            provider TEXT PRIMARY KEY,
+            sender_found INTEGER NOT NULL CHECK (sender_found IN (0, 1)),
+            sender_active INTEGER NOT NULL CHECK (sender_active IN (0, 1)),
+            whatsapp_state TEXT NOT NULL CHECK (
+                whatsapp_state IN ('active', 'degradation', 'outage', 'unknown')
+            ),
+            checked_at TEXT NOT NULL,
+            CHECK (sender_active = 0 OR sender_found = 1)
+        );
         CREATE TABLE IF NOT EXISTS communication_attachments (
             id TEXT PRIMARY KEY,
             event_id TEXT NOT NULL REFERENCES communication_events(id),
@@ -1548,6 +1558,57 @@ def record_event_with_receipt(
 def update_event_status(conn: sqlite3.Connection, event_id: str, status: str) -> None:
     conn.execute("UPDATE communication_events SET status = ? WHERE id = ?", (status, event_id))
     conn.commit()
+
+
+def record_provider_health(
+    conn: sqlite3.Connection,
+    provider: str,
+    *,
+    sender_found: bool,
+    sender_active: bool,
+    whatsapp_state: str,
+    checked_at: Optional[str] = None,
+) -> None:
+    """Store the worker's content-free sender evidence, replacing only its snapshot."""
+    if not isinstance(provider, str) or not provider or len(provider) > 100:
+        raise ValueError("provider health provider is invalid")
+    if not isinstance(sender_found, bool) or not isinstance(sender_active, bool):
+        raise ValueError("provider health sender evidence is invalid")
+    if sender_active and not sender_found:
+        raise ValueError("active provider sender must be found")
+    if whatsapp_state not in {"active", "degradation", "outage", "unknown"}:
+        raise ValueError("provider health WhatsApp state is invalid")
+    observed_at = checked_at or datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """INSERT INTO communication_provider_health
+           (provider, sender_found, sender_active, whatsapp_state, checked_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(provider) DO UPDATE SET
+             sender_found = excluded.sender_found,
+             sender_active = excluded.sender_active,
+             whatsapp_state = excluded.whatsapp_state,
+             checked_at = excluded.checked_at""",
+        (provider, int(sender_found), int(sender_active), whatsapp_state, observed_at),
+    )
+    conn.commit()
+
+
+def provider_health(conn: sqlite3.Connection, provider: str) -> Optional[Dict[str, Any]]:
+    """Return only content-free provider evidence suitable for readiness reduction."""
+    row = conn.execute(
+        """SELECT provider, sender_found, sender_active, whatsapp_state, checked_at
+           FROM communication_provider_health WHERE provider = ?""",
+        (provider,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "provider": row["provider"],
+        "sender_found": bool(row["sender_found"]),
+        "sender_active": bool(row["sender_active"]),
+        "whatsapp_state": row["whatsapp_state"],
+        "checked_at": row["checked_at"],
+    }
 
 
 def find_prompt_for_message(conn: sqlite3.Connection, provider_message_id: str) -> Optional[Dict[str, Any]]:

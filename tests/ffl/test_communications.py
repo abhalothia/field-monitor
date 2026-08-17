@@ -17,7 +17,8 @@ from ffl.communications.loopmessage_client import LoopMessageApiClient
 from ffl.communications.ports import AttachmentContent, MessageStatus, ProviderAmbiguousError, ProviderRejectedError
 from ffl.communications.service import (
     process_pending_communication_media, process_pending_communications,
-    reconcile_outbound_messages, retain_inbound_attachment, send_work_prompt,
+    reconcile_outbound_messages, refresh_provider_health,
+    retain_inbound_attachment, send_work_prompt,
 )
 from ffl.communications.worker import run_once
 from ffl.persistence.schema import create_schema
@@ -241,6 +242,132 @@ def test_invalid_signature_opt_out_and_delivery_failure_remain_visible(tmp_path)
         assert suppressed.status_code == 422
         assert "consent" in suppressed.json()["detail"]
         assert len(provider.sent) == 1
+
+
+@pytest.mark.parametrize(("event", "expected"), [
+    ("message_scheduled", "scheduled"),
+    ("message_delivered", "delivered"),
+    ("message_failed", "failed"),
+    ("unknown", "unknown"),
+])
+def test_lifecycle_callback_reconciles_once_without_domain_side_effects(tmp_path, event, expected):
+    for client, conn, provider, seed, work, endpoint, consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        before = {
+            "candidates": conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0],
+            "consents": conn.execute("SELECT count(*) FROM communication_consents").fetchone()[0],
+            "verifications": conn.execute(
+                "SELECT count(*) FROM communication_endpoint_verifications"
+            ).fetchone()[0],
+        }
+        payload = {
+            "event": event,
+            "contact": "+15550000001",
+            "text": "",
+            "message_id": prompt["provider_message_id"],
+            "webhook_id": "lifecycle-" + event,
+            "sender": "fake-whatsapp-sender",
+            "error_code": 500 if event == "message_failed" else None,
+        }
+        payload = {key: value for key, value in payload.items() if value is not None}
+
+        first = client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        )
+        assert first.status_code == 200
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
+        replay = client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        )
+        assert replay.json()["status"] == "duplicate"
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 0
+
+        assert conn.execute(
+            "SELECT status FROM communication_prompts WHERE id = ?", (prompt["id"],),
+        ).fetchone()[0] == expected
+        assert repository.get_work_item(conn, work.id).status == "planned"
+        assert conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0] == before["candidates"]
+        assert conn.execute("SELECT count(*) FROM communication_consents").fetchone()[0] == before["consents"]
+        assert conn.execute(
+            "SELECT count(*) FROM communication_endpoint_verifications"
+        ).fetchone()[0] == before["verifications"]
+        assert persistence.has_active_consent(conn, consent["endpoint_id"], "work_prompt") is True
+
+
+def test_uncorrelated_lifecycle_callback_is_review_only_and_error_code_has_no_provider_prose(tmp_path):
+    for client, conn, provider, _seed, work, endpoint, consent, _template in _setup(tmp_path):
+        payload = {
+            "event": "message_failed",
+            "contact": "+15550000001",
+            "text": "",
+            "message_id": "uncorrelated-provider-message",
+            "webhook_id": "uncorrelated-lifecycle",
+            "sender": "fake-whatsapp-sender",
+            "error_code": 500,
+            "provider_error_message": "private provider prose must stay sealed",
+        }
+        assert client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        ).status_code == 200
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
+
+        event = conn.execute(
+            "SELECT status, envelope_json FROM communication_events WHERE provider_event_id = 'uncorrelated-lifecycle'"
+        ).fetchone()
+        assert event["status"] == "review_required"
+        assert event["envelope_json"] == (
+            '{"api_version":null,"error_code":500,"message_type":"text",'
+            '"sender_fingerprint":"' + hashlib.sha256(
+                b"loopmessage:sender:fake-whatsapp-sender"
+            ).hexdigest() + '"}'
+        )
+        receipt = conn.execute(
+            """SELECT receipt.ciphertext FROM communication_receipts receipt
+               JOIN communication_events event ON event.id = receipt.event_id
+               WHERE event.provider_event_id = 'uncorrelated-lifecycle'"""
+        ).fetchone()
+        sealed = private.open_receipt("test-receipt-key", receipt["ciphertext"])
+        assert sealed["provider_error_message"] == "private provider prose must stay sealed"
+        assert "provider_error_message" not in event["envelope_json"]
+        assert conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0] == 0
+        assert persistence.has_active_consent(conn, consent["endpoint_id"], "work_prompt") is True
+        assert repository.get_work_item(conn, work.id).status == "planned"
+
+
+def test_audience_status_is_evidence_only_and_cannot_activate_an_endpoint_or_consent(tmp_path):
+    for _client, conn, provider, _seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        conn.execute("UPDATE communication_endpoints SET status = 'disabled' WHERE id = ?", (endpoint["id"],))
+        conn.execute(
+            "UPDATE communication_consents SET status = 'revoked', revoked_at = ? WHERE endpoint_id = ?",
+            ("2026-08-17T00:00:00+00:00", endpoint["id"]),
+        )
+        conn.commit()
+
+        audience = provider.get_audience_status("+15550000001")
+
+        assert audience.status == "unknown"
+        assert conn.execute(
+            "SELECT status FROM communication_endpoints WHERE id = ?", (endpoint["id"],),
+        ).fetchone()[0] == "disabled"
+        assert persistence.has_active_consent(conn, endpoint["id"], "work_prompt") is False
+
+
+def test_private_worker_records_only_redacted_sender_health(tmp_path):
+    for _client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
+        assert refresh_provider_health(conn, provider) is True
+        snapshot = persistence.provider_health(conn, provider.name)
+
+        assert snapshot is not None
+        assert snapshot["provider"] == "loopmessage"
+        assert snapshot["sender_found"] is True
+        assert snapshot["sender_active"] is True
+        assert snapshot["whatsapp_state"] == "active"
+        rendered = json.dumps(snapshot)
+        for protected in ("fake-whatsapp-sender", "+15550000001", "fake-loopmessage-organization-key"):
+            assert protected not in rendered
 
 
 def test_legacy_work_prompt_rechecks_scoped_policy_before_provider_call(tmp_path):
