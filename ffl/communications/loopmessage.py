@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ffl.communications.loopmessage_client import LoopMessageApiClient
+from ffl.communications.loopmessage_contract import SendMessageRequest
 from ffl.communications.ports import (
     AttachmentContent, MessageStatus, NormalizedInboundEvent, SendResult,
 )
@@ -86,7 +87,10 @@ class LoopMessageProvider:
         if not self.whatsapp_transport_enabled:
             raise RuntimeError("validated WhatsApp capability is not configured")
         payload = self.build_send_payload(contact, text, sender, passthrough)
-        return self._api_client().send_message(payload)
+        return self._api_client().send_message(SendMessageRequest(
+            contact=payload["contact"], sender=payload["sender"],
+            text=payload["text"], passthrough=payload["passthrough"],
+        ))
 
     def send_template(
         self, contact: str, sender: str, template_id: str, locale: str,
