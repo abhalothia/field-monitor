@@ -2,6 +2,7 @@ from ffl.communications.loopmessage_contract import (
     PresenceRequest,
     ReactionRequest,
     SendMessageRequest,
+    SenderDetails,
     VoiceMessageRequest,
     WebhookEnvelope,
 )
@@ -49,3 +50,33 @@ def test_webhook_rejects_boolean_error_code_and_untrusted_speech_metadata():
     payload = {"event": "message_inbound", "webhook_id": "webhook", "message_id": "message", "contact": "+15550000001", "speech": {"text": "ok"}, "error_code": True}
     with pytest.raises(ValueError):
         WebhookEnvelope.from_payload(payload)
+
+
+@pytest.mark.parametrize("payload", [
+    {"event": "message_inbound", "webhook_id": "", "message_id": "message", "contact": "+15550000001"},
+    {"event": "message_inbound", "webhook_id": "webhook", "message_id": "message", "contact": "not-a-phone"},
+    {"event": "message_inbound", "webhook_id": "webhook", "message_id": "message", "contact": "+15550000001", "attachments": ["https://media.example/a"] * 11},
+    {"event": "not_documented", "webhook_id": "webhook", "message_id": "message", "contact": "+15550000001"},
+])
+def test_webhook_rejects_malformed_identifier_contact_attachment_and_event(payload):
+    with pytest.raises(ValueError):
+        WebhookEnvelope.from_payload(payload)
+
+
+def test_speech_metadata_is_flat_bounded_and_typed():
+    base = {"event": "message_inbound", "webhook_id": "webhook", "message_id": "message", "contact": "+15550000001"}
+    with pytest.raises(ValueError):
+        WebhookEnvelope.from_payload({**base, "speech": {"text": "ok", "nested": {"unsafe": True}}})
+    with pytest.raises(ValueError):
+        WebhookEnvelope.from_payload({**base, "speech": {"text": "x" * 10_001}})
+
+
+@pytest.mark.parametrize("details", [
+    {"sender_id": "", "status": "active"},
+    {"sender_id": "sender", "status": "active", "channel": "sms"},
+    {"sender_id": 1, "status": "active"},
+    {"sender_id": "sender", "status": 1},
+])
+def test_sender_details_are_bounded_whatsapp_only(details):
+    with pytest.raises(ValueError):
+        SenderDetails(**details)

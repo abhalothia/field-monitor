@@ -7,6 +7,7 @@ storage.  Values entering here are still untrusted provider data.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from types import MappingProxyType
 from typing import Any, Mapping
 from urllib.parse import urlparse
@@ -37,6 +38,28 @@ def require_text(value: str, *, maximum: int) -> str:
 
 def _optional_identifier(value: Any, name: str) -> str | None:
     return None if value is None else require_identifier(value, name)
+
+
+def _validate_speech_metadata(value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or len(value) > 20:
+        raise ValueError("speech metadata is invalid")
+    for key, item in value.items():
+        if not isinstance(key, str) or not key or len(key) > 100:
+            raise ValueError("speech metadata key is invalid")
+        if isinstance(item, str):
+            require_text(item, maximum=10_000)
+        elif isinstance(item, bool):
+            continue
+        elif isinstance(item, (int, float)):
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError("speech metadata number is invalid")
+        else:
+            raise ValueError("speech metadata value is invalid")
+    if "text" in value and not isinstance(value["text"], str):
+        raise ValueError("speech text must be a string")
+    if "language" in value and (not isinstance(value["language"], str) or len(value["language"]) > 35):
+        raise ValueError("speech language is invalid")
+    return value
 
 
 def require_public_https_url(value: str) -> str:
@@ -172,10 +195,7 @@ class WebhookEnvelope:
         if reaction is not None and reaction not in REACTIONS: raise ValueError("reaction is not documented")
         speech = payload.get("speech")
         if speech is not None:
-            if not isinstance(speech, Mapping) or any(not isinstance(k, str) or len(k) > 100 for k in speech) or len(speech) > 20:
-                raise ValueError("speech metadata is invalid")
-            if "text" in speech: require_text(speech["text"], maximum=10_000)
-            if "language" in speech: require_text(speech["language"], maximum=35)
+            speech = _validate_speech_metadata(speech)
         error_code = payload.get("error_code")
         if error_code is not None and (isinstance(error_code, bool) or not isinstance(error_code, int)):
             raise ValueError("error_code must be an integer")
@@ -201,6 +221,12 @@ class SenderDetails:
     sender_id: str
     status: str
     channel: str = "whatsapp"
+
+    def __post_init__(self) -> None:
+        require_identifier(self.sender_id, "sender_id")
+        require_identifier(self.status, "sender status")
+        if self.channel != "whatsapp":
+            raise ValueError("sender channel must be WhatsApp")
 
 
 @dataclass(frozen=True)
