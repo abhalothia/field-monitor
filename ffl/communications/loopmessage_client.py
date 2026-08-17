@@ -8,7 +8,7 @@ tested without leaking API details into workflow, identity, or farm logic.
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -18,12 +18,27 @@ from ffl.communications.ports import (
     ProviderRejectedError,
     SendResult,
 )
+from ffl.communications.loopmessage_contract import (
+    AudienceStatus,
+    OptInUrl,
+    PresenceRequest,
+    ReactionRequest,
+    SendMessageRequest,
+    SenderDetails,
+    VoiceMessageRequest,
+    require_e164,
+    require_identifier,
+)
 
 
 DEFAULT_API_BASE_URL = "https://a.loopmessage.com"
 DEFAULT_TIMEOUT_SECONDS = 15.0
 
 HttpRequest = Callable[..., httpx.Response]
+
+
+class ProviderUnavailableError(RuntimeError):
+    """A read-only provider lookup could not establish availability."""
 
 
 class LoopMessageApiClient:
@@ -51,8 +66,28 @@ class LoopMessageApiClient:
         self.timeout_seconds = float(timeout_seconds)
         self._request = request or httpx.request
 
-    def send_message(self, payload: Dict[str, Any]) -> SendResult:
-        response = self._call("POST", "/api/v1/message/send/", json=payload)
+    def send_message(self, request: SendMessageRequest | Dict[str, Any]) -> SendResult:
+        payload = request.to_payload() if isinstance(request, SendMessageRequest) else request
+        return self._accepted_send(payload)
+
+    def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
+        return self._accepted_send(request.to_payload())
+
+    def send_reaction(self, request: ReactionRequest) -> SendResult:
+        return self._accepted_send(request.to_payload())
+
+    def send_presence(self, request: PresenceRequest) -> bool:
+        try:
+            response = self._call("POST", "/api/v1/message/show-typing/", json=request.to_payload())
+            return _successful_boolean_response(response, ambiguous=False)
+        except (httpx.HTTPError, ProviderUnavailableError, ValueError):
+            return False
+
+    def _accepted_send(self, payload: Dict[str, Any]) -> SendResult:
+        try:
+            response = self._call("POST", "/api/v1/message/send/", json=payload)
+        except httpx.HTTPError as error:
+            raise ProviderAmbiguousError("LoopMessage send response was ambiguous") from error
         body = _json_body(response)
         if 500 <= response.status_code <= 599:
             raise ProviderAmbiguousError("LoopMessage send response was ambiguous")
@@ -65,16 +100,58 @@ class LoopMessageApiClient:
             raise ProviderAmbiguousError("LoopMessage send acceptance was missing its message id")
         return SendResult(provider_message_id=message_id, status="accepted")
 
+    def generate_opt_in_url(self, parameter: str) -> OptInUrl:
+        if not isinstance(parameter, str) or not parameter or len(parameter) > 1000:
+            raise ValueError("LoopMessage opt-in parameter is required")
+        response = self._read_call(
+            "GET", "/api/v1/audience/opt-in-url/", params={"parameter": parameter},
+        )
+        body = _required_json(response)
+        url = body.get("url") or body.get("opt_in_url")
+        if not isinstance(url, str):
+            raise ProviderUnavailableError("LoopMessage opt-in URL was unavailable")
+        try:
+            return OptInUrl(url=url, parameter=parameter)
+        except ValueError as error:
+            raise ProviderUnavailableError("LoopMessage opt-in URL was unavailable") from error
+
+    def get_audience_status(self, contact: str) -> AudienceStatus:
+        require_e164(contact)
+        response = self._read_call(
+            "GET", "/api/v1/audience/check-status/{0}/".format(quote(contact, safe="+")),
+        )
+        if response.status_code == 404:
+            return AudienceStatus(contact=contact, status="unknown")
+        body = _required_json(response)
+        value = body.get("status")
+        normalized = value.lower() if isinstance(value, str) else "unknown"
+        if normalized in {"subscribed", "active", "opted_in", "opt-in"}:
+            normalized = "active"
+        elif normalized not in {"unsubscribed", "unknown"}:
+            normalized = "unknown"
+        return AudienceStatus(contact=contact, status=normalized)
+
+    def get_sender_details(self, sender_id: str) -> SenderDetails:
+        require_identifier(sender_id, "sender_id")
+        response = self._read_call(
+            "GET", "/api/v1/sender/{0}/".format(quote(sender_id, safe="")),
+        )
+        if response.status_code == 404:
+            return SenderDetails(sender_id=sender_id, status="unknown")
+        body = _required_json(response)
+        value = body.get("status")
+        normalized = value.lower() if isinstance(value, str) else "unknown"
+        if normalized not in {"active", "inactive"}:
+            normalized = "unknown"
+        return SenderDetails(sender_id=sender_id, status=normalized)
+
     def get_message_status(self, provider_message_id: str) -> Optional[MessageStatus]:
         if not isinstance(provider_message_id, str) or not provider_message_id:
             raise ValueError("LoopMessage message id is required")
-        response = self._call(
-            "GET",
-            "/v1/message/status/{0}/".format(provider_message_id),
-        )
-        body = _json_body(response)
+        response = self._read_call("GET", "/v1/message/status/{0}/".format(provider_message_id))
         if response.status_code == 404:
             return None
+        body = _required_json(response)
         if 500 <= response.status_code <= 599:
             raise ProviderAmbiguousError("LoopMessage status response was unavailable")
         if not response.is_success or body.get("success") is False:
@@ -104,6 +181,19 @@ class LoopMessageApiClient:
             **kwargs,
         )
 
+    def _read_call(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+        try:
+            response = self._call(method, path, **kwargs)
+        except httpx.HTTPError as error:
+            raise ProviderUnavailableError("LoopMessage provider was unavailable") from error
+        if 500 <= response.status_code <= 599:
+            raise ProviderUnavailableError("LoopMessage provider was unavailable")
+        if 300 <= response.status_code <= 399:
+            raise ProviderUnavailableError("LoopMessage provider was unavailable")
+        if 400 <= response.status_code <= 499 and response.status_code != 404:
+            raise ProviderRejectedError(_error_code(_json_body(response)))
+        return response
+
 
 def _validated_api_base_url(value: str) -> str:
     parsed = urlparse(value)
@@ -126,6 +216,24 @@ def _json_body(response: httpx.Response) -> Dict[str, Any]:
     except ValueError:
         return {}
     return body if isinstance(body, dict) else {}
+
+
+def _required_json(response: httpx.Response) -> Dict[str, Any]:
+    body = _json_body(response)
+    if not body:
+        raise ProviderUnavailableError("LoopMessage response was unavailable")
+    return body
+
+
+def _successful_boolean_response(response: httpx.Response, *, ambiguous: bool) -> bool:
+    body = _json_body(response)
+    if 400 <= response.status_code <= 499 or body.get("success") is False:
+        return False
+    if 500 <= response.status_code <= 599 or not response.is_success:
+        if ambiguous:
+            raise ProviderAmbiguousError("LoopMessage response was ambiguous")
+        return False
+    return body.get("success") is True
 
 
 def _error_code(body: Dict[str, Any]) -> Optional[int]:

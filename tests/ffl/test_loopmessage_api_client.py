@@ -3,6 +3,13 @@ import pytest
 
 from ffl.communications.loopmessage_client import LoopMessageApiClient
 from ffl.communications.ports import ProviderAmbiguousError, ProviderRejectedError
+from ffl.communications.loopmessage_contract import (
+    AudienceStatus,
+    PresenceRequest,
+    ReactionRequest,
+    SenderDetails,
+    VoiceMessageRequest,
+)
 
 
 def _response(status: int, body=None) -> httpx.Response:
@@ -51,6 +58,37 @@ def test_client_uses_current_code_field_for_definite_rejection():
         client.send_message({"contact": "+15550000001", "text": "test"})
 
     assert rejected.value.error_code == 321
+
+
+@pytest.mark.parametrize(
+    "method_name,path,request_obj",
+    [
+        ("send_voice_message", "/api/v1/message/send/", VoiceMessageRequest("+15550000001", "sender", "https://media.example/a.ogg")),
+        ("send_reaction", "/api/v1/message/send/", ReactionRequest("+15550000001", "sender", "message-1", "like")),
+        ("send_presence", "/api/v1/message/show-typing/", PresenceRequest(message_id="message-1", typing_seconds=5)),
+    ],
+)
+def test_client_uses_documented_post_paths(method_name, path, request_obj):
+    observed = {}
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda method, url, **kwargs: observed.update(method=method, url=url, kwargs=kwargs)
+        or _response(200, {"success": True, "message_id": "message-1"}),
+    )
+    getattr(client, method_name)(request_obj)
+    assert (observed["method"], observed["url"]) == ("POST", "https://a.loopmessage.com" + path)
+
+
+def test_client_normalizes_audience_and_sender_enums_and_handles_missing_records():
+    responses = iter([
+        _response(200, {"status": "subscribed"}),
+        _response(200, {"status": "provider-new-state"}),
+        _response(404, {}),
+    ])
+    client = LoopMessageApiClient("organization-key", request=lambda *args, **kwargs: next(responses))
+    assert client.get_audience_status("+15550000001") == AudienceStatus("+15550000001", "active")
+    assert client.get_sender_details("sender-1") == SenderDetails("sender-1", "unknown")
+    assert client.get_message_status("missing") is None
 
 
 @pytest.mark.parametrize(
