@@ -43,6 +43,7 @@ def test_client_sends_the_exact_conversation_api_request_and_records_acceptance(
         "Content-Type": "application/json",
     }
     assert observed["json"]["channel"] == "whatsapp"
+    assert observed["json"] == {"contact": "+15550000001", "sender": "sender-id", "channel": "whatsapp", "text": "Farm update", "passthrough": "ffl:interaction-token"}
     assert observed["follow_redirects"] is False
 
 
@@ -77,6 +78,63 @@ def test_client_uses_documented_post_paths(method_name, path, request_obj):
     assert (observed["method"], observed["url"]) == ("POST", "https://a.loopmessage.com" + path)
 
 
+def test_client_emits_exact_json_bodies_for_voice_reaction_and_presence():
+    seen = []
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda method, url, **kwargs: seen.append(kwargs["json"]) or _response(200, {"success": True, "message_id": "message-1"}),
+    )
+    client.send_voice_message(VoiceMessageRequest("+15550000001", "sender", "https://media.example/audio.mp3"))
+    client.send_reaction(ReactionRequest("+15550000001", "sender", "message-1", "like"))
+    client.send_presence(PresenceRequest(message_id="message-1", typing_seconds=5))
+    assert seen == [
+        {"contact": "+15550000001", "sender": "sender", "channel": "whatsapp", "media_url": "https://media.example/audio.mp3"},
+        {"contact": "+15550000001", "sender": "sender", "channel": "whatsapp", "message_id": "message-1", "reaction": "like"},
+        {"channel": "whatsapp", "message_id": "message-1", "typing": 5},
+    ]
+
+
+@pytest.mark.parametrize("method,request_obj", [
+    ("send_message", {}), ("send_voice_message", object()), ("send_reaction", object()), ("send_presence", object()),
+])
+def test_client_rejects_non_contract_request_before_transport(method, request_obj):
+    called = []
+    client = LoopMessageApiClient("organization-key", request=lambda *args, **kwargs: called.append(True))
+    if method == "send_presence":
+        assert getattr(client, method)(request_obj) is False
+    else:
+        with pytest.raises((TypeError, ValueError)):
+            getattr(client, method)(request_obj)
+    assert called == []
+
+
+@pytest.mark.parametrize("message_id", ["", "x" * 201, "bad\u0000id"])
+def test_client_rejects_invalid_accepted_message_id_as_ambiguous(message_id):
+    client = LoopMessageApiClient("organization-key", request=lambda *args, **kwargs: _response(200, {"success": True, "message_id": message_id}))
+    with pytest.raises(ProviderAmbiguousError):
+        client.send_message(SendMessageRequest("+15550000001", "sender", text="hello"))
+
+
+@pytest.mark.parametrize("failure", [TimeoutError("timed out"), ValueError("malformed")])
+def test_client_converts_send_transport_failures_to_ambiguous(failure):
+    def request(*args, **kwargs):
+        raise failure
+    client = LoopMessageApiClient("organization-key", request=request)
+    with pytest.raises(ProviderAmbiguousError):
+        client.send_message(SendMessageRequest("+15550000001", "sender", text="hello"))
+
+
+def test_client_converts_malformed_success_json_to_ambiguous():
+    class MalformedResponse:
+        status_code = 200
+        is_success = True
+        def json(self):
+            raise ValueError("not json")
+    client = LoopMessageApiClient("organization-key", request=lambda *args, **kwargs: MalformedResponse())
+    with pytest.raises(ProviderAmbiguousError):
+        client.send_message(SendMessageRequest("+15550000001", "sender", text="hello"))
+
+
 def test_client_normalizes_audience_and_sender_enums_and_handles_missing_records():
     responses = iter([
         _response(200, {"status": "subscribed"}),
@@ -87,6 +145,15 @@ def test_client_normalizes_audience_and_sender_enums_and_handles_missing_records
     assert client.get_audience_status("+15550000001") == AudienceStatus("+15550000001", "active")
     assert client.get_sender_details("sender-1") == SenderDetails("sender-1", "unknown")
     assert client.get_message_status("missing") is None
+
+
+def test_client_uses_explicit_audience_and_sender_get_paths():
+    seen = []
+    responses = iter([_response(200, {"status": "active"}), _response(200, {"status": "inactive"})])
+    client = LoopMessageApiClient("organization-key", request=lambda method, url, **kwargs: seen.append((method, url)) or next(responses))
+    client.get_audience_status("+15550000001")
+    client.get_sender_details("sender-1")
+    assert seen == [("GET", "https://a.loopmessage.com/api/v1/audience/check-status/+15550000001/"), ("GET", "https://a.loopmessage.com/api/v1/sender/sender-1/")]
 
 
 def test_client_generates_opt_in_url_with_exact_post_wire_contract():

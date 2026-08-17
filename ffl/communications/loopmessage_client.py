@@ -73,25 +73,33 @@ class LoopMessageApiClient:
         self._request = request or httpx.request
 
     def send_message(self, request: SendMessageRequest) -> SendResult:
+        if not isinstance(request, SendMessageRequest):
+            raise TypeError("send_message requires SendMessageRequest")
         return self._accepted_send(request.to_payload())
 
     def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
+        if not isinstance(request, VoiceMessageRequest):
+            raise TypeError("send_voice_message requires VoiceMessageRequest")
         return self._accepted_send(request.to_payload())
 
     def send_reaction(self, request: ReactionRequest) -> SendResult:
+        if not isinstance(request, ReactionRequest):
+            raise TypeError("send_reaction requires ReactionRequest")
         return self._accepted_send(request.to_payload())
 
     def send_presence(self, request: PresenceRequest) -> bool:
+        if not isinstance(request, PresenceRequest):
+            return False
         try:
             response = self._call("POST", "/api/v1/message/show-typing/", json=request.to_payload())
             return _successful_boolean_response(response, ambiguous=False)
-        except (httpx.HTTPError, ProviderUnavailableError, ValueError):
+        except (httpx.HTTPError, ProviderUnavailableError, ValueError, TypeError):
             return False
 
     def _accepted_send(self, payload: Dict[str, Any]) -> SendResult:
         try:
             response = self._call("POST", "/api/v1/message/send/", json=payload)
-        except httpx.HTTPError as error:
+        except (httpx.HTTPError, TimeoutError, ValueError) as error:
             raise ProviderAmbiguousError("LoopMessage send response was ambiguous") from error
         body = _json_body(response)
         if 500 <= response.status_code <= 599:
@@ -101,7 +109,9 @@ class LoopMessageApiClient:
         if not response.is_success:
             raise ProviderAmbiguousError("LoopMessage send response was ambiguous")
         message_id = body.get("message_id")
-        if not isinstance(message_id, str) or not message_id:
+        try:
+            message_id = require_identifier(message_id, "message_id")
+        except ValueError:
             raise ProviderAmbiguousError("LoopMessage send acceptance was missing its message id")
         return SendResult(provider_message_id=message_id, status="accepted")
 
@@ -160,8 +170,6 @@ class LoopMessageApiClient:
         if response.status_code == 404:
             return None
         body = _required_json(response)
-        if 500 <= response.status_code <= 599:
-            raise ProviderAmbiguousError("LoopMessage status response was unavailable")
         if not response.is_success or body.get("success") is False:
             raise ProviderRejectedError(_error_code(body))
         value = body.get("status")

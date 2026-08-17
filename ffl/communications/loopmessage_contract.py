@@ -105,7 +105,7 @@ class VoiceMessageRequest:
     passthrough: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {"contact": require_e164(self.contact), "sender": require_identifier(self.sender, "sender"), "channel": "whatsapp", "audio": require_public_https_url(self.audio_url)}
+        payload: dict[str, Any] = {"contact": require_e164(self.contact), "sender": require_identifier(self.sender, "sender"), "channel": "whatsapp", "media_url": require_public_https_url(self.audio_url)}
         if self.reply_to_id is not None: payload["reply_to_id"] = require_identifier(self.reply_to_id, "reply_to_id")
         if self.passthrough is not None: payload["passthrough"] = _passthrough(self.passthrough)
         return payload
@@ -144,7 +144,7 @@ class PresenceRequest:
         if self.message_id is not None: payload["message_id"] = require_identifier(self.message_id, "message_id")
         if self.contact is not None: payload["contact"] = require_e164(self.contact)
         if self.sender is not None: payload["sender"] = require_identifier(self.sender, "sender")
-        if self.typing_seconds is not None: payload["typing_seconds"] = self.typing_seconds
+        if self.typing_seconds is not None: payload["typing"] = self.typing_seconds
         if self.read is not None: payload["read"] = self.read
         return payload
 

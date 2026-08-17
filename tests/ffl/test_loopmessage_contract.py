@@ -23,6 +23,11 @@ def test_send_request_forces_whatsapp_and_bounds_media():
     }
 
 
+def test_voice_and_presence_use_documented_wire_field_names():
+    assert VoiceMessageRequest("+15550000001", "sender-1", "https://media.example/audio.mp3").to_payload()["media_url"] == "https://media.example/audio.mp3"
+    assert PresenceRequest(message_id="message-1", typing_seconds=5).to_payload()["typing"] == 5
+
+
 def test_webhook_envelope_types_group_without_authorizing_it():
     envelope = WebhookEnvelope.from_payload({
         "event": "message_inbound", "webhook_id": "webhook-1",
