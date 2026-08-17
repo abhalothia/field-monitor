@@ -8,6 +8,7 @@ tested without leaking API details into workflow, identity, or farm logic.
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional
+import math
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -59,16 +60,20 @@ class LoopMessageApiClient:
     ) -> None:
         if not isinstance(organization_api_key, str) or not organization_api_key:
             raise ValueError("LoopMessage organization API key is required")
-        if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
-            raise ValueError("LoopMessage timeout must be positive")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or not 0 < timeout_seconds <= 60.0
+        ):
+            raise ValueError("LoopMessage timeout must be finite and between 0 and 60 seconds")
         self.organization_api_key = organization_api_key
         self.api_base_url = _validated_api_base_url(api_base_url or DEFAULT_API_BASE_URL)
         self.timeout_seconds = float(timeout_seconds)
         self._request = request or httpx.request
 
-    def send_message(self, request: SendMessageRequest | Dict[str, Any]) -> SendResult:
-        payload = request.to_payload() if isinstance(request, SendMessageRequest) else request
-        return self._accepted_send(payload)
+    def send_message(self, request: SendMessageRequest) -> SendResult:
+        return self._accepted_send(request.to_payload())
 
     def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
         return self._accepted_send(request.to_payload())
@@ -148,7 +153,10 @@ class LoopMessageApiClient:
     def get_message_status(self, provider_message_id: str) -> Optional[MessageStatus]:
         if not isinstance(provider_message_id, str) or not provider_message_id:
             raise ValueError("LoopMessage message id is required")
-        response = self._read_call("GET", "/v1/message/status/{0}/".format(provider_message_id))
+        requested_id = require_identifier(provider_message_id, "message_id")
+        response = self._read_call(
+            "GET", "/v1/message/status/{0}/".format(quote(requested_id, safe="")),
+        )
         if response.status_code == 404:
             return None
         body = _required_json(response)
@@ -160,10 +168,17 @@ class LoopMessageApiClient:
         if not isinstance(value, str) or value.lower() not in {
             "processing", "failed", "delivered", "unknown",
         }:
-            raise RuntimeError("LoopMessage returned an invalid message status")
+            raise ProviderUnavailableError("LoopMessage status was unavailable")
         returned_id = body.get("message_id")
+        if returned_id is None:
+            returned_id = requested_id
+        else:
+            try:
+                returned_id = require_identifier(returned_id, "message_id")
+            except ValueError as error:
+                raise ProviderUnavailableError("LoopMessage status was unavailable") from error
         return MessageStatus(
-            returned_id if isinstance(returned_id, str) and returned_id else provider_message_id,
+            returned_id,
             value.lower(),
             _error_code(body),
         )

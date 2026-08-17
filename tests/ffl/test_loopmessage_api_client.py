@@ -1,12 +1,13 @@
 import httpx
 import pytest
 
-from ffl.communications.loopmessage_client import LoopMessageApiClient
+from ffl.communications.loopmessage_client import LoopMessageApiClient, ProviderUnavailableError
 from ffl.communications.ports import ProviderAmbiguousError, ProviderRejectedError
 from ffl.communications.loopmessage_contract import (
     AudienceStatus,
     PresenceRequest,
     ReactionRequest,
+    SendMessageRequest,
     SenderDetails,
     VoiceMessageRequest,
 )
@@ -28,13 +29,10 @@ def test_client_sends_the_exact_conversation_api_request_and_records_acceptance(
         return _response(200, {"success": True, "message_id": "provider-message-1"})
 
     client = LoopMessageApiClient("organization-key", request=request)
-    result = client.send_message({
-        "contact": "+15550000001",
-        "text": "Farm update",
-        "sender": "sender-id",
-        "channel": "whatsapp",
-        "passthrough": "ffl:interaction-token",
-    })
+    result = client.send_message(SendMessageRequest(
+        contact="+15550000001", text="Farm update", sender="sender-id",
+        passthrough="ffl:interaction-token",
+    ))
 
     assert result.provider_message_id == "provider-message-1"
     assert result.status == "accepted"
@@ -55,7 +53,7 @@ def test_client_uses_current_code_field_for_definite_rejection():
     )
 
     with pytest.raises(ProviderRejectedError) as rejected:
-        client.send_message({"contact": "+15550000001", "text": "test"})
+        client.send_message(SendMessageRequest("+15550000001", "sender", text="test"))
 
     assert rejected.value.error_code == 321
 
@@ -121,7 +119,7 @@ def test_client_keeps_uncertain_send_outcomes_ambiguous(status, body):
     )
 
     with pytest.raises(ProviderAmbiguousError):
-        client.send_message({"contact": "+15550000001", "text": "test"})
+        client.send_message(SendMessageRequest("+15550000001", "sender", text="test"))
 
 
 def test_client_reads_documented_status_without_exposing_provider_prose():
@@ -161,3 +159,27 @@ def test_client_reads_documented_status_without_exposing_provider_prose():
 def test_client_rejects_non_origin_api_base_urls(base_url):
     with pytest.raises(ValueError, match="HTTPS origin"):
         LoopMessageApiClient("organization-key", base_url)
+
+
+@pytest.mark.parametrize("timeout", [True, False, float("nan"), float("inf"), 60.001, 0, -1])
+def test_client_rejects_invalid_timeout_values(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        LoopMessageApiClient("organization-key", timeout_seconds=timeout)
+
+
+def test_client_bounds_and_encodes_status_id_and_validates_provider_id():
+    observed = {}
+
+    def request(method, url, **kwargs):
+        observed.update(method=method, url=url)
+        return _response(200, {"status": "delivered", "message_id": "provider-status-1"})
+
+    status = LoopMessageApiClient("organization-key", request=request).get_message_status("id/with?delimiters")
+    assert status.provider_message_id == "provider-status-1"
+    assert observed["url"].endswith("/v1/message/status/id%2Fwith%3Fdelimiters/")
+
+    client = LoopMessageApiClient(
+        "organization-key", request=lambda *args, **kwargs: _response(200, {"status": "delivered", "message_id": "bad\u0000id"}),
+    )
+    with pytest.raises(ProviderUnavailableError, match="unavailable"):
+        client.get_message_status("message-1")
