@@ -2,8 +2,8 @@
 
 `ffl.communications.readiness` is a pure, manager-safe configuration report
 for the FFL LoopMessage lane. It does not read an environment, call a provider,
-or inspect/send any message. Its response has only booleans, a bounded ingress
-mode, stable gap codes, and the provider name; it never includes credentials, sender/contact addresses,
+or inspect/send any message. Its response has only booleans, stable gap codes,
+and the provider name; it never includes credentials, sender/contact addresses,
 receipt data, provider message IDs, media URLs, or message content.
 
 This is a close-the-loop dispatch, evidence, and ownership readiness check. It
@@ -15,8 +15,7 @@ The report is fail-closed. Real inbound remains ineligible until every check
 is true:
 
 - organization API access is configured;
-- direct dashboard webhook authorization is configured (the signed Hermes lane
-  is reported only as legacy rollback compatibility);
+- direct dashboard webhook authorization is configured;
 - the private receipt key is configured;
 - the 32+ byte context-token key is configured;
 - the dedicated FFL sender is configured;
@@ -46,9 +45,7 @@ It:
 
 It must not return a raw provider object or read/send/update provider state.
 The LoopMessage dashboard authorization terminates only at the private Fortune
-provider webhook and is not manager authentication. A separately signed legacy
-forwarding route remains dormant for rollback; it is not part of the normal
-direct deployment.
+provider webhook and is not manager authentication.
 
 For the private deployment and WhatsApp sender-proof procedure, use the
 canonical [direct takeover guide](LOOPMESSAGE-DIRECT-TAKEOVER.md) and

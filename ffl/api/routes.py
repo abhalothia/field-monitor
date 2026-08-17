@@ -10,7 +10,6 @@ from ffl.persistence import repository
 from ffl.communications import persistence as communications_persistence
 from ffl.communications import service as communications_service
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
-from ffl.communications.forwarding import verify_forwarded_webhook
 from ffl.communications.loopmessage_ingress import decode_loopmessage_webhook
 from ffl.communications.auth import active_portal_principal, require_manager
 from ffl.communications.campaigns import (
@@ -131,10 +130,6 @@ def _communications_readiness(request: Request) -> dict:
             and len(request.app.state.communication_context_token_key.encode("utf-8")) >= 32
         ),
         private_worker_attested=bool(request.app.state.private_communications_worker_attested),
-        trusted_forward_authorization_configured=(
-            isinstance(request.app.state.hermes_loopmessage_forward_secret, str)
-            and len(request.app.state.hermes_loopmessage_forward_secret) >= 32
-        ),
     )
     return whatsapp_readiness(config)
 
@@ -548,30 +543,6 @@ async def loopmessage_webhook(request: Request) -> dict:
         event, created = communications_service.receive_webhook(_connection(request), provider, payload, request.app.state.communication_receipt_key)
     except ValueError as error:
         communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body if "raw_body" in locals() else b"")
-        return {"status": "quarantined"}
-    return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
-
-
-@router.post("/communications/loopmessage/forwarded")
-async def forwarded_loopmessage_webhook(request: Request) -> dict:
-    """Receive an unchanged LoopMessage body authenticated by Hermes."""
-    raw_body = await request.body()
-    if not verify_forwarded_webhook(
-        request.app.state.hermes_loopmessage_forward_secret,
-        request.headers.get("x-ffl-forwarded-at"),
-        request.headers.get("x-ffl-forward-signature"),
-        raw_body,
-    ):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid Hermes webhook forwarding authorization")
-    provider = _communication_provider(request)
-    try:
-        payload = decode_loopmessage_webhook(raw_body)
-        event, created = communications_service.receive_webhook(
-            _connection(request), provider, payload,
-            request.app.state.communication_receipt_key, trusted_forward=True,
-        )
-    except ValueError as error:
-        communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body)
         return {"status": "quarantined"}
     return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
 

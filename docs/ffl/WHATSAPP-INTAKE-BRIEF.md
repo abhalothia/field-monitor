@@ -16,8 +16,8 @@ WhatsApp is an assistive operating channel. It is not the FFL system of record:
 The pilot uses a dedicated WhatsApp-capable LoopMessage sender whose webhook
 calls Fortune's private FFL ingress directly. Fortune authenticates the
 provider, seals and deduplicates every event, resolves its own RBAC/context,
-retains evidence, and owns replies/status checks. Hermes and Butler are not in
-the path. Unknown contacts enter identity review and receive no authority.
+retains evidence, and owns replies/status checks. Unknown contacts enter
+identity review and receive no authority.
 
 ## First four asks
 

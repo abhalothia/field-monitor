@@ -1,4 +1,4 @@
-"""Bounded decoding for direct and legacy-forwarded LoopMessage webhooks."""
+"""Bounded decoding for direct LoopMessage webhooks."""
 
 from __future__ import annotations
 

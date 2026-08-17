@@ -113,7 +113,7 @@ def test_dispatch_uses_approved_template_and_records_provider_message_id(dispatc
     assert dispatch_context.run.context_token not in json.dumps(dict(outbox), sort_keys=True)
 
 
-def test_hermes_forwarded_inbound_does_not_require_duplicate_direct_webhook_auth_for_outbound(dispatch_context):
+def test_outbound_transport_does_not_repeat_inbound_webhook_auth(dispatch_context):
     provider = FakeLoopMessageProvider(webhook_authorization="")
     assert provider.whatsapp_transport_enabled is True
     assert provider.whatsapp_capability_enabled is False

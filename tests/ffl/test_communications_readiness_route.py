@@ -33,7 +33,6 @@ def test_readiness_route_is_manager_only_and_never_leaks_runtime_values(tmp_path
         assert ready.status_code == 200
         report = ready.json()
         assert report["status"] == "inbound_ready"
-        assert report["ingress_mode"] == "direct_provider"
         assert report["live_inbound_eligible"] is True
         assert report["live_outbound_eligible"] is False
         assert report["gaps"] == ["whatsapp_template_send_not_implemented"]
@@ -59,26 +58,3 @@ def test_default_readiness_route_fails_closed(tmp_path):
         assert report["live_inbound_eligible"] is False
         assert report["live_outbound_eligible"] is False
         assert "private_worker_not_attested" in report["gaps"]
-
-
-def test_readiness_accepts_the_independently_signed_hermes_forward_lane(tmp_path):
-    provider = _complete_provider()
-    provider.webhook_authorization = None
-    app = create_app(
-        str(tmp_path / "readiness-forward.db"), communication_provider=provider,
-        manager_api_token="manager-secret", communication_receipt_key="private-receipt-secret",
-        private_communications_worker_attested=True,
-        hermes_loopmessage_forward_secret="field-monitor-forward-secret-value",
-    )
-    with TestClient(app) as client:
-        seed = seed_pilot(app.state.conn)
-        app.state.manager_person_id = seed["manager_id"]
-
-        report = client.get(
-            "/api/v1/communications/readiness",
-            headers={"X-FFL-Manager-Token": "manager-secret"},
-        ).json()
-
-        assert report["status"] == "inbound_ready"
-        assert report["ingress_mode"] == "legacy_hermes_forward"
-        assert report["checks"]["webhook_authorization_configured"] is True

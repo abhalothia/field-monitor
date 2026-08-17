@@ -174,7 +174,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.conn.close()
 
 
-def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, hermes_loopmessage_forward_secret: Optional[str] = None) -> FastAPI:
+def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="FFL Operating Kernel", lifespan=_lifespan)
     app.state.database_path = database_path or FFL_DATABASE_PATH
     app.state.database_target = database_target(sqlite_path=app.state.database_path)
@@ -216,11 +216,6 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         if communication_context_token_key is not None
         else os.environ.get("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
     )
-    app.state.hermes_loopmessage_forward_secret = (
-        hermes_loopmessage_forward_secret
-        if hermes_loopmessage_forward_secret is not None
-        else os.environ.get("FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET")
-    )
     # A browser, webhook, or Vercel preview can never attest a private recovery
     # worker.  Production composition may set this trusted fact only on the
     # dedicated private worker-hosted deployment after the runbook is complete.
@@ -249,7 +244,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     app.state.evidence_store = evidence_store if evidence_store is not None else evidence_store_from_environment()
     # This is a separate server-only identity authority for native field
     # capture passes.  It is never a browser-managed person id and is not a
-    # LoopMessage/Hermes credential or fallback.
+    # messaging credential or fallback.
     app.state.field_capture_signing_key = (
         field_capture_signing_key
         if field_capture_signing_key is not None

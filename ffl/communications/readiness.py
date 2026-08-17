@@ -26,7 +26,6 @@ class WhatsAppReadinessConfig:
     """
 
     provider: str
-    ingress_mode: str
     api_configured: bool
     webhook_authorization_configured: bool
     receipt_key_configured: bool
@@ -46,7 +45,6 @@ class WhatsAppReadinessConfig:
         receipt_key_configured: bool,
         context_token_key_configured: bool,
         private_worker_attested: bool,
-        trusted_forward_authorization_configured: bool = False,
     ) -> "WhatsAppReadinessConfig":
         """Derive only booleans from a configured LoopMessage adapter.
 
@@ -57,17 +55,9 @@ class WhatsAppReadinessConfig:
 
         return cls(
             provider=str(getattr(provider, "name", "loopmessage")),
-            ingress_mode=(
-                "direct_provider"
-                if _is_configured(getattr(provider, "webhook_authorization", None))
-                else "legacy_hermes_forward"
-                if trusted_forward_authorization_configured
-                else "disabled"
-            ),
             api_configured=_is_configured(getattr(provider, "organization_api_key", None)),
-            webhook_authorization_configured=(
-                _is_configured(getattr(provider, "webhook_authorization", None))
-                or bool(trusted_forward_authorization_configured)
+            webhook_authorization_configured=_is_configured(
+                getattr(provider, "webhook_authorization", None)
             ),
             receipt_key_configured=bool(receipt_key_configured),
             context_token_key_configured=bool(context_token_key_configured),
@@ -115,9 +105,6 @@ def whatsapp_readiness(config: WhatsAppReadinessConfig) -> Dict[str, Any]:
     return {
         "provider": config.provider,
         "transport": "whatsapp_only",
-        "ingress_mode": config.ingress_mode,
-        "direct_provider_ingress": config.ingress_mode == "direct_provider",
-        "legacy_forwarding_ingress": config.ingress_mode == "legacy_hermes_forward",
         "status": "ready" if outbound_eligible else (
             "inbound_ready" if inbound_eligible else "blocked"
         ),

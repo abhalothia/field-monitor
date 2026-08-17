@@ -28,9 +28,6 @@ def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_atte
     assert report == {
         "provider": "loopmessage",
         "transport": "whatsapp_only",
-        "ingress_mode": "direct_provider",
-        "direct_provider_ingress": True,
-        "legacy_forwarding_ingress": False,
         "status": "inbound_ready",
         "live_inbound_eligible": True,
         "live_outbound_eligible": False,
@@ -97,24 +94,4 @@ def test_nonempty_proof_is_not_treated_as_a_validated_whatsapp_capability():
     assert report["checks"]["whatsapp_capability_proof_verified"] is False
     assert report["gaps"] == ["whatsapp_sandbox_proof_not_verified"]
     assert report["live_inbound_eligible"] is False
-    assert report["live_outbound_eligible"] is False
-
-
-def test_hermes_forward_authorization_can_replace_direct_provider_webhook_authorization():
-    config = WhatsAppReadinessConfig.from_loopmessage_provider(
-        _provider(webhook_authorization=""),
-        receipt_key_configured=True,
-        context_token_key_configured=True,
-        private_worker_attested=True,
-        trusted_forward_authorization_configured=True,
-    )
-
-    report = whatsapp_readiness(config)
-
-    assert report["checks"]["webhook_authorization_configured"] is True
-    assert report["status"] == "inbound_ready"
-    assert report["ingress_mode"] == "legacy_hermes_forward"
-    assert report["direct_provider_ingress"] is False
-    assert report["legacy_forwarding_ingress"] is True
-    assert report["live_inbound_eligible"] is True
     assert report["live_outbound_eligible"] is False

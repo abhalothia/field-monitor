@@ -154,7 +154,6 @@ def send_work_prompt(
 
 def receive_webhook(
     conn: sqlite3.Connection, provider: CommunicationsProvider, payload: Dict[str, Any], receipt_key: str,
-    *, trusted_forward: bool = False,
 ) -> Tuple[Dict[str, Any], bool]:
     if not receipt_key:
         raise ValueError("communications receipt key is not configured")
@@ -163,11 +162,7 @@ def receive_webhook(
     # present, no inbound payload is eligible to enter the FFL workflow.  If
     # the provider does supply a channel, normalize_webhook also requires it
     # to be exactly whatsapp.
-    direct_capability = bool(getattr(provider, "whatsapp_capability_enabled", False))
-    forwarded_capability = bool(
-        trusted_forward and getattr(provider, "whatsapp_transport_enabled", False)
-    )
-    if not direct_capability and not forwarded_capability:
+    if not getattr(provider, "whatsapp_capability_enabled", False):
         raise ValueError("validated WhatsApp capability gate is required for inbound delivery")
     event = provider.normalize_webhook(payload)
     ciphertext = private.seal(
@@ -292,10 +287,9 @@ def process_pending_communication_media(
     fetch never leaks the URL and cannot make a candidate publishable; transient
     failures remain eligible for the next worker run.
     """
-    # Hermes may be the authenticated ingress while FFL owns only the
-    # separately signed forwarded receipt.  Requiring a second direct webhook
-    # authorization here would strand valid forwarded image/voice evidence in
-    # ``unavailable`` forever, despite the transport itself being proven.
+    # The worker handles only receipts already authenticated and sealed by the
+    # direct ingress. It needs transport capability for attachment downloads,
+    # but does not repeat HTTP webhook authentication.
     if not getattr(provider, "whatsapp_transport_enabled", False):
         return {"retained": 0, "retryable": 0, "failed": 0}
     retained = 0

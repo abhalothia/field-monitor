@@ -14,8 +14,6 @@ The first pilot uses a dedicated WhatsApp-capable LoopMessage sender whose
 authenticated webhook points directly to Fortune's private FFL ingress.
 Fortune owns provider authentication, receipt durability, identity/RBAC
 resolution, evidence retention, outbound requests, and delivery reconciliation.
-Hermes and Butler are not dependencies. The old signed forwarding route remains
-dormant rollback compatibility only.
 
 ## Transport decision — 17 August 2026
 
@@ -203,7 +201,7 @@ The original provider event remains attributable and append-only. Corrections ar
 5. Start with one OTP-activated admin and a separately verified communications
    endpoint; keep campaigns and outbound disabled.
 6. Run direct inbound-only canaries. Confirm unknown contacts enter identity
-   review, known contacts resolve correctly, and Butler receives no event.
+   review and known contacts resolve correctly.
 7. Apply migrations `0032_agro_communication_workflow_followups.sql` and
    `0033_agro_daily_farm_reflections.sql`; enable one approved weekly template
    and one approved daily-reflection template through the manager-only APIs.
@@ -212,13 +210,13 @@ The original provider event remains attributable and append-only. Corrections ar
    scoring, opt-out, duplicate, and review-queue truth every day.
 9. Enroll additional reviewed endpoints only after zero cross-scope disclosures,
    duplicate sends, or ambiguous automatic writes.
-10. Remove the dormant legacy forwarding route only after the direct rail is
-    live-proven and no old `ffl:` callback can still arrive through it.
+10. Retire the old provider webhook configuration after the direct rail is
+    live-proven and the rollback window closes.
 
 ## Non-goals
 
 - A general-purpose AI agent, unbounded WhatsApp chat, group ingestion, contact synchronization, or marketing automation.
 - Autonomous agronomic advice, pesticide/irrigation instruction, trial assignment, decision approval, or record publication through a message.
-- Use of the Hermes/Butler brain, principal store, memory, conversations, tools,
-  transport, or personal-assistant authorization for FFL work.
+- Delegating Fortune identity, authorization, memory, or farm truth to an
+  external assistant.
 - Treating message delivery/read status as consent, attendance, work completion, or agronomic evidence.

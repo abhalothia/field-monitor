@@ -60,7 +60,7 @@ https://<private-ffl-host>/api/v1/communications/loopmessage/webhook
 
 Configure that exact HTTPS URL and the dedicated authorization value in the
 LoopMessage dashboard for every available message event. LoopMessage calls
-Fortune directly; Hermes and Butler are not part of this path. The endpoint
+Fortune directly. The endpoint
 accepts all direct contacts on the exact configured Fortune WhatsApp sender,
 then resolves each contact against Fortune's separately verified endpoint and
 RBAC records. There is no contact allowlist in the transport edge: an unknown
@@ -71,10 +71,6 @@ location in `deploy/hetzner/ffl-loopmessage-nginx.conf.example`. The ingress
 binds only to localhost; Nginx terminates public TLS and exposes only the
 webhook route. Do not use Vercel or another serverless runtime for the live
 receipt/worker pair.
-
-The legacy signed `/forwarded` endpoint remains dormant rollback compatibility
-only. Do not configure `FFL_HERMES_LOOPMESSAGE_FORWARD_SECRET` during normal
-direct operation and do not run both ingress paths at once.
 
 Before setting these variables for a live account, a named FFL operator must
 record an account-level sandbox proof that the configured sender accepts

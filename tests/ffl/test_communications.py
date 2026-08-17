@@ -19,7 +19,6 @@ from ffl.communications.service import (
     process_pending_communication_media, process_pending_communications,
     reconcile_outbound_messages, retain_inbound_attachment, send_work_prompt,
 )
-from ffl.communications.forwarding import forwarded_webhook_signature
 from ffl.communications.worker import run_once
 from ffl.persistence.schema import create_schema
 from ffl.persistence import repository
@@ -548,42 +547,6 @@ def test_private_worker_processes_receipts_and_retains_media_with_count_only_ale
         assert attachment["status"] == "retained"
         assert conn.execute("SELECT count(*) FROM communication_evidence_links").fetchone()[0] == 1
         assert repository.get_work_item(conn, work.id).status == "planned"
-
-
-def test_hermes_forwarded_media_retains_without_a_duplicate_provider_webhook_secret(tmp_path, monkeypatch):
-    for client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
-        source_url = "https://evidence.example.invalid/forwarded-voice.ogg"
-        provider.webhook_authorization = None
-        provider.attachments[source_url] = AttachmentContent(b"forwarded voice", "audio/ogg")
-        forward_secret = "forwarded-media-secret-at-least-thirty-two-characters"
-        forwarded_at = "1786410000"
-        client.app.state.hermes_loopmessage_forward_secret = forward_secret
-        monkeypatch.setattr("ffl.communications.forwarding.time.time", lambda: float(forwarded_at))
-        raw_body = json.dumps({
-            "event": "message_inbound", "channel": "whatsapp", "contact": "+15550000001",
-            "sender": "fake-whatsapp-sender", "text": "voice update", "message_type": "audio",
-            "attachments": [source_url], "message_id": "forwarded-media-message",
-            "webhook_id": "forwarded-media-webhook",
-        }, separators=(",", ":")).encode("utf-8")
-
-        accepted = client.post(
-            "/api/v1/communications/loopmessage/forwarded", content=raw_body,
-            headers={
-                "Content-Type": "application/json", "X-FFL-Forwarded-At": forwarded_at,
-                "X-FFL-Forward-Signature": forwarded_webhook_signature(
-                    forward_secret, forwarded_at, raw_body,
-                ),
-            },
-        )
-
-        assert accepted.status_code == 200
-        assert provider.whatsapp_capability_enabled is False
-        assert provider.whatsapp_transport_enabled is True
-        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
-        assert process_pending_communication_media(conn, provider, "test-receipt-key") == {
-            "retained": 1, "retryable": 0, "failed": 0,
-        }
-        assert conn.execute("SELECT status FROM communication_attachments").fetchone()[0] == "retained"
 
 
 def test_private_worker_requires_context_token_key_before_scheduling(ffl_db, monkeypatch):

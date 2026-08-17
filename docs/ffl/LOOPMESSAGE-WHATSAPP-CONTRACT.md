@@ -6,8 +6,7 @@ Fortune's direct LoopMessage transport is implemented dark as of 17 August
 2026. LoopMessage can call Fortune's private webhook directly; Fortune verifies
 the dashboard Authorization value, exact WhatsApp sender/channel/direct-message
 shape, seals the receipt, and deduplicates by `webhook_id`. The private worker
-then resolves Fortune identity/RBAC/context and retains media. Hermes and
-Butler are not in the active path.
+then resolves Fortune identity/RBAC/context and retains media.
 
 This repository does not contain credentials for a named non-production
 LoopMessage sandbox account or an authorized test contact. No message was sent
