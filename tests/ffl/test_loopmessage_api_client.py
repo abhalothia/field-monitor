@@ -91,6 +91,21 @@ def test_client_normalizes_audience_and_sender_enums_and_handles_missing_records
     assert client.get_message_status("missing") is None
 
 
+def test_client_generates_opt_in_url_with_exact_post_wire_contract():
+    observed = {}
+
+    def request(method, url, **kwargs):
+        observed.update(method=method, url=url, kwargs=kwargs)
+        return _response(200, {"url": "https://optin.example/form"})
+
+    result = LoopMessageApiClient("organization-key", request=request).generate_opt_in_url("opaque-parameter")
+
+    assert result.url == "https://optin.example/form"
+    assert (observed["method"], observed["url"]) == ("POST", "https://a.loopmessage.com/api/v1/opt-in/generate-url/")
+    assert observed["kwargs"]["json"] == {"parameter": "opaque-parameter"}
+    assert "params" not in observed["kwargs"]
+
+
 @pytest.mark.parametrize(
     "status,body",
     [

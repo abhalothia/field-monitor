@@ -104,7 +104,7 @@ class LoopMessageApiClient:
         if not isinstance(parameter, str) or not parameter or len(parameter) > 1000:
             raise ValueError("LoopMessage opt-in parameter is required")
         response = self._read_call(
-            "GET", "/api/v1/audience/opt-in-url/", params={"parameter": parameter},
+            "POST", "/api/v1/opt-in/generate-url/", json={"parameter": parameter},
         )
         body = _required_json(response)
         url = body.get("url") or body.get("opt_in_url")
