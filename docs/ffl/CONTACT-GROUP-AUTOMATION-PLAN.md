@@ -228,7 +228,8 @@ retains all three group reasons for admin explanation.
 
 ## Launch blockers
 
-- A phone number cannot create identity or group membership.
+- A reviewed provider/phone mapping resolves exactly one canonical person;
+  an unknown phone cannot create a person, role, or group membership.
 - Group membership cannot grant portal authority.
 - A farmer sees only their own farm/allocation prompt.
 - A field worker sees only assigned operating context.

@@ -1,4 +1,4 @@
-"""Portal-scoped, non-inferential communications identity resolution."""
+"""Fast phone-to-person resolution with canonical RBAC and scope checks."""
 
 from __future__ import annotations
 
@@ -51,12 +51,12 @@ def resolve_communication_endpoint(
     allocation_id: Optional[str] = None,
     received_at: Optional[Union[datetime, str]] = None,
 ) -> CommunicationResolution:
-    """Resolve one reviewed endpoint inside one explicitly supplied portal.
+    """Resolve a verified provider phone directly to its canonical person.
 
-    Provider contact data is used only to locate the endpoint record.  Person,
-    tenant, role, and operating scope all come from canonical profile,
-    membership, and relationship records; no source-contact or name matching
-    is performed.
+    The normalized provider/phone pair is the fast identity lookup key. The
+    reviewed endpoint binding supplies ``person_id``; that person's current
+    portal membership and operating relationships supply role and scope. An
+    unknown phone never creates a person, and no contact-name guessing occurs.
     """
     normalized_provider = _identifier(provider)
     normalized_address = _address(address)
@@ -67,10 +67,25 @@ def resolve_communication_endpoint(
 
     try:
         endpoint = conn.execute(
-            """SELECT id, person_id, locale, status
-               FROM communication_endpoints
-               WHERE provider = ? AND address = ?""",
-            (normalized_provider, normalized_address),
+            """SELECT endpoint.id, endpoint.person_id, endpoint.locale,
+                      endpoint.status, verification.id AS verification_id,
+                      profile.status AS profile_status,
+                      profile.locale AS profile_locale,
+                      portal.status AS portal_status,
+                      membership.portal_role, membership.membership_status
+               FROM communication_endpoints endpoint
+               LEFT JOIN communication_profiles profile
+                 ON profile.portal_id = ? AND profile.person_id = endpoint.person_id
+               LEFT JOIN communication_endpoint_verifications verification
+                 ON verification.endpoint_id = endpoint.id
+                AND verification.profile_id = profile.id
+                AND verification.status = 'active'
+               LEFT JOIN customer_portals portal ON portal.id = profile.portal_id
+               LEFT JOIN portal_memberships membership
+                 ON membership.portal_id = profile.portal_id
+                AND membership.person_id = profile.person_id
+               WHERE endpoint.provider = ? AND endpoint.address = ?""",
+            (normalized_portal_id, normalized_provider, normalized_address),
         ).fetchone()
     except Exception:
         return _resolution("unknown")
@@ -85,31 +100,11 @@ def resolve_communication_endpoint(
     }
     if received_at is not None and event_date is None:
         return _resolution("known_ineligible", **base)
-    try:
-        verified = conn.execute(
-            """SELECT profile.id AS profile_id, profile.person_id, profile.status AS profile_status,
-                      profile.locale, portal.status AS portal_status,
-                      membership.portal_role, membership.membership_status
-               FROM communication_endpoint_verifications verification
-               JOIN communication_profiles profile ON profile.id = verification.profile_id
-               JOIN customer_portals portal ON portal.id = profile.portal_id
-               LEFT JOIN portal_memberships membership
-                 ON membership.portal_id = profile.portal_id
-                AND membership.person_id = profile.person_id
-               WHERE verification.endpoint_id = ?
-                 AND verification.status = 'active'
-                 AND profile.portal_id = ?
-                 AND profile.person_id = ?
-               LIMIT 2""",
-            (endpoint["id"], normalized_portal_id, endpoint["person_id"]),
-        ).fetchall()
-    except Exception:
-        return _resolution("known_unverified", **base)
-    if len(verified) != 1:
+    if endpoint["verification_id"] is None:
         return _resolution("known_unverified", **base)
 
-    authority = verified[0]
-    base["locale"] = authority["locale"]
+    authority = endpoint
+    base["locale"] = authority["profile_locale"]
     if (
         endpoint["status"] != "active"
         or authority["portal_status"] != "active"

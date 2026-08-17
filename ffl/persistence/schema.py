@@ -944,9 +944,9 @@ def create_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_operating_agent_run_recipients_person
             ON operating_agent_run_recipients (person_id, status, run_id);
 
-        -- Private communications authority is anchored to an explicit portal
-        -- membership and canonical person. Provider addresses never establish
-        -- person, role, tenant, or operating scope authority.
+        -- A unique verified provider/phone endpoint is the fast lookup to one
+        -- canonical person. Current portal membership and relationships then
+        -- determine role and operating scope; an unknown phone creates none.
         CREATE TABLE IF NOT EXISTS communication_profiles (
             id TEXT PRIMARY KEY,
             portal_id TEXT NOT NULL REFERENCES customer_portals(id),
