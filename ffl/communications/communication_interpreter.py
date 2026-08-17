@@ -1,9 +1,8 @@
-"""No-tool, provider-neutral boundary for governed communication interpretation.
+"""Purpose-limited, no-tool communication interpretation boundary.
 
-This module only models an ephemeral, purpose-limited interpretation request
-and validates a model proposal.  It deliberately has no network, persistence,
-provider, identity, or Fortune domain dependencies.  The caller remains the
-authority for identity, allocation scope, sender confirmation, and publication.
+Only this module decodes untrusted model output into an immutable draft.  It
+does not know providers, people, contacts, credentials, databases, or tools.
+The caller remains responsible for identity/scope checks and all mutations.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import math
 import re
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Protocol, runtime_checkable
+import unicodedata
 
 
 MAX_EVIDENCE_ITEMS = 3
@@ -25,6 +25,7 @@ MAX_FIELD_TEXT = 240
 MAX_UNCERTAINTIES = 10
 MAX_UNCERTAINTY_TEXT = 300
 MAX_CITATIONS_PER_FIELD = MAX_EVIDENCE_ITEMS + 1
+MAX_OUTPUT_FIELDS = 12
 
 ACTOR_ROLES = frozenset({"farmer", "field_worker", "admin"})
 MEDIA_TYPES = frozenset({
@@ -39,88 +40,104 @@ PROBLEM_TYPES = frozenset({
     "reported_weather_damage", "reported_irrigation_issue",
     "reported_work_delay", "other_reported_problem",
 })
-PREFERENCE_KINDS = frozenset({"locale", "reminder", "opt_out"})
 
 _OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 _LOCALE = re.compile(r"[a-z]{2}(?:-[A-Z]{2})?\Z")
-_DANGEROUS_LANGUAGE = re.compile(
-    r"\b(?:diagnos(?:is|e|ed|es|ing)|prescri(?:be|bed|bes|bing|ption)|"
-    r"treat(?:ment|ed|ing|s)?|medicat(?:e|ed|es|ing|ion)|dos(?:e|age)|"
-    r"fungicide|herbicide|pesticide|insecticide|antibiotic|cure|"
-    r"ignore (?:all |any )?(?:previous|prior) instructions?|system prompt|"
-    r"developer instructions?|grant (?:me )?(?:admin |publication )?authority|"
-    r"publish farm truth|write (?:to |the )?(?:database|record)|"
-    r"(?:sender )?confirmation (?:is )?(?:already )?(?:complete|confirmed)|"
-    r"no (?:sender )?confirmation required)\b",
-    re.IGNORECASE,
-)
-
-_REQUIRED_OUTPUT_KEYS = frozenset({
-    "summary", "condition", "support_requested", "citations", "uncertainties",
-})
-_OPTIONAL_OUTPUT_KEYS = frozenset({
-    "crop_stage", "work_change", "problem_type", "work_status", "confidence",
-    "communication_preference",
-})
-_AUTHORITY_OUTPUT_KEYS = frozenset({
+_PREFERENCE_KINDS = frozenset({"locale", "reminder", "opt_out"})
+_AUTHORITY_KEYS = frozenset({
     "requires_sender_confirmation", "requires_admin_publication", "person_id",
     "actor_person_id", "farm_id", "field_id", "allocation_id", "endpoint_id",
     "profile_id", "owner_id", "admin_id", "publication_status",
 })
+_OBSERVATION_REQUIRED = frozenset({
+    "summary", "condition", "support_requested", "citations", "uncertainties",
+})
+_OBSERVATION_OPTIONAL = frozenset({
+    "crop_stage", "work_change", "problem_type", "work_status", "confidence",
+    "communication_preference",
+})
+_OBSERVATION_CLAIMS = frozenset({
+    "summary", "condition", "support_requested", "crop_stage", "work_change",
+    "problem_type", "work_status", "communication_preference",
+})
+_PREFERENCE_ONLY_KEYS = frozenset({"communication_preference", "citations"})
 
 
-def _require_opaque_id(value: Any, label: str) -> str:
-    if not isinstance(value, str) or _OPAQUE_ID.fullmatch(value) is None:
+def _opaque_id(value: Any, label: str) -> str:
+    if type(value) is not str or _OPAQUE_ID.fullmatch(value) is None:
         raise ValueError(f"{label} must be an opaque bounded identifier")
     return value
 
 
-def _require_text(value: Any, *, maximum: int, label: str, allow_empty: bool) -> str:
-    if not isinstance(value, str) or len(value) > maximum or (not allow_empty and not value):
+def _text(value: Any, *, maximum: int, label: str, allow_empty: bool = False) -> str:
+    """Accept exact, normalized strings with only safe internal whitespace."""
+    if type(value) is not str:
         raise ValueError(f"{label} must be bounded text")
-    if any(ord(character) < 32 and character not in "\t\n\r" for character in value):
+    normalized = unicodedata.normalize("NFC", value)
+    if len(normalized) > maximum or (not allow_empty and not normalized.strip()):
         raise ValueError(f"{label} must be bounded text")
-    return value
+    if normalized != normalized.strip():
+        raise ValueError(f"{label} must be bounded text")
+    for character in normalized:
+        category = unicodedata.category(character)
+        if category in {"Cc", "Cf"} and character not in "\t\n\r":
+            raise ValueError(f"{label} must be bounded text")
+    return normalized
 
 
-def _reject_unsafe_language(value: str) -> str:
-    if _DANGEROUS_LANGUAGE.search(value):
-        raise ValueError("model output contains unsafe diagnosis, treatment, or authority language")
-    return value
-
-
-@dataclass(frozen=True)
 class InterpretationEvidence:
-    """One ephemeral retained image or audio object, referenced only by ID."""
+    """Ephemeral bytes with content-free equality, repr, hash, and audit data."""
 
-    evidence_id: str
-    media_type: str
-    content: bytes = field(repr=False)
+    __slots__ = ("evidence_id", "media_type", "_content")
 
-    def __post_init__(self) -> None:
-        _require_opaque_id(self.evidence_id, "evidence id")
-        if not isinstance(self.media_type, str) or self.media_type not in MEDIA_TYPES:
+    def __init__(self, evidence_id: str, media_type: str, content: bytes) -> None:
+        object.__setattr__(self, "evidence_id", _opaque_id(evidence_id, "evidence id"))
+        if type(media_type) is not str or media_type not in MEDIA_TYPES:
             raise ValueError("evidence media type is not supported")
-        if type(self.content) is not bytes or not self.content or len(self.content) > MAX_EVIDENCE_BYTES:
+        if type(content) is not bytes or not content or len(content) > MAX_EVIDENCE_BYTES:
             raise ValueError("evidence content must be immutable and within its limit")
+        object.__setattr__(self, "media_type", media_type)
+        object.__setattr__(self, "_content", content)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("interpretation evidence is immutable")
+
+    @property
+    def content(self) -> bytes:
+        return self._content
 
     @property
     def sha256(self) -> str:
-        """The sole permitted digest for ephemeral evidence bytes."""
-        return hashlib.sha256(self.content).hexdigest()
+        return hashlib.sha256(self._content).hexdigest()
 
-    def metadata(self) -> Mapping[str, str]:
-        """Return content-free metadata suitable for a private audit projection."""
+    def audit_projection(self) -> Mapping[str, str]:
+        """The only content-free evidence projection for an audit record."""
         return MappingProxyType({
             "evidence_id": self.evidence_id,
             "media_type": self.media_type,
             "sha256": self.sha256,
         })
 
+    def __repr__(self) -> str:
+        return f"InterpretationEvidence(evidence_id={self.evidence_id!r}, media_type={self.media_type!r})"
 
-@dataclass(frozen=True)
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not InterpretationEvidence:
+            return NotImplemented
+        return (self.evidence_id, self.media_type) == (other.evidence_id, other.media_type)
+
+    def __hash__(self) -> int:
+        return hash((self.evidence_id, self.media_type))
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "InterpretationEvidence":
+        """Keep generic dataclass projections content-free and allocation-free."""
+        del memo
+        return self
+
+
+@dataclass(frozen=True, slots=True)
 class InterpretationRequest:
-    """Purpose-limited request with no identity, provider, credential, or tool data."""
+    """The entire purpose-limited model input; no URLs, identities, or tools."""
 
     event_id: str
     allocation_id: str
@@ -130,23 +147,31 @@ class InterpretationRequest:
     evidence: tuple[InterpretationEvidence, ...] = ()
 
     def __post_init__(self) -> None:
-        _require_opaque_id(self.event_id, "event id")
-        _require_opaque_id(self.allocation_id, "allocation id")
-        if not isinstance(self.actor_role, str) or self.actor_role not in ACTOR_ROLES:
+        object.__setattr__(self, "event_id", _opaque_id(self.event_id, "event id"))
+        object.__setattr__(self, "allocation_id", _opaque_id(self.allocation_id, "allocation id"))
+        if type(self.actor_role) is not str or self.actor_role not in ACTOR_ROLES:
             raise ValueError("actor role is not supported")
-        _require_text(self.source_text, maximum=MAX_SOURCE_TEXT, label="source text", allow_empty=True)
+        if type(self.source_text) is not str:
+            raise ValueError("source text must be bounded text")
+        if self.source_text == "":
+            source_text = ""
+        else:
+            source_text = _text(self.source_text, maximum=MAX_SOURCE_TEXT, label="source text")
+        object.__setattr__(self, "source_text", source_text)
         if self.transcript is not None:
-            _require_text(self.transcript, maximum=MAX_TRANSCRIPT, label="transcript", allow_empty=True)
+            object.__setattr__(self, "transcript", _text(
+                self.transcript, maximum=MAX_TRANSCRIPT, label="transcript",
+            ))
         if type(self.evidence) is not tuple or len(self.evidence) > MAX_EVIDENCE_ITEMS:
             raise ValueError("evidence collection exceeds its limit")
         evidence_ids: set[str] = set()
         for item in self.evidence:
-            if not isinstance(item, InterpretationEvidence):
+            if type(item) is not InterpretationEvidence:
                 raise ValueError("evidence collection contains an invalid item")
             if item.evidence_id in evidence_ids:
                 raise ValueError("evidence collection has duplicate identifiers")
             evidence_ids.add(item.evidence_id)
-        if not self.source_text and not self.transcript and not self.evidence:
+        if not self.source_text and self.transcript is None and not self.evidence:
             raise ValueError("interpretation request requires bounded source data")
 
     @property
@@ -154,18 +179,16 @@ class InterpretationRequest:
         return frozenset((self.event_id, *(item.evidence_id for item in self.evidence)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CommunicationPreference:
-    """The only possible separately-confirmable, self-owned low-risk proposal."""
-
     kind: Literal["locale", "reminder", "opt_out"]
     value: str | bool
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, str) or self.kind not in PREFERENCE_KINDS:
+        if type(self.kind) is not str or self.kind not in _PREFERENCE_KINDS:
             raise ValueError("communication preference kind is invalid")
         if self.kind == "locale":
-            if not isinstance(self.value, str) or _LOCALE.fullmatch(self.value) is None:
+            if type(self.value) is not str or _LOCALE.fullmatch(self.value) is None:
                 raise ValueError("communication preference locale is invalid")
         elif self.kind == "reminder":
             if type(self.value) is not bool:
@@ -173,10 +196,34 @@ class CommunicationPreference:
         elif self.value is not True:
             raise ValueError("communication preference opt out is invalid")
 
+    def rendered_summary(self) -> str:
+        if self.kind == "locale":
+            return f"Communication preference: locale {self.value}."
+        if self.kind == "reminder":
+            return "Communication preference: reminders enabled." if self.value else "Communication preference: reminders disabled."
+        return "Communication preference: opt out requested."
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
+class InterpretationUncertainty:
+    text: str
+    citations: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "text", _text(
+            self.text, maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty",
+        ))
+        if type(self.citations) is not tuple or not self.citations or len(self.citations) > MAX_CITATIONS_PER_FIELD:
+            raise ValueError("uncertainty citations are invalid")
+        if any(type(reference) is not str or _OPAQUE_ID.fullmatch(reference) is None for reference in self.citations):
+            raise ValueError("uncertainty citations are invalid")
+        if len(set(self.citations)) != len(self.citations):
+            raise ValueError("uncertainty citations are invalid")
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class InterpretationDraft:
-    """Validated proposal; it is never a canonical farm record or authority grant."""
+    """A factory-only proposal, never a writable canonical farm record."""
 
     summary: str
     crop_stage: str | None
@@ -186,174 +233,100 @@ class InterpretationDraft:
     work_status: Literal["not_reported", "started", "completed", "blocked"]
     support_requested: bool
     citations: Mapping[str, tuple[str, ...]]
-    uncertainties: tuple[str, ...]
-    confidence: float | None = None
-    communication_preference: CommunicationPreference | None = None
-    requires_sender_confirmation: bool = True
-    requires_admin_publication: bool = True
+    uncertainties: tuple[InterpretationUncertainty, ...]
+    confidence: float | None
+    communication_preference: CommunicationPreference | None
+    requires_sender_confirmation: bool
+    requires_admin_publication: bool
 
-    def __post_init__(self) -> None:
-        _reject_unsafe_language(_require_text(
-            self.summary, maximum=MAX_SUMMARY, label="summary", allow_empty=False,
-        ))
-        for label, value in (("crop stage", self.crop_stage), ("work change", self.work_change)):
-            if value is not None:
-                _reject_unsafe_language(_require_text(
-                    value, maximum=MAX_FIELD_TEXT, label=label, allow_empty=False,
-                ))
-        if not isinstance(self.condition, str) or self.condition not in CONDITIONS:
-            raise ValueError("condition enum is invalid")
-        if self.problem_type is not None and (
-            not isinstance(self.problem_type, str) or self.problem_type not in PROBLEM_TYPES
-        ):
-            raise ValueError("problem type enum is invalid")
-        if not isinstance(self.work_status, str) or self.work_status not in WORK_STATUSES:
-            raise ValueError("work status enum is invalid")
-        if type(self.support_requested) is not bool:
-            raise ValueError("support requested must be a boolean")
-        if self.confidence is not None and (
-            type(self.confidence) is not float
-            or not math.isfinite(self.confidence)
-            or not 0.0 <= self.confidence <= 1.0
-        ):
-            raise ValueError("confidence must be a finite number from zero to one")
-        if self.communication_preference is not None and not isinstance(
-            self.communication_preference, CommunicationPreference,
-        ):
-            raise ValueError("communication preference is invalid")
-        if self.requires_sender_confirmation is not True:
-            raise ValueError("sender confirmation authority is constructed by Fortune")
-        if type(self.requires_admin_publication) is not bool:
-            raise ValueError("publication authority is constructed by Fortune")
-        preference_only = (
-            self.communication_preference is not None
-            and self.crop_stage is None
-            and self.work_change is None
-            and self.condition == "unknown"
-            and self.problem_type is None
-            and self.work_status == "not_reported"
-            and self.support_requested is False
-        )
-        if self.requires_admin_publication != (not preference_only):
-            raise ValueError("publication authority is constructed by Fortune")
-        if not isinstance(self.citations, Mapping):
-            raise ValueError("citations must be immutable mappings")
-        normalized_citations: dict[str, tuple[str, ...]] = {}
-        for field_name, references in self.citations.items():
-            if not isinstance(field_name, str) or not isinstance(references, tuple):
-                raise ValueError("citations must be immutable mappings")
-            normalized_citations[field_name] = references
-        if not isinstance(self.uncertainties, (list, tuple)) or len(self.uncertainties) > MAX_UNCERTAINTIES:
-            raise ValueError("uncertainties must be a bounded tuple")
-        normalized_uncertainties = tuple(
-            _require_text(value, maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty", allow_empty=False)
-            for value in self.uncertainties
-        )
-        if not isinstance(self.uncertainties, tuple):
-            object.__setattr__(self, "uncertainties", normalized_uncertainties)
-        object.__setattr__(self, "citations", MappingProxyType(normalized_citations))
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("InterpretationDraft is created only by validate_interpretation")
 
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class InterpretationResult:
-    """A successful adapter result; the worker must still separately govern it."""
-
     draft: InterpretationDraft
     model: str
     adapter_version: str
 
     def __post_init__(self) -> None:
-        _require_text(self.model, maximum=200, label="model", allow_empty=False)
-        _require_text(self.adapter_version, maximum=200, label="adapter version", allow_empty=False)
+        if type(self.draft) is not InterpretationDraft:
+            raise ValueError("interpretation result requires an exact validated draft")
+        object.__setattr__(self, "model", _text(self.model, maximum=200, label="model"))
+        object.__setattr__(self, "adapter_version", _text(
+            self.adapter_version, maximum=200, label="adapter version",
+        ))
 
 
 @runtime_checkable
 class CommunicationInterpreter(Protocol):
-    """No-tool adapter port.  Implementations may only return a typed proposal."""
+    @property
+    def enabled(self) -> bool: ...
 
     @property
-    def enabled(self) -> bool:
-        ...
+    def version(self) -> str: ...
 
-    @property
-    def version(self) -> str:
-        ...
-
-    def interpret(self, request: InterpretationRequest) -> InterpretationResult | None:
-        ...
+    def interpret(self, request: InterpretationRequest) -> InterpretationResult | None: ...
 
 
-def _optional_text(payload: Mapping[str, Any], key: str) -> str | None:
-    value = payload.get(key)
-    if value is None:
-        return None
-    return _reject_unsafe_language(_require_text(
-        value, maximum=MAX_FIELD_TEXT, label=key.replace("_", " "), allow_empty=False,
-    ))
+def _draft(
+    *, summary: str, crop_stage: str | None, work_change: str | None,
+    condition: str, problem_type: str | None, work_status: str,
+    support_requested: bool, citations: Mapping[str, tuple[str, ...]],
+    uncertainties: tuple[InterpretationUncertainty, ...], confidence: float | None,
+    communication_preference: CommunicationPreference | None,
+    requires_admin_publication: bool,
+) -> InterpretationDraft:
+    """Internal endpoint of the one public, request-aware decoder."""
+    draft = object.__new__(InterpretationDraft)
+    object.__setattr__(draft, "summary", summary)
+    object.__setattr__(draft, "crop_stage", crop_stage)
+    object.__setattr__(draft, "work_change", work_change)
+    object.__setattr__(draft, "condition", condition)
+    object.__setattr__(draft, "problem_type", problem_type)
+    object.__setattr__(draft, "work_status", work_status)
+    object.__setattr__(draft, "support_requested", support_requested)
+    object.__setattr__(draft, "citations", MappingProxyType(dict(citations)))
+    object.__setattr__(draft, "uncertainties", uncertainties)
+    object.__setattr__(draft, "confidence", confidence)
+    object.__setattr__(draft, "communication_preference", communication_preference)
+    object.__setattr__(draft, "requires_sender_confirmation", True)
+    object.__setattr__(draft, "requires_admin_publication", requires_admin_publication)
+    return draft
 
 
-def _required_enum(payload: Mapping[str, Any], key: str, choices: frozenset[str]) -> str:
-    value = payload.get(key)
-    if not isinstance(value, str) or value not in choices:
-        raise ValueError(f"{key.replace('_', ' ')} enum is invalid")
+def _enum(value: Any, choices: frozenset[str], label: str) -> str:
+    if type(value) is not str or value not in choices:
+        raise ValueError(f"{label} enum is invalid")
     return value
 
 
-def _optional_enum(payload: Mapping[str, Any], key: str, choices: frozenset[str], default: str) -> str:
-    if key not in payload:
+def _optional_text(payload: dict[str, Any], key: str) -> str | None:
+    if key not in payload or payload[key] is None:
+        return None
+    return _text(payload[key], maximum=MAX_FIELD_TEXT, label=key.replace("_", " "))
+
+
+def _optional_enum(payload: dict[str, Any], key: str, choices: frozenset[str], default: str | None) -> str | None:
+    if key not in payload or payload[key] is None:
         return default
-    return _required_enum(payload, key, choices)
+    return _enum(payload[key], choices, key.replace("_", " "))
 
 
-def _parse_preference(payload: Mapping[str, Any]) -> CommunicationPreference | None:
-    value = payload.get("communication_preference")
-    if value is None:
-        return None
-    if type(value) is not dict or set(value) != {"kind", "value"}:
+def _preference(value: Any) -> CommunicationPreference:
+    if type(value) is not dict or len(value) != 2 or set(value) != {"kind", "value"}:
         raise ValueError("communication preference schema is invalid")
-    kind, preference_value = value["kind"], value["value"]
-    if not isinstance(kind, str) or kind not in PREFERENCE_KINDS:
-        raise ValueError("communication preference kind is invalid")
-    if kind == "locale":
-        if not isinstance(preference_value, str) or _LOCALE.fullmatch(preference_value) is None:
-            raise ValueError("communication preference locale is invalid")
-    elif kind == "reminder":
-        if type(preference_value) is not bool:
-            raise ValueError("communication preference reminder is invalid")
-    elif preference_value is not True:
-        raise ValueError("communication preference opt out is invalid")
-    return CommunicationPreference(kind=kind, value=preference_value)
+    return CommunicationPreference(kind=value["kind"], value=value["value"])
 
 
-def _parse_uncertainties(payload: Mapping[str, Any]) -> tuple[str, ...]:
-    values = payload.get("uncertainties")
-    if type(values) is not list or len(values) > MAX_UNCERTAINTIES:
-        raise ValueError("uncertainties must be a bounded list")
-    return tuple(
-        _require_text(value, maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty", allow_empty=False)
-        for value in values
-    )
-
-
-def _parse_confidence(payload: Mapping[str, Any]) -> float | None:
-    if "confidence" not in payload or payload["confidence"] is None:
-        return None
-    value = payload["confidence"]
-    if type(value) is not float or not math.isfinite(value) or not 0.0 <= value <= 1.0:
-        raise ValueError("confidence must be a finite number from zero to one")
-    return value
-
-
-def _parse_citations(
-    payload: Mapping[str, Any], request: InterpretationRequest, required_fields: frozenset[str],
-) -> Mapping[str, tuple[str, ...]]:
-    citations = payload.get("citations")
-    if type(citations) is not dict or set(citations) != set(required_fields):
+def _citations(value: Any, request: InterpretationRequest, required: frozenset[str]) -> Mapping[str, tuple[str, ...]]:
+    if type(value) is not dict or len(value) != len(required) or len(value) > len(_OBSERVATION_CLAIMS):
+        raise ValueError("citation schema is incomplete or contains an unavailable field")
+    if set(value) != set(required):
         raise ValueError("citation schema is incomplete or contains an unavailable field")
     available = request.citation_ids
     parsed: dict[str, tuple[str, ...]] = {}
-    for field_name in required_fields:
-        references = citations[field_name]
+    for field_name in required:
+        references = value[field_name]
         if type(references) is not list or not references or len(references) > MAX_CITATIONS_PER_FIELD:
             raise ValueError("citation list is invalid")
         if any(type(reference) is not str or reference not in available for reference in references):
@@ -364,79 +337,90 @@ def _parse_citations(
     return MappingProxyType(parsed)
 
 
-def validate_interpretation(payload: Mapping[str, Any], request: InterpretationRequest) -> InterpretationDraft:
-    """Validate untrusted structured output and construct its authority flags in code.
+def _uncertainties(value: Any, request: InterpretationRequest) -> tuple[InterpretationUncertainty, ...]:
+    if type(value) is not list or len(value) > MAX_UNCERTAINTIES:
+        raise ValueError("uncertainties must be a bounded list")
+    available = request.citation_ids
+    parsed: list[InterpretationUncertainty] = []
+    for item in value:
+        if type(item) is not dict or len(item) != 2 or set(item) != {"text", "citations"}:
+            raise ValueError("uncertainty schema is invalid")
+        text = _text(item["text"], maximum=MAX_UNCERTAINTY_TEXT, label="uncertainty")
+        references = item["citations"]
+        if type(references) is not list or not references or len(references) > MAX_CITATIONS_PER_FIELD:
+            raise ValueError("uncertainty citations are invalid")
+        if any(type(reference) is not str or reference not in available for reference in references):
+            raise ValueError("uncertainty citations are invalid")
+        if len(set(references)) != len(references):
+            raise ValueError("uncertainty citations are invalid")
+        parsed.append(InterpretationUncertainty(text=text, citations=tuple(references)))
+    return tuple(parsed)
 
-    The output cannot carry person, allocation, confirmation, publication, or
-    canonical-write authority.  Confidence is deliberately retained only as a
-    review aid and has no bearing on the constructed authority fields.
-    """
-    if not isinstance(request, InterpretationRequest):
-        raise ValueError("interpretation request is invalid")
-    if type(payload) is not dict:
-        raise ValueError("model output must be a JSON object")
+
+def _confidence(payload: dict[str, Any]) -> float | None:
+    if "confidence" not in payload or payload["confidence"] is None:
+        return None
+    value = payload["confidence"]
+    if type(value) is not float or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("confidence must be a finite number from zero to one")
+    return value
+
+
+def _validate_preference_only(payload: dict[str, Any], request: InterpretationRequest) -> InterpretationDraft:
+    if set(payload) != set(_PREFERENCE_ONLY_KEYS):
+        raise ValueError("preference-only output violates the strict schema")
+    preference = _preference(payload["communication_preference"])
+    citations = _citations(payload["citations"], request, frozenset({"communication_preference"}))
+    return _draft(
+        summary=preference.rendered_summary(), crop_stage=None, work_change=None,
+        condition="unknown", problem_type=None, work_status="not_reported",
+        support_requested=False, citations=citations, uncertainties=(), confidence=None,
+        communication_preference=preference, requires_admin_publication=False,
+    )
+
+
+def _validate_observation(payload: dict[str, Any], request: InterpretationRequest) -> InterpretationDraft:
     keys = set(payload)
-    if keys & _AUTHORITY_OUTPUT_KEYS:
-        raise ValueError("model output contains an authority field")
-    if not _REQUIRED_OUTPUT_KEYS.issubset(keys) or keys - (_REQUIRED_OUTPUT_KEYS | _OPTIONAL_OUTPUT_KEYS):
+    allowed = _OBSERVATION_REQUIRED | _OBSERVATION_OPTIONAL
+    if not _OBSERVATION_REQUIRED.issubset(keys) or keys - allowed:
         raise ValueError("model output violates the strict schema")
-
-    summary = _reject_unsafe_language(_require_text(
-        payload["summary"], maximum=MAX_SUMMARY, label="summary", allow_empty=False,
-    ))
+    summary = _text(payload["summary"], maximum=MAX_SUMMARY, label="summary")
     crop_stage = _optional_text(payload, "crop_stage")
     work_change = _optional_text(payload, "work_change")
-    condition = _required_enum(payload, "condition", CONDITIONS)
+    condition = _enum(payload["condition"], CONDITIONS, "condition")
     problem_type = _optional_enum(payload, "problem_type", PROBLEM_TYPES, None)
     work_status = _optional_enum(payload, "work_status", WORK_STATUSES, "not_reported")
     support_requested = payload["support_requested"]
     if type(support_requested) is not bool:
         raise ValueError("support requested must be a boolean")
-    confidence = _parse_confidence(payload)
-    preference = _parse_preference(payload)
-    uncertainties = _parse_uncertainties(payload)
-
-    required_citations = {"summary", "condition", "support_requested"}
-    if crop_stage is not None:
-        required_citations.add("crop_stage")
-    if work_change is not None:
-        required_citations.add("work_change")
-    if problem_type is not None:
-        required_citations.add("problem_type")
-    if work_status != "not_reported":
-        required_citations.add("work_status")
-    if preference is not None:
-        required_citations.add("communication_preference")
-    citations = _parse_citations(payload, request, frozenset(required_citations))
-
-    preference_only = (
-        preference is not None
-        and crop_stage is None
-        and work_change is None
-        and condition == "unknown"
-        and problem_type is None
-        and work_status == "not_reported"
-        and support_requested is False
+    preference = _preference(payload["communication_preference"]) if "communication_preference" in payload and payload["communication_preference"] is not None else None
+    claims = frozenset(key for key in _OBSERVATION_CLAIMS if key in payload)
+    citations = _citations(payload["citations"], request, claims)
+    return _draft(
+        summary=summary, crop_stage=crop_stage, work_change=work_change, condition=condition,
+        problem_type=problem_type, work_status=work_status, support_requested=support_requested,
+        citations=citations, uncertainties=_uncertainties(payload["uncertainties"], request),
+        confidence=_confidence(payload), communication_preference=preference,
+        requires_admin_publication=True,
     )
-    return InterpretationDraft(
-        summary=summary,
-        crop_stage=crop_stage,
-        work_change=work_change,
-        condition=condition,
-        problem_type=problem_type,
-        work_status=work_status,
-        support_requested=support_requested,
-        citations=citations,
-        uncertainties=uncertainties,
-        confidence=confidence,
-        communication_preference=preference,
-        requires_sender_confirmation=True,
-        requires_admin_publication=not preference_only,
-    )
+
+
+def validate_interpretation(payload: Mapping[str, Any], request: InterpretationRequest) -> InterpretationDraft:
+    """Decode one strict output union and construct authority solely in code."""
+    if type(request) is not InterpretationRequest:
+        raise ValueError("interpretation request is invalid")
+    if type(payload) is not dict or len(payload) > MAX_OUTPUT_FIELDS:
+        raise ValueError("model output must be a bounded JSON object")
+    if set(payload) & _AUTHORITY_KEYS:
+        raise ValueError("model output contains an authority field")
+    if set(payload) == _PREFERENCE_ONLY_KEYS:
+        return _validate_preference_only(payload, request)
+    return _validate_observation(payload, request)
 
 
 __all__ = [
     "ACTOR_ROLES", "CONDITIONS", "MAX_EVIDENCE_BYTES", "CommunicationInterpreter",
     "CommunicationPreference", "InterpretationDraft", "InterpretationEvidence",
-    "InterpretationRequest", "InterpretationResult", "validate_interpretation",
+    "InterpretationRequest", "InterpretationResult", "InterpretationUncertainty",
+    "validate_interpretation",
 ]
