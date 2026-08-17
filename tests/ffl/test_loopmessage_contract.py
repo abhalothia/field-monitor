@@ -69,6 +69,8 @@ def test_speech_metadata_is_flat_bounded_and_typed():
         WebhookEnvelope.from_payload({**base, "speech": {"text": "ok", "nested": {"unsafe": True}}})
     with pytest.raises(ValueError):
         WebhookEnvelope.from_payload({**base, "speech": {"text": "x" * 10_001}})
+    with pytest.raises(ValueError):
+        WebhookEnvelope.from_payload({**base, "speech": {"score": 1_000_001}})
 
 
 @pytest.mark.parametrize("details", [
@@ -76,6 +78,7 @@ def test_speech_metadata_is_flat_bounded_and_typed():
     {"sender_id": "sender", "status": "active", "channel": "sms"},
     {"sender_id": 1, "status": "active"},
     {"sender_id": "sender", "status": 1},
+    {"sender_id": "sender", "status": "healthy"},
 ])
 def test_sender_details_are_bounded_whatsapp_only(details):
     with pytest.raises(ValueError):

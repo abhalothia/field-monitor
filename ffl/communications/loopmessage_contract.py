@@ -51,7 +51,7 @@ def _validate_speech_metadata(value: Any) -> Mapping[str, Any]:
         elif isinstance(item, bool):
             continue
         elif isinstance(item, (int, float)):
-            if isinstance(item, float) and not math.isfinite(item):
+            if (isinstance(item, float) and not math.isfinite(item)) or abs(item) > 1_000_000:
                 raise ValueError("speech metadata number is invalid")
         else:
             raise ValueError("speech metadata value is invalid")
@@ -224,7 +224,8 @@ class SenderDetails:
 
     def __post_init__(self) -> None:
         require_identifier(self.sender_id, "sender_id")
-        require_identifier(self.status, "sender status")
+        if self.status not in {"active", "inactive", "unknown"}:
+            raise ValueError("sender status is invalid")
         if self.channel != "whatsapp":
             raise ValueError("sender channel must be WhatsApp")
 
