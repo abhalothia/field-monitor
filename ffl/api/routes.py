@@ -122,8 +122,9 @@ def _communication_provider(request: Request):
 
 def _communications_readiness(request: Request) -> dict:
     """Expose only safe configuration facts to an authenticated manager."""
+    provider = _communication_provider(request)
     config = WhatsAppReadinessConfig.from_loopmessage_provider(
-        _communication_provider(request),
+        provider,
         receipt_key_configured=bool(request.app.state.communication_receipt_key),
         context_token_key_configured=(
             isinstance(request.app.state.communication_context_token_key, str)
@@ -131,7 +132,8 @@ def _communications_readiness(request: Request) -> dict:
         ),
         private_worker_attested=bool(request.app.state.private_communications_worker_attested),
     )
-    return whatsapp_readiness(config)
+    snapshot = communications_persistence.provider_health(_connection(request), config.provider)
+    return whatsapp_readiness(config, snapshot)
 
 
 def _redact_endpoint(endpoint: dict) -> dict:

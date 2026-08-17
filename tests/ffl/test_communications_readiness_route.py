@@ -3,6 +3,7 @@ import json
 from fastapi.testclient import TestClient
 
 from ffl.app import create_app
+from ffl.communications import persistence as communications_persistence
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.seed import seed_pilot
 
@@ -58,3 +59,39 @@ def test_default_readiness_route_fails_closed(tmp_path):
         assert report["live_inbound_eligible"] is False
         assert report["live_outbound_eligible"] is False
         assert "private_worker_not_attested" in report["gaps"]
+
+
+def test_readiness_route_exposes_only_redacted_persisted_provider_health(tmp_path):
+    app = create_app(
+        str(tmp_path / "readiness-route-health.db"), communication_provider=_complete_provider(),
+        manager_api_token="manager-secret", communication_receipt_key="private-receipt-secret",
+        private_communications_worker_attested=True,
+    )
+    with TestClient(app) as client:
+        seed = seed_pilot(app.state.conn)
+        app.state.manager_person_id = seed["manager_id"]
+        communications_persistence.record_provider_health(
+            app.state.conn,
+            "loopmessage",
+            sender_found=True,
+            sender_active=False,
+            whatsapp_state="degradation",
+            checked_at="2026-08-17T12:00:00+00:00",
+        )
+
+        report = client.get(
+            "/api/v1/communications/readiness", headers={"X-FFL-Manager-Token": "manager-secret"},
+        ).json()
+
+        assert report["provider"] == {
+            "sender_found": True,
+            "sender_active": False,
+            "whatsapp_state": "degradation",
+        }
+        rendered = json.dumps(report)
+        for protected in (
+            "loopmessage", "+15550000001", "organization-api-secret",
+            "private-receipt-secret", "2026-08-17T12:00:00+00:00",
+            "provider response prose", "https://provider.example/private",
+        ):
+            assert protected not in rendered
