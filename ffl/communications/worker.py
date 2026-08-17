@@ -27,7 +27,6 @@ from ffl.communications.campaigns import (
     process_due_workflow_steps,
     schedule_due_weekly_workflows,
 )
-from ffl.communications.reflections import schedule_due_daily_reflections
 from ffl.config import FFL_DATABASE_PATH
 from ffl.communications import persistence
 from ffl.persistence.database import database_target, open_connection
@@ -56,7 +55,10 @@ def run_once(
     receipts = process_pending_communications(conn, provider, receipt_key)
     admin_query_replies = dispatch_admin_query_replies(conn, provider)
     media = process_pending_communication_media(conn, provider, receipt_key)
-    daily_reflections = schedule_due_daily_reflections(conn, instant)
+    # The older daily helper remains available for focused review-flow tests,
+    # but production automation is code-agent owned. V1 schedules only the
+    # group-scoped weekly reflection agent below; no portal-wide daily bypass.
+    daily_reflections = ()
     scheduled = schedule_due_weekly_workflows(conn, instant)
     dispatches = dispatch_due_workflows(conn, provider, instant)
     steps = process_due_workflow_steps(conn, provider, instant)

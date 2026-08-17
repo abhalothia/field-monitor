@@ -8,6 +8,7 @@ from ffl.services import operating_groups
 
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION = ROOT / "db" / "postgres" / "0036_agro_operating_groups.sql"
+RUN_MIGRATION = ROOT / "db" / "postgres" / "0040_agro_operating_agent_runs.sql"
 NOW = "2026-08-17T12:00:00+00:00"
 
 
@@ -51,6 +52,20 @@ def test_private_group_migration_is_small_and_not_data_api_exposed():
     assert "WHERE status = 'active'" in sql
     assert "REVOKE ALL ON TABLE agro_operating_groups FROM PUBLIC, anon, authenticated" in sql
     assert "REVOKE ALL ON TABLE agro_operating_group_memberships FROM PUBLIC, anon, authenticated" in sql
+
+
+def test_agent_run_migration_is_phone_free_private_and_links_existing_workflows():
+    sql = RUN_MIGRATION.read_text(encoding="utf-8")
+
+    assert "CREATE TABLE IF NOT EXISTS agro_operating_agent_runs" in sql
+    assert "CREATE TABLE IF NOT EXISTS agro_operating_agent_run_recipients" in sql
+    assert "CREATE TABLE IF NOT EXISTS agro_operating_agent_workflow_links" in sql
+    assert "REFERENCES agro_communication_workflow_runs(id)" in sql
+    assert "phone" not in "\n".join(
+        line for line in sql.splitlines() if not line.lstrip().startswith("--")
+    ).lower()
+    assert "REVOKE ALL ON TABLE agro_operating_agent_runs FROM PUBLIC, anon, authenticated" in sql
+    assert "GRANT UPDATE (status, updated_at) ON TABLE agro_operating_agent_runs" in sql
 
 
 def test_people_can_belong_to_multiple_groups_and_audience_deduplicates(ffl_db):

@@ -712,6 +712,16 @@ type OperatingAgent = {
   channel: "in_app" | "whatsapp_direct";
   template_key: string | null;
   blocker: string | null;
+  latest_run: {
+    id: string;
+    scheduled_for: string;
+    status: "planned" | "handed_off" | "suppressed" | "completed" | "cancelled";
+    selected_count: number;
+    handed_off_count: number;
+    suppressed_count: number;
+    completed_count: number;
+    workflow_run_count: number;
+  } | null;
 };
 type CustomAgent = { id: string; name: string; instruction: string; enabled: boolean; status: "in_review" | "live"; updated_at: string };
 type AgentBoard = { definition_source: "code"; editable: false; agents: OperatingAgent[]; custom_agents?: CustomAgent[] };
@@ -3086,6 +3096,7 @@ function AgentsView({ agents }: { agents: AgentBoard | null }) {
             <span>{count(agent.recipient_count)} recipient{agent.recipient_count === 1 ? "" : "s"}</span>
           </div>
           {agent.groups.length ? <p className="agent-groups">Groups: {agent.groups.map((group) => group.name).join(", ")}</p> : null}
+          {agent.latest_run ? <p className="agent-groups">Last run {dateTime(agent.latest_run.scheduled_for)} · {agent.latest_run.handed_off_count} handed off · {agent.latest_run.suppressed_count} suppressed</p> : <p className="agent-groups">No run recorded yet.</p>}
           {agent.blocker ? <p className="agent-blocker">{agent.blocker}</p> : null}
         </div>
         <Link href={agent.id === "disease-watch" ? "/farms?state=reported" : agent.id === "weekly-farm-reflection" ? "/campaigns" : "/farmers"} className="text-link">Inspect <span aria-hidden="true">→</span></Link>

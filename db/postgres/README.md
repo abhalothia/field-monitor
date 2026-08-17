@@ -125,3 +125,10 @@ cohort membership remains explicit. A group is never a WhatsApp group chat,
 does not grant a portal role, and cannot establish identity, consent, or send
 authority from a phone number. Apply it after the customer portal, person, and
 operating-relationship migrations and keep both tables outside the Data API.
+
+`0040_agro_operating_agent_runs.sql` adds a private, phone-free execution
+ledger for code-defined agents: one idempotent run, one deduplicated canonical
+person snapshot with every group reason, and an append-only link to workflow
+runs created by the existing communications stack. It does not select an
+endpoint, grant consent, or authorize transport. Apply it after `0036` and the
+communications workflow migration; keep all three tables outside the Data API.

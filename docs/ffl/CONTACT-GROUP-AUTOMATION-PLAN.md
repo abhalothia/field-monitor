@@ -34,11 +34,17 @@ Implemented now:
   deduplication;
 - one typed code registry with the first three agents;
 - manager-only read API and read-only admin cards; and
-- no create, edit, publish, or delete agent controls in the app.
+- no create, edit, publish, or delete agent controls in the app;
+- idempotent phone-free agent runs with one recipient per canonical person;
+- frozen group reasons linked to the existing workflow run;
+- current group membership plus the code enable switch rechecked at final send; and
+- the production worker never invokes the legacy portal-wide daily scheduler;
+  automated reflection runs must use the code-defined, group-scoped path.
 
-The weekly WhatsApp agent remains disabled. Scheduling, recipient snapshots,
-delivery history, and outbound sends join the main LoopMessage implementation
-in Step 3 below; they are not a second messaging path.
+The weekly WhatsApp agent remains disabled. Group scheduling and recipient
+handoff are implemented, but delivery activation and AI confirmation still
+join the main LoopMessage implementation in Step 3 below; they are not a
+second messaging path.
 
 ## Simple group model
 

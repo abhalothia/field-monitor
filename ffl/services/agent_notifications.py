@@ -138,6 +138,7 @@ def _definition_item(
         "channel": definition.channel,
         "template_key": definition.template_key,
         "blocker": blocker,
+        "latest_run": _latest_run(conn, definition.key, portal_id),
     }
 
 
@@ -150,3 +151,41 @@ def _single_active_portal(conn) -> tuple[str | None, str | None]:
     if not rows:
         return None, "No active portal is configured."
     return None, "Agent audiences require one explicit active portal."
+
+
+def _latest_run(conn, agent_key: str, portal_id: str | None) -> dict | None:
+    if portal_id is None:
+        return None
+    row = conn.execute(
+        """SELECT * FROM operating_agent_runs
+           WHERE agent_key = ? AND portal_id = ?
+           ORDER BY scheduled_for DESC, id DESC LIMIT 1""",
+        (agent_key, portal_id),
+    ).fetchone()
+    if row is None:
+        return None
+    counts = conn.execute(
+        """SELECT COUNT(*) AS selected_count,
+                  SUM(CASE WHEN status = 'handed_off' THEN 1 ELSE 0 END) AS handed_off_count,
+                  SUM(CASE WHEN status = 'suppressed' THEN 1 ELSE 0 END) AS suppressed_count,
+                  SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_count
+           FROM operating_agent_run_recipients WHERE run_id = ?""",
+        (row["id"],),
+    ).fetchone()
+    workflow_count = conn.execute(
+        """SELECT COUNT(*) AS total
+           FROM operating_agent_workflow_links link
+           JOIN operating_agent_run_recipients recipient
+             ON recipient.id = link.run_recipient_id
+           WHERE recipient.run_id = ?""",
+        (row["id"],),
+    ).fetchone()["total"]
+    return {
+        "id": row["id"], "scheduled_for": row["scheduled_for"],
+        "status": row["status"],
+        "selected_count": int(counts["selected_count"] or 0),
+        "handed_off_count": int(counts["handed_off_count"] or 0),
+        "suppressed_count": int(counts["suppressed_count"] or 0),
+        "completed_count": int(counts["completed_count"] or 0),
+        "workflow_run_count": int(workflow_count),
+    }

@@ -1,5 +1,6 @@
 from ffl.persistence import repository
 from ffl.services import agent_notifications
+from ffl.services import agent_execution
 from ffl.services import operating_groups
 from fastapi.testclient import TestClient
 from ffl.app import create_app
@@ -108,6 +109,18 @@ def test_agents_are_typed_code_definitions_and_saved_text_never_becomes_live(ffl
     assert no_update["status"] == disease["status"] == "enabled"
     assert no_update["recipient_count"] == disease["recipient_count"] == 1
     assert no_update["recipient_roles"] == disease["recipient_roles"] == ["admin", "field_worker"]
+    assert all(item["latest_run"] is None for item in board["agents"])
+    planned = agent_execution.plan_agent_run(
+        ffl_db, agent_key="farmer-no-update-7d", portal_id="fortune-portal",
+        scheduled_for="2026-08-18T00:00:00+00:00",
+        now="2026-08-18T00:00:00+00:00",
+    )
+    latest = agent_notifications.board(ffl_db)["agents"][1]["latest_run"]
+    assert latest == {
+        "id": planned.id, "scheduled_for": "2026-08-18T00:00:00+00:00",
+        "status": "planned", "selected_count": 1, "handed_off_count": 0,
+        "suppressed_count": 0, "completed_count": 0, "workflow_run_count": 0,
+    }
     assert board["custom_agents"] == [{
         "id": created.id, "name": "Priority farmers",
         "instruction": "Tell me when a farmer has repeated disease reports.",

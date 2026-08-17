@@ -69,3 +69,13 @@ DEFINITIONS = (
 
 def definitions() -> tuple[AgentDefinition, ...]:
     return DEFINITIONS
+
+
+def definition(key: str) -> AgentDefinition:
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("agent key is required")
+    normalized = key.strip()
+    for item in DEFINITIONS:
+        if item.key == normalized:
+            return item
+    raise ValueError("code-defined agent does not exist")
