@@ -184,6 +184,29 @@ def test_invalid_provider_configuration_makes_zero_client_calls(kwargs):
     assert client.calls == []
 
 
+@pytest.mark.parametrize(
+    ("proof_reference", "enabled"),
+    [
+        ("r" * 200, True),
+        ("r" * 201, False),
+        (" \t ", False),
+        ("review\x00reference", False),
+        (42, False),
+    ],
+)
+def test_transport_requires_bounded_safe_capability_and_ordinary_proof_references(
+    proof_reference, enabled,
+):
+    capability = proven_provider(whatsapp_capability_proof_ref=proof_reference)
+    ordinary = proven_provider(
+        ordinary_proactive_proof="conversation-window-proven",
+        ordinary_proactive_proof_ref=proof_reference,
+    )
+
+    assert capability.whatsapp_transport_enabled is enabled
+    assert ordinary.ordinary_workflow_transport_enabled is enabled
+
+
 @pytest.mark.parametrize("contact,attachments", [
     ("not-a-phone", ()),
     ("+15550000001", ("http://insecure.example/photo.jpg",)),

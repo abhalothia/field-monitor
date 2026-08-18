@@ -164,10 +164,25 @@ def test_readiness_requires_current_health_bound_to_the_configured_sender(monkey
         assert protected not in rendered
 
 
-@pytest.mark.parametrize("proof_ref", (" ", "\t"))
-def test_readiness_rejects_whitespace_capability_proof_reference(proof_ref):
+@pytest.mark.parametrize(
+    ("proof_ref", "capability_configured", "ordinary_supported"),
+    [
+        ("r" * 200, True, True),
+        ("r" * 201, False, False),
+        (" \t ", False, False),
+        ("review\x00reference", False, False),
+        (42, False, False),
+    ],
+)
+def test_readiness_uses_the_bounded_safe_contract_for_both_proof_references(
+    proof_ref, capability_configured, ordinary_supported,
+):
     config = WhatsAppReadinessConfig.from_loopmessage_provider(
-        _provider(whatsapp_capability_proof_ref=proof_ref),
+        _provider(
+            whatsapp_capability_proof_ref=proof_ref,
+            ordinary_proactive_proof="conversation-window-proven",
+            ordinary_proactive_proof_ref=proof_ref,
+        ),
         receipt_key_configured=True,
         context_token_key_configured=True,
         private_worker_attested=True,
@@ -175,7 +190,8 @@ def test_readiness_rejects_whitespace_capability_proof_reference(proof_ref):
 
     report = whatsapp_readiness(config)
 
-    assert report["checks"]["whatsapp_capability_proof_reference_configured"] is False
+    assert report["checks"]["whatsapp_capability_proof_reference_configured"] is capability_configured
+    assert report["ordinary_workflow_transport_supported"] is ordinary_supported
 
 
 def test_sender_health_binding_migration_and_sqlite_mirror_are_private(ffl_db):

@@ -14,6 +14,7 @@ import hmac
 from typing import Any, Dict, List, Mapping, Optional
 
 from ffl.communications.provider_health import sender_fingerprint
+from ffl.communications.proof_references import is_bounded_proof_reference
 
 
 _SANDBOX_PROOF = "sandbox-verified"
@@ -72,7 +73,7 @@ class WhatsAppReadinessConfig:
             whatsapp_capability_proof_verified=(
                 getattr(provider, "whatsapp_capability_proof", None) == _SANDBOX_PROOF
             ),
-            whatsapp_capability_proof_reference_configured=_is_configured(
+            whatsapp_capability_proof_reference_configured=is_bounded_proof_reference(
                 getattr(provider, "whatsapp_capability_proof_ref", None)
             ),
             private_worker_attested=bool(private_worker_attested),
