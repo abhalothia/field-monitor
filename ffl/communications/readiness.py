@@ -24,10 +24,10 @@ _SANDBOX_PROOF = "sandbox-verified"
 class WhatsAppReadinessConfig:
     """Safe-to-inspect facts supplied by the runtime composition root.
 
-    ``private_worker_attested`` is intentionally a deployment-owned fact, not
-    a claim inferred from an HTTP request. It should be true only when the
-    private FFL worker service has been installed and scheduled according to
-    the reviewed runbook.
+    ``private_worker_attested`` is the compatibility name for the dedicated
+    worker deployment fact. It is never inferred from an inbound webhook. It
+    becomes true only when the reviewed host worker or authenticated Vercel
+    Cron composition is explicitly configured.
     """
 
     provider: str
@@ -97,10 +97,10 @@ def whatsapp_readiness(
 ) -> Dict[str, Any]:
     """Return the manager-safe status for real inbound and outbound traffic.
 
-    FFL intentionally requires the entire private operating lane before either
+    FFL intentionally requires the entire dedicated operating lane before either
     direction is eligible. In particular, a sender or API key alone can never
     activate a provider-selected non-WhatsApp channel, and no webhook receipt
-    may become stranded without the private recovery worker.
+    may become stranded without the recovery worker.
     """
 
     checks = {

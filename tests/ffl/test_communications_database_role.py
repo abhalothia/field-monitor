@@ -103,14 +103,11 @@ def test_worker_role_has_no_sequence_or_function_requirement():
     assert WRITE_TABLES < READ_TABLES
 
 
-def test_runbook_preflight_loads_root_owned_env_then_drops_os_privileges_and_opens_database():
+def test_runbook_keeps_the_vercel_worker_on_the_exact_database_role():
     runbook = Path("docs/ffl/LOOPMESSAGE-RUNBOOK.md").read_text(encoding="utf-8")
-    command = runbook[runbook.index("sudo sh -ceu '") : runbook.index("\n'\n```", runbook.index("sudo sh -ceu '"))]
 
-    assert command.index(". /etc/ffl/communications-worker.env") < command.index("runuser --user ffl-communications")
-    assert "--preserve-environment" in command
-    assert "/srv/ffl/app/.venv/bin/python -m ffl.communications.database_preflight" in command
-    assert "python -c" not in command
+    assert "FFL_COMMUNICATION_DATABASE_URL" in runbook
     assert "agro_communications_worker" in runbook
     assert "0044_agro_communications_worker_role.sql" in runbook
-    assert "prints no DSN, schema, catalog data, or application data" in runbook
+    for forbidden in ("DDL", "DELETE", "TRUNCATE", "migration", "sequence"):
+        assert forbidden in runbook

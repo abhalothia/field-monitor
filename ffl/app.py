@@ -35,6 +35,7 @@ from ffl.api.trackolap_routes import router as trackolap_router
 from ffl.api.trackwick_routes import router as trackwick_router
 from ffl.api.portal_routes import router as portal_router
 from ffl.api.password_identity_routes import router as password_identity_router
+from ffl.api.communications_cron_routes import router as communications_cron_router
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.persistence import create_communications_schema
 from ffl.communications.auth import configured_manager_person_id, configured_manager_token
@@ -174,10 +175,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.conn.close()
 
 
-def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None) -> FastAPI:
+def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, communication_database_url: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="FFL Operating Kernel", lifespan=_lifespan)
     app.state.database_path = database_path or FFL_DATABASE_PATH
     app.state.database_target = database_target(sqlite_path=app.state.database_path)
+    configured_communication_database_url = (
+        communication_database_url
+        if communication_database_url is not None
+        else os.environ.get("FFL_COMMUNICATION_DATABASE_URL")
+    )
+    app.state.communication_database_is_dedicated = bool(configured_communication_database_url)
+    app.state.communication_database_target = (
+        database_target(database_url=configured_communication_database_url)
+        if configured_communication_database_url
+        else app.state.database_target
+    )
     if app.state.database_target.dialect == "sqlite" and app.state.database_target.sqlite_path != ":memory:":
         Path(app.state.database_target.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
     app.state.conn = open_connection(app.state.database_target, check_same_thread=False)
@@ -223,8 +235,16 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         bool(private_communications_worker_attested)
         if private_communications_worker_attested is not None
         else (
-            not bool(os.environ.get("VERCEL"))
-            and os.environ.get("FFL_PRIVATE_COMMUNICATIONS_WORKER_ATTESTED") == "true"
+            (
+                os.environ.get("VERCEL") == "1"
+                and os.environ.get("FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED") == "true"
+                and bool(os.environ.get("CRON_SECRET"))
+                and app.state.communication_database_is_dedicated
+            )
+            or (
+                not bool(os.environ.get("VERCEL"))
+                and os.environ.get("FFL_PRIVATE_COMMUNICATIONS_WORKER_ATTESTED") == "true"
+            )
         )
     )
     app.state.launch_password = launch_password if launch_password is not None else configured_launch_password()
@@ -289,6 +309,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
             "/api/v1/launch/login",
             "/api/v1/launch/logout",
             "/api/v1/trackwick/cron-refresh",
+            "/api/v1/communications/cron",
             "/api/v1/identity/login",
             "/api/v1/identity/logout",
             "/api/v1/identity/session",
@@ -472,6 +493,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     app.include_router(farm_profile_router)
     app.include_router(portal_router)
     app.include_router(password_identity_router)
+    app.include_router(communications_cron_router)
     return app
 
 

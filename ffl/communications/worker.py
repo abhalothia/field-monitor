@@ -120,7 +120,7 @@ def _needs_alert(result: Dict[str, int]) -> bool:
     return any(result[key] > 0 for key in ("unknown_delivery_count", "retryable_receipt_count", "failed_media_count"))
 
 
-def _configured_alert_sender() -> Optional[AlertSender]:
+def configured_alert_sender() -> Optional[AlertSender]:
     url = os.environ.get("FFL_COMMUNICATION_ALERT_WEBHOOK_URL")
     if not url:
         return None
@@ -153,7 +153,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             conn,
             LoopMessageProvider.from_environment(),
             os.environ.get("FFL_COMMUNICATION_RECEIPT_KEY", ""),
-            _configured_alert_sender(),
+            configured_alert_sender(),
         )
     except Exception:
         # Avoid putting any protected provider material into systemd/journal logs.

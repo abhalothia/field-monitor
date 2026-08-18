@@ -28,6 +28,7 @@ from ffl.communications.reflections import (
     reflection_review_queue,
     review_reflection,
 )
+from ffl.communications.runtime import communication_connection
 from ffl.services import imports, operations
 from ffl.services.evidence_store import EvidenceStoreError
 
@@ -542,9 +543,16 @@ async def loopmessage_webhook(request: Request) -> dict:
     try:
         raw_body = await request.body()
         payload = decode_loopmessage_webhook(raw_body)
-        event, created = communications_service.receive_webhook(_connection(request), provider, payload, request.app.state.communication_receipt_key)
+        with communication_connection(request) as connection:
+            event, created = communications_service.receive_webhook(
+                connection, provider, payload, request.app.state.communication_receipt_key,
+            )
     except ValueError as error:
-        communications_persistence.quarantine(_connection(request), provider.name, str(error), raw_body if "raw_body" in locals() else b"")
+        with communication_connection(request) as connection:
+            communications_persistence.quarantine(
+                connection, provider.name, str(error),
+                raw_body if "raw_body" in locals() else b"",
+            )
         return {"status": "quarantined"}
     return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
 

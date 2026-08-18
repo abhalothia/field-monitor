@@ -98,8 +98,8 @@ confirmation, workflow result, or reported health score automatically changes a
 farm/block/crop fact. The sole canonical path is a current-authority,
 human-reviewed, audited publication.
 
-At present the lane is source-tested and dark. Sandbox proof, private Hetzner
-ingress/worker deployment, sender-bound health, reviewed endpoints, and a live
+At present the lane is source-tested and dark. Sandbox proof, the authenticated
+Vercel ingress/worker deployment, sender-bound health, reviewed endpoints, and a live
 canary are separate evidence states. Provider campaigns/templates, destructive
 provider APIs, broad enrollment, transport-edge groups, legacy daily scheduling,
 and the disabled weekly code agent remain off.

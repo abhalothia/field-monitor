@@ -4,7 +4,7 @@
 pending.** Nothing in this document enables traffic.
 
 Fortune owns a deliberately narrow direct LoopMessage adapter. The only
-receiving route is the private Fortune ingress:
+receiving route is the Fortune Vercel ingress:
 
 ```text
 POST /api/v1/communications/loopmessage/webhook
@@ -12,7 +12,7 @@ POST /api/v1/communications/loopmessage/webhook
 
 The ingress authenticates the dashboard `Authorization` value, admits only the
 exact configured Fortune sender and direct WhatsApp shape, seals a minimal
-receipt, and deduplicates by `webhook_id`. It returns promptly; a private worker
+receipt, and deduplicates by `webhook_id`. It returns promptly; an authenticated Vercel Cron worker
 performs identity/context resolution, media retention, and all later work.
 Groups, other senders, non-WhatsApp channels, malformed payloads, and oversized
 bodies are quarantined. Unknown direct contacts are retained only for
@@ -33,7 +33,7 @@ authority.
 “Source-tested” means deterministic tests exercise the code and fake provider;
 it is not an account, DNS, secret, sender, or production claim. A sandbox proof
 must record a reviewed, non-secret reference before the corresponding live gate
-can be eligible. Deployment means the private ingress, worker, migrations, and
+can be eligible. Deployment means the ingress, worker cron, migrations, and
 secret-store configuration have been independently evidenced. A live canary is
 one separately approved direct message with content-free receipt/worker
 evidence.
@@ -84,16 +84,9 @@ outbound workflow, or canonical farm fact. On a portal host, an active portal
 private manager/API boundary instead requires its configured named operational
 manager role; portal membership is not a cross-host credential.
 
-## Ordinary proactive boundary
+## Proactive boundary
 
-An ordinary proactive workflow send is a separate, dark capability. It needs
-the normal direct transport proof plus a reviewed
-`conversation-window-proven` proof and bounded proof reference, a current
-active WhatsApp sender-health snapshot bound with a private HMAC to the exact
-configured sender, current consent/quiet-hours/context authority, and the
-existing workflow/outbox final-send gate. An ambiguous or malformed provider
-result is terminal `unknown`; it is never retried automatically.
-
-The weekly code-defined group agent remains disabled. Transport-edge groups,
-broad enrollment, provider campaigns/templates, legacy portal-wide daily
-scheduling, automatic farm-truth writes, and all traffic are off.
+Proactive workflow sends are disabled for this pilot. The weekly group agent,
+transport-edge groups, broad enrollment, campaigns/templates, legacy daily
+scheduling, and automatic farm-truth writes remain off. A later proactive
+activation requires its own reviewed proof and deployment change.

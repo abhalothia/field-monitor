@@ -1,5 +1,4 @@
 import json
-import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -153,36 +152,16 @@ def test_direct_dark_path_never_enables_template_campaign_or_farm_truth(tmp_path
     assert not hasattr(provider, "send_campaign")
 
 
-def test_runbook_database_check_uses_worker_runtime_after_root_env_load():
+def test_runbook_and_vercel_config_use_the_authenticated_minute_worker():
     runbook = (ROOT / "docs/ffl/LOOPMESSAGE-RUNBOOK.md").read_text()
-    worker_unit = (
-        ROOT / "deploy/hetzner/ffl-communications-worker.service"
-    ).read_text()
+    vercel = json.loads((ROOT / "vercel.json").read_text())
 
-    unit_runtime = re.search(
-        r"^ExecStart=(\S+python) -m ffl\.communications\.worker --once$",
-        worker_unit,
-        re.MULTILINE,
-    )
-    runbook_check = re.search(
-        r"sudo sh -ceu '(?P<command>.*?)\n'",
-        runbook,
-        re.DOTALL,
-    )
-    assert unit_runtime is not None
-    assert runbook_check is not None
-
-    command = runbook_check.group("command")
-    source_at = command.index(". /etc/ffl/communications-worker.env")
-    drop_at = command.index(
-        "runuser --user ffl-communications --preserve-environment"
-    )
-    runtime_check = re.search(
-        r"^\s+(\S+python) -m ffl\.communications\.database_preflight$",
-        command,
-        re.MULTILINE,
-    )
-
-    assert source_at < drop_at
-    assert runtime_check is not None
-    assert runtime_check.group(1) == unit_runtime.group(1)
+    assert {
+        "path": "/api/v1/communications/cron",
+        "schedule": "* * * * *",
+    } in vercel["crons"]
+    assert vercel["functions"]["index.py"]["maxDuration"] == 300
+    assert "https://api.agroceo.co/api/v1/communications/loopmessage/webhook" in runbook
+    assert "FFL_COMMUNICATION_DATABASE_URL" in runbook
+    assert "FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED=true" in runbook
+    assert "Hermes is not involved" in runbook

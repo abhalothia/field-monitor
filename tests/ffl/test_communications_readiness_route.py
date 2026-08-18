@@ -61,6 +61,18 @@ def test_default_readiness_route_fails_closed(tmp_path):
         assert "private_worker_not_attested" in report["gaps"]
 
 
+def test_vercel_worker_configuration_attests_the_recovery_lane(tmp_path, monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("CRON_SECRET", "cron-secret")
+    monkeypatch.setenv("FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED", "true")
+    app = create_app(
+        str(tmp_path / "api.db"),
+        communication_database_url="sqlite:////" + str(tmp_path / "communications.db").lstrip("/"),
+    )
+
+    assert app.state.private_communications_worker_attested is True
+
+
 def test_readiness_route_exposes_only_redacted_persisted_provider_health(tmp_path):
     app = create_app(
         str(tmp_path / "readiness-route-health.db"), communication_provider=_complete_provider(),
