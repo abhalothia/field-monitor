@@ -1,5 +1,10 @@
 # LoopMessage production runbook
 
+**Current state: no traffic is authorized.** This is an operator procedure for
+a future private Fortune deployment, not evidence that the host, dashboard,
+sender, or credentials exist today. Do not complete a later step until every
+earlier step has recorded content-free evidence and rollback data.
+
 Run communications maintenance only on the private Hetzner FFL host. It is a
 local bounded command, never a public API endpoint:
 
@@ -30,6 +35,9 @@ FFL_LOOPMESSAGE_API_BASE_URL=https://a.loopmessage.com
 FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED=true
 FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF=sandbox-verified
 FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF=<reviewed sandbox evidence ref>
+FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF=conversation-window-proven
+FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF_REF=<reviewed ordinary-send proof ref>
+FFL_COMMUNICATION_INTERPRETER_ENABLED=false
 FFL_COMMUNICATION_ALERT_WEBHOOK_URL=https://alerts.example.invalid/ffl
 FFL_COMMUNICATION_ALERT_AUTHORIZATION=<optional alert authorization header>
 ```
@@ -56,7 +64,7 @@ failed fact fails closed.
 
 ## Direct provider ingress
 
-The active endpoint is:
+The only eligible future endpoint shape is:
 
 ```text
 https://<private-ffl-host>/api/v1/communications/loopmessage/webhook
@@ -100,9 +108,11 @@ channel, are quarantined with HTTP 200 and never enter the candidate workflow.
 Ordinary communication records retain only a sender fingerprint, never the raw
 sender value.
 
-This proof activates only inbound and ordinary in-window admin replies.
-Proactive campaigns remain blocked until the separate provider-approved
-WhatsApp template request contract is implemented and sandbox-proven.
+This proof can make the direct inbound and ordinary-reply configuration
+eligible. It does not activate traffic. An ordinary proactive workflow send is
+separately gated by the literal `conversation-window-proven` proof and bounded
+reference, a fresh sender-bound health snapshot, current workflow authority,
+consent, and quiet-hours checks. Provider campaigns/templates remain off.
 
 ## Schedule and authorization
 
@@ -125,91 +135,55 @@ Limit manual runs to a named operations group through a narrow sudo rule for
 is permitted. The timer runs every minute and alerts when unknown deliveries,
 retryable receipts, or terminal media-retention failures exist.
 
-Each private worker tick performs this bounded sequence: process sealed
-inbound receipts, send pending admin read replies, retain provider media,
-capture eligible daily reflections, capture this week's eligible workflow runs, dispatch unsent initial prompts,
-dispatch due reminders, open due internal escalations, and reconcile unknown
-provider outcomes. Re-running the command is expected and does not create a
-second weekly run or a second provider attempt.
+Each private worker tick processes sealed inbound receipts, pending bounded
+admin read replies, authenticated media retention, media-only interpretation
+jobs, exact interpretation confirmations, sender-health refresh, eligible
+code-defined weekly agent runs, the existing workflow outbox, and delivery
+reconciliation. It emits content-free integer counters only. Re-running it is
+safe: interpretation/model and confirmation sends are single-attempt fenced;
+ambiguous outcomes become terminal `unknown`, never an automatic resend.
 
-## Weekly workflow activation
+The legacy portal-wide daily reflection scheduler is not called by the
+production worker. The weekly group agent is code-defined but disabled. Do not
+turn either on through a timer, API, template, campaign, environment flag, or
+manual database change.
 
-Apply `db/postgres/0032_agro_communication_workflow_followups.sql` before
-publishing the first weekly workflow. The selected template must already be a
-published, provider-approved `weekly_farmer_checkin` template in the same
-locale as every target profile and endpoint.
+## Deployment and activation ladder
 
-Use the manager-authenticated API, never a public worker trigger:
+1. Apply the reviewed private migrations through
+   `0042_agro_communication_sender_bound_provider_health.sql` to the private
+   Fortune `agro` schema. Confirm no browser/Data API role receives access.
+2. Install the ingress, worker, and timer as the dedicated unprivileged user;
+   prove localhost ingress, narrow TLS route, worker scheduling, receipt
+   storage, context-token key, evidence storage, and health refresh without
+   printing values.
+3. Record sandbox proof for the exact sender, exact direct WhatsApp channel,
+   direct webhook shape, ordinary reply, and callback/status association. Put
+   only the reviewed proof reference in the secret store configuration.
+4. Record the pre-cutover dashboard target and deployed immutable revision for
+   rollback. Configure the exact private HTTPS ingress and dedicated dashboard
+   authorization only after steps 1–3 are independently complete.
+5. Verify the manager readiness report contains no gaps and that the sender
+   health is current. This is eligibility, not a live-canary result.
+6. Complete one OTP-activated portal identity and separately verified
+   communications endpoint. A telephone number alone never proves either.
+7. Run exactly one direct-text inbound canary. Retain only content-free proof:
+   accepted/deduplicated receipt, one processing outcome, expected current
+   authority, and zero unrelated sends or canonical writes.
+8. Only after the text canary is reviewed, test one image, one voice memo, and
+   one reaction independently. Image/audio may yield a bounded draft, then an
+   exact sender confirmation, then an admin review candidate; admin publication
+   remains the sole canonical-write path.
 
-```http
-POST /api/v1/communications/workflows/weekly
-{
-  "portal_id": "<reviewed portal id>",
-  "template_id": "<published provider-approved template id>",
-  "day_of_week": 0
-}
-```
+Groups at the transport edge, broad enrollment, provider campaigns/templates,
+destructive provider APIs, automatic truth writes, and automatic daily/weekly
+messaging remain off throughout this ladder.
 
-`day_of_week` uses Monday=`0` through Sunday=`6`. The immutable first plan is
-initial send, reminders at 24 and 48 hours, and an internal escalation at 72
-hours. Inspect contact-free lifecycle state with
-`GET /api/v1/communications/workflow-runs?portal_id=<id>`, pause future sends
-with `POST /api/v1/communications/workflows/<version-id>/pause`, and resolve an
-open escalation with
-`POST /api/v1/communications/workflow-escalations/<step-id>/resolve` plus a
-short `resolution_note`.
+## Rollback
 
-Publishing does not override readiness. Keep the private worker stopped until
-the provider proof, exact sender, context-token key, receipt key, reviewed
-profiles, verified endpoints, scoped consent, relationships, locale, quiet
-hours, and template approval are all present.
-
-## Daily reflection activation
-
-Apply `db/postgres/0033_agro_daily_farm_reflections.sql` after `0021` and
-`0032`. Provision admins through runtime data—never a checked-in phone list.
-For a local proof only, the following command creates a masked one-of-two admin
-roster, a synthetic farmer/farm, and three reviewed image/voice reflections;
-it pauses the sample workflow before exit:
-
-```bash
-FFL_ADMIN_PHONE_E164='<approved E.164 phone>' \
-  python scripts/setup_daily_reflection_sample.py
-```
-
-The phone is read from the process environment and is not printed. “Approved”
-means the admin is on the portal roster; login remains `invited` until the
-existing OTP path binds a real Auth subject.
-
-Add each subsequent named owner/admin with the generic, idempotent provisioner:
-
-```bash
-FFL_ADMIN_PHONE_E164='<confirmed E.164 phone>' \
-  python scripts/provision_whatsapp_admin.py \
-  --portal-slug field-monitor-pilot \
-  --name '<approved person>' \
-  --role owner
-```
-
-The command never accepts a phone in argv, returns only its last four digits,
-rejects cross-person phone collisions, and will not silently rewrite an
-existing portal role. OTP activation remains a separate step.
-
-For live activation, first create and publish a provider-approved
-`operational_campaign` template containing the fixed photo/voice/three-question
-request, then call:
-
-```http
-POST /api/v1/communications/workflows/daily-reflection
-{
-  "portal_id": "<reviewed portal id>",
-  "template_id": "<published provider-approved template id>",
-  "local_time": "09:00"
-}
-```
-
-One run is allowed per farmer, active allocation, workflow version, and the
-farmer profile's local date. Inspect the two-admin masked roster with
-`GET /api/v1/communications/admins?portal_id=<id>`. Review collected evidence
-through `POST /api/v1/communications/reflections/<id>/review`; the Farm API then
-returns the reviewed timeline and its reported-health/evidence scores.
+First pause/suppress any Fortune ordinary workflow sends and preserve their
+content-free lifecycle state. Then restore the recorded dashboard target (or
+disable the provider webhook), stop the private ingress, and stop the worker
+timer. Preserve receipts, evidence, audit rows, proof references, deployment
+revision, and dashboard-change record for review. Do not delete data, rotate a
+secret opportunistically, or resend an ambiguous delivery as part of rollback.

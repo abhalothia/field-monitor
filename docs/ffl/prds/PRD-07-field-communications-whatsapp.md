@@ -1,6 +1,9 @@
 # PRD 07 — Field Communications and WhatsApp
 
-**Status:** Fortune-owned direct LoopMessage transport, bounded workflows, daily reflection timeline, and manager communication control are implemented; exact sender proof, reviewed roster/consent activation, private deployment, and the live pilot remain gated
+**Status:** Fortune-owned direct LoopMessage transport and governed
+media-only-draft/confirmation boundaries are source-tested. Sandbox proof,
+private deployment, reviewed endpoints/consent, and the live pilot remain
+gated; all operational WhatsApp traffic is dark.
 
 ## Objective
 
@@ -47,59 +50,51 @@ acceptance and deduplicates provider retries by `webhook_id`.
 | Agronomist | “A message can surface a crop-stage deviation quickly, but it cannot fabricate a completion, diagnosis, or intervention.” |
 | Operations lead | “I can see consent, delivery health, unresolved communications, and fallback failures without reading private conversations.” |
 
-## First release: weekly check-in plus daily farm reflection
+## First release: direct evidence and review, not automation
 
-The weekly workflow remains the low-frequency survey/follow-up lane. The new
-daily reflection is a separate `operational_campaign` lane: one approved
-template per farmer/allocation/local calendar day, no automatic reminder, and
-a 30-hour exact-reply window. Its fixed request is deliberately small:
+The intended field prompt is deliberately small: one current crop photo and a
+voice memo covering crop stage/work change, reported condition
+(`on_track`/`watch`/`urgent`), and requested help. That product design is not
+an enabled daily campaign or provider template. Transport-edge groups, provider
+campaigns/templates, broad enrollment, legacy portal-wide daily scheduling,
+and the code-defined weekly group agent are all off.
 
-1. Send one current crop photo.
-2. Send one voice memo answering: what crop stage/work changed, whether the
-   crop looks **on track / watch / urgent**, and what help is needed.
-3. A manager reviews the evidence and records the three answers plus a short
-   summary. Unstructured text, an image, or a transcript never writes canonical
-   farm truth by itself.
+1. A direct receipt is authenticated, sealed, and deduplicated before any
+   identity or media work.
+2. Current verified endpoint, portal role, relationship, allocation, consent,
+   and linked context determine whether it can proceed; ambiguity is review.
+3. Retained image/audio only may form a finite cited draft. Text/transcripts
+   stay private human evidence and never enter the AI boundary.
+4. An exact sender `yes` can create one normal review candidate; `no`, a
+   reaction, free prose, or an ambiguous token cannot.
+5. An authorized admin/owner alone publishes through the existing audited
+   canonical path. No message, draft, confirmation, or delivery status writes
+   farm truth automatically.
 
-The Farm tile shows two different scores. **Reported crop health** is a
-deterministic presentation of the reviewed condition (`on_track=80`,
-`watch=55`, `urgent=25`); it is not a diagnosis. **Evidence completeness** is
-20 points for each reviewed answer, 20 for at least one retained photo, and 20
-for at least one retained voice memo. The timeline streams media only through
-a manager-authorized same-origin endpoint; provider URLs, storage references,
+When an authorized admin publishes a reviewed reflection, the Farm tile can
+show two different scores. **Reported crop health** is a deterministic
+presentation of the reviewed condition (`on_track=80`, `watch=55`,
+`urgent=25`); it is not a diagnosis. **Evidence completeness** is 20 points
+for each reviewed answer, 20 for at least one retained photo, and 20 for at
+least one retained voice memo. The timeline streams media only through a
+manager-authorized same-origin endpoint; provider URLs, storage references,
 phone numbers, and credentials never reach the browser.
-
-1. A manager publishes one weekly farm-check workflow and, when needed, assigns a stage-critical work item using an approved purpose-specific WhatsApp template.
-2. FFL verifies current consent, locale, quiet-hours policy, and the approved sender identity; it sends only through the configured provider contract.
-3. The operator receives a concise Hindi/English prompt with the farm and requested action, and can choose **confirm**, **report a deviation**, **send evidence**, or **request a call-back**.
-4. FFL records the provider event once, preserves its source and evidence, and resolves it to the named work/allocation only when the relationship is unambiguous.
-5. A valid structured response creates the normal FFL signal/exception candidate; missing evidence, unclear location, or unrecognized intent goes to manager review.
-6. The responsible FFL user accepts, corrects, or rejects the candidate. Work, exception, decision, and audit state change only through their existing canonical paths.
-7. If the send fails, is suppressed by consent, or receives no response by the configured threshold, the manager sees the work still open and the fallback route is invoked.
-
-The weekly flow asks only for current crop stage/activity, on-track/watch/urgent condition, problem type, support request, and optional text/voice/photo evidence. The first implemented cadence is one initial approved template, reminders after 24 and 48 hours, and an internal escalation at the 72-hour response deadline. A correlated response, workflow pause, terminal initial-send suppression, or opt-out cancels every unsent follow-up. Every reminder rechecks current identity, relationship, consent, locale, quiet hours, workflow publication, sender capability, and the weekly frequency cap immediately before its one provider attempt.
 
 ### Implemented dark control plane
 
-- The private worker safely attempts weekly capture on every tick; the unique `(profile, allocation, workflow version, weekly window)` key makes repeated and concurrent scheduling idempotent.
-- Every captured run owns an immutable ordered step plan. Reminder interactions are bound once and use the existing exactly-once outbox and `ffl:` callback correlation. Unknown provider outcomes are never blindly retried.
-- The manager API can publish the bounded weekly workflow for an exact portal/template/day, inspect contact-free run and step state, pause a published version, and resolve an open escalation with a named actor and note.
-- Exact correlated replies close the run and suppress every unreserved reminder. Provider delivery alone never completes the survey or the farm record.
-- Text, voice, image, and document receipts can be sealed, retained, correlated,
-  and placed into human review. Daily photo/voice/text replies append to one
-  reflection run, the reviewed minimal answer model projects into the Farm
-  timeline, and audio/image bytes remain in private content-addressed storage.
-  Ordinary prose is never allowed to write farm facts.
-- The Campaigns manager surface reports inbound/outbound readiness separately,
-  shows contact-free delivery health and workflow state, streams authorized
-  reflection media, publishes the reviewed three-answer reflection, pauses
-  workflows, and resolves open escalations with a named note. Reviewing a
-  reflection closes its correlated message candidates atomically so the
-  generic inbox does not preserve already-completed work.
-- Proactive outbound remains visibly locked even when the inbound lane is
-  otherwise ready because the production LoopMessage adapter still refuses to
-  invent an unproven template request body. Sandbox evidence must drive that
-  final adapter implementation.
+- The private worker is the only process that handles sealed receipts, media
+  retention, sender health, optional interpretation, confirmation delivery,
+  and ordinary workflow outbox work. It reports content-free counters only.
+- Provider health is active only when the private worker's fresh snapshot is
+  HMAC-bound to the exact configured sender; the report exposes no sender or
+  fingerprint.
+- A code-defined weekly group agent can create a frozen-person workflow
+  audience, but it is disabled. Group membership is rechecked before ordinary
+  dispatch and final reservation; it is never a WhatsApp group chat or a role.
+- Ordinary proactive sends use `send_message`, not provider templates. They
+  require a reviewed `conversation-window-proven` reference, current sender
+  health, and all existing consent/quiet-hours/final-send gates. Unknown or
+  malformed provider outcomes are terminal `unknown`, never retried.
 
 ## Role contract
 
@@ -148,9 +143,14 @@ The original provider event remains attributable and append-only. Corrections ar
 
 ### Outbound reliability and human authority
 
-- A provider-approved template is required whenever the provider's conversation policy requires it. FFL versions templates, validates variables, records the initiating user/policy, and stops a send that has no valid template or consent.
+- Fortune does not invoke provider template or campaign APIs. The sole
+  implemented proactive path is an ordinary direct message guarded by explicit
+  account-level conversation-window proof, fresh sender-bound health, current
+  consent, quiet hours, workflow authority, and final-send reservation.
 - The product supports only direct operational communications: assigned-work prompts, safety/exception escalation, request-for-evidence, callback coordination, and non-material status acknowledgement. It does not run marketing, harvesting campaigns, generic chat, or group management.
-- Deterministic reminders use a published FFL rule and an approved template. Free-form replies, material decision requests, and any crop-intervention content require a named human review and send approval.
+- Free-form replies, material decision requests, and any crop-intervention
+  content require named human review and send approval. The weekly agent and
+  all automatic reminders are disabled until a separately reviewed activation.
 - Delivery, read, and button-response data are observable events. None of them closes work, resolves an exception, or counts as evidence of execution.
 - A hard failure or configurable no-response window escalates to the named fallback owner through FFL; it never changes the underlying work status to successful.
 
@@ -175,14 +175,19 @@ The original provider event remains attributable and append-only. Corrections ar
 
 - Render only context-specific, low-cognitive-load questions. Provider-supported buttons/lists/flows may collect an explicit intent; they may not create arbitrary fields or bypass signal-template validation.
 - A location, photo, voice note, document, or text becomes an immutable evidence artifact and candidate input. High-risk or ambiguous information remains human-reviewed; optional transcription/extraction is a cited draft, not a farm fact.
-- Every published result links to its communication event, template version, sender, consent, received time, evidence, allocation resolution, and accepting actor. Users can trace FFL facts outward without exposing unrelated thread content.
+- Every published result links to its communication event, sender fingerprint,
+  consent/context facts where applicable, received time, evidence, allocation
+  resolution, and accepting actor. Users can trace FFL facts outward without
+  exposing unrelated thread content.
 
 ## Success criteria
 
 - A consented field operator can report a material deviation with evidence in WhatsApp, and a manager can accept it into the canonical exception path without manual re-entry.
 - Replayed provider webhooks produce exactly one communication event and no duplicated signal, exception, or work transition.
-- An opt-out, invalid signature, unavailable template, undelivered prompt, or ambiguous sender is visible and cannot falsely show a work item as completed.
-- A manager can trace a WhatsApp-originated operating record to its provider event, consent, template/version, timestamps, and evidence in under two minutes.
+- An opt-out, invalid signature, unavailable ordinary-send gate, undelivered
+  prompt, or ambiguous sender is visible and cannot falsely show work complete.
+- A manager can trace a WhatsApp-originated operating record to its provider
+  event, sender/context proof, timestamps, and evidence in under two minutes.
 - The native field PWA remains fully usable when WhatsApp is unavailable, declined, delayed, or unsuitable.
 - An unknown number gains no authority; a mismatched sender, iMessage/SMS/RCS
   payload, group message, or forged authorization reaches no FFL domain data.
@@ -191,27 +196,28 @@ The original provider event remains attributable and append-only. Corrections ar
 
 ## Activation sequence
 
-1. Capture sanitized WhatsApp text, reaction, voice, image, opt-out, send, and
-   delivery/failure fixtures for the exact Fortune sender.
-2. Apply the FFL communications migrations and configure the private ingress,
-   receipt worker, receipt/context keys, and evidence storage.
-3. Import reviewed person/role/scope/phone/consent mappings; do not derive them from raw TrackWick party roles.
-4. Record the old LoopMessage dashboard webhook, configure the direct Fortune
-   URL and dedicated Authorization header, and verify readiness without values.
-5. Start with one OTP-activated admin and a separately verified communications
-   endpoint; keep campaigns and outbound disabled.
-6. Run direct inbound-only canaries. Confirm unknown contacts enter identity
-   review and known contacts resolve correctly.
-7. Apply migrations `0032_agro_communication_workflow_followups.sql` and
-   `0033_agro_daily_farm_reflections.sql`; enable one approved weekly template
-   and one approved daily-reflection template through the manager-only APIs.
-8. Start with two named admins, but activate a login only after that person's
-   phone completes the existing OTP binding. Review delivery, daily evidence,
-   scoring, opt-out, duplicate, and review-queue truth every day.
-9. Enroll additional reviewed endpoints only after zero cross-scope disclosures,
-   duplicate sends, or ambiguous automatic writes.
-10. Retire the old provider webhook configuration after the direct rail is
-    live-proven and the rollback window closes.
+1. Capture sanitized direct text, image/audio, reaction, lifecycle, ordinary
+   send, and status fixtures for the exact Fortune sender.
+2. Apply private migrations through `0042`, configure the private ingress,
+   worker, receipt/context/HMAC keys, and evidence storage, and record only
+   content-free deployment proof.
+3. Import reviewed person/role/scope/consent mappings; do not infer authority
+   from a raw contact or source party role.
+4. Record the old dashboard target and immutable deployment revision; configure
+   the direct Fortune HTTPS route and authorization only after private readiness
+   is independently proven.
+5. Complete normal OTP activation and separate endpoint verification for one
+   reviewed admin; keep all outbound, groups, campaigns, and automation off.
+6. Run one direct-text inbound canary. Confirm unknown contacts resolve only to
+   identity review and the approved endpoint resolves only under current scope.
+7. Test one image, one voice memo, and one reaction independently. A draft
+   needs exact sender confirmation and audited admin publication before truth.
+8. Add a second approved admin only through the normal identity/membership
+   flows; a phone number never grants a role or endpoint verification.
+9. Do not enable the weekly group agent or ordinary proactive sends until their
+   separate authority, proof, sender-health, and rollback review is complete.
+10. Retire the old dashboard target only after direct rail proof and its
+    rollback window close.
 
 ## Non-goals
 

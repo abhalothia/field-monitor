@@ -1,52 +1,60 @@
 # WhatsApp readiness report
 
-`ffl.communications.readiness` is a pure, manager-safe configuration report
-for the FFL LoopMessage lane. It does not read an environment, call a provider,
-or inspect/send any message. Its response has only booleans, stable gap codes,
-and the provider name; it never includes credentials, sender/contact addresses,
-receipt data, provider message IDs, media URLs, or message content.
+`ffl.communications.readiness` is a pure, manager-safe configuration report.
+It does not read a message, call LoopMessage, activate a sender, or expose a
+secret. Its response contains only booleans, stable gap codes, and the provider
+label—never credentials, sender/contact addresses, receipt data, provider IDs,
+attachment URLs, or content.
 
-This is a close-the-loop dispatch, evidence, and ownership readiness check. It
-does not replace existing Trackolap/Streamlit detection, coverage, or hotspot
-analytics; reviewed signals from those systems may later create FFL work, while
-their analytics remain separately attributable.
+The manager-only route is:
 
-The report is fail-closed. Real inbound remains ineligible until every check
-is true:
+```text
+GET /api/v1/communications/readiness
+```
 
-- organization API access is configured;
-- direct dashboard webhook authorization is configured;
-- the private receipt key is configured;
-- the 32+ byte context-token key is configured;
-- the dedicated FFL sender is configured;
-- the WhatsApp-only channel gate is enabled;
-- a reviewed `sandbox-verified` capability proof and its immutable reference
-  are present; and
-- the private FFL recovery worker is attested as installed and scheduled.
+It is not the provider webhook and cannot make a lane live.
 
-Proactive outbound additionally requires a implemented, sandbox-proven template
-transport. Until then the report can be `inbound_ready`, never fully `ready`.
+## Inbound eligibility
 
-`private_worker_attested` is a deployment-owned input. It must be supplied
-only by trusted deployment composition after the private Hetzner worker service
-and its timer are installed; it must not come from an HTTP request, browser, or
-Vercel/preview environment.
+`live_inbound_eligible` is true only when all of these deployment-owned facts
+are true:
 
-## Manager route
+- organization API credential present;
+- dashboard webhook authorization present;
+- private receipt key present;
+- 32+ byte context-token key present;
+- dedicated sender configured;
+- WhatsApp-only channel enabled;
+- literal `sandbox-verified` capability proof plus a bounded reviewed proof
+  reference present; and
+- the private worker is attested installed and scheduled.
 
-The manager-only `GET /api/v1/communications/readiness` route is implemented.
-It:
+This is still an eligibility report, not evidence that DNS, TLS, dashboard
+configuration, migrations, or a canary succeeded. The operator must record
+those facts separately in the activation record.
 
-1. use `Depends(require_manager)`;
-2. build `WhatsAppReadinessConfig.from_loopmessage_provider` from
-   `request.app.state.communication_provider`, the *boolean* presence of the
-   receipt key, and a deployment-owned worker attestation; and
-3. return `whatsapp_readiness(config)` directly.
+## Ordinary workflow eligibility
 
-It must not return a raw provider object or read/send/update provider state.
-The LoopMessage dashboard authorization terminates only at the private Fortune
-provider webhook and is not manager authentication.
+`live_outbound_eligible` additionally requires the ordinary workflow transport
+capability and, when required by that adapter, a current sender-health snapshot.
+The snapshot must be active, WhatsApp-active, at most ten minutes old, and
+bound to the exact configured `(provider, sender)` by the private HMAC key.
+Readiness exposes only `provider.health_current` and the stable
+`provider_health_not_current` gap; it never exposes the sender, HMAC, or check
+time.
 
-For the private deployment and WhatsApp sender-proof procedure, use the
-canonical [direct takeover guide](LOOPMESSAGE-DIRECT-TAKEOVER.md) and
+The report's `status` is:
+
+| Status | Meaning |
+|---|---|
+| `blocked` | An inbound prerequisite is absent. |
+| `inbound_ready` | All configuration eligibility is present, but ordinary workflow outbound is still gated. |
+| `ready` | Both inbound and ordinary-workflow configuration eligibility are present. It is not an activation or canary claim. |
+
+The report never makes provider campaigns/templates, group messaging, broad
+enrollment, legacy daily scheduling, automatic farm-truth publication, or the
+weekly code agent eligible. Those remain off.
+
+For deployment evidence, rollback, and the ordered canary procedure, use the
+[direct takeover guide](LOOPMESSAGE-DIRECT-TAKEOVER.md) and
 [LoopMessage runbook](LOOPMESSAGE-RUNBOOK.md).

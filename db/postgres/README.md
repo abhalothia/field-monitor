@@ -16,6 +16,13 @@ rows. SQLite remains the disposable test/preview target. Configure
 present; Vercel previews must not receive a production DSN. The application
 never applies this migration itself.
 
+The direct WhatsApp release requires the reviewed private communications
+migrations through `0042_agro_communication_sender_bound_provider_health.sql`
+in their repository order, including the coordinated group migrations `0036`
+and `0040`. Applying schema is not traffic activation: the private ingress,
+worker, secret-store configuration, exact sender proof, endpoint authority,
+and live canary remain separate fail-closed evidence gates.
+
 `0007_agro_field_capture.sql` follows the TrackOlap source-record migration
 (`0006`) and adds the private native field-capture pass/candidate ledger. It
 does not enable a browser identity, upload endpoint, public Data API, or

@@ -1,5 +1,10 @@
 # Fortune direct LoopMessage takeover
 
+**Current state: the adapter is source-tested and all operational traffic is
+dark.** The HTTPS hostname, DNS/TLS route, dashboard target, secret-store
+values, private worker, sandbox proof, and live canary must each be evidenced
+separately. This guide does not claim that any of them exists.
+
 ## Decision
 
 Fortune owns the LoopMessage WhatsApp rail end to end. LoopMessage calls the
@@ -33,24 +38,27 @@ channels are quarantined. A reaction is review-only context and cannot confirm
 work. Text, photos, and voice attachments can enter the existing review/evidence
 pipeline, but no inbound message writes canonical farm truth automatically.
 
-## Provider dashboard cutover
+## Provider dashboard cutover — only after private readiness
 
 Use a dedicated Fortune organization/sender. In the LoopMessage dashboard:
 
 1. Record the current webhook configuration and deployed Fortune revision as
    rollback evidence.
-2. Confirm the exact sender-name ID and its active WhatsApp capability. A phone
+2. Confirm that the private HTTPS route, worker, private `agro` migrations
+   through `0042`, receipt/context/evidence stores, and sender-bound health
+   HMAC key are independently evidenced.
+3. Confirm the exact sender-name ID and its active WhatsApp capability. A phone
    number is not a sender ID.
-3. Set every available message webhook (inbound, reaction, delivery, failure,
+4. Set every available message webhook (inbound, reaction, delivery, failure,
    scheduled/status lifecycle) to:
 
    ```text
    https://<private-ffl-host>/api/v1/communications/loopmessage/webhook
    ```
 
-4. Configure one high-entropy `Authorization` header value and store the same
+5. Configure one high-entropy `Authorization` header value and store the same
    value only as `FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION` on the Fortune host.
-5. Do not point the provider at Vercel or a developer laptop. The only valid
+6. Do not point the provider at Vercel or a developer laptop. The only valid
    target is the private Fortune ingress above.
 
 LoopMessage expects a response within 15 seconds and retries non-200 responses.
@@ -78,23 +86,27 @@ full environment contract remains in `LOOPMESSAGE-RUNBOOK.md`.
 
 ## First canary
 
-Keep campaigns/templates/outbound sends off. After Daksh completes the normal
+Keep provider campaigns/templates, broad enrollment, groups, weekly agent,
+legacy daily scheduling, and outbound workflow sends off. After the normal
 Fortune phone OTP and separate communications-endpoint verification, send one
 ordinary direct WhatsApp text. Prove, without message content or full numbers:
 
 - the provider received HTTP 200;
 - Fortune recorded one deduplicated receipt and processed it once;
 - the event resolved to the expected verified endpoint and portal authority;
-- no candidate or farm write occurred unless an exact reviewed interaction
-  required a review candidate;
+- no candidate or farm write occurred for this initial direct-text canary;
 - no other application recorded an intake, reply, or delivery.
 
-Then test one image, one voice note, and one reaction separately. Groups,
-campaigns, automatic writes, and broad enrollment remain off.
+Then test one image, one voice note, and one reaction separately. A retained
+image/audio can produce only a bounded media-only draft; it still requires an
+exact `yes` confirmation and an authorized admin review before publication.
+Text/transcripts do not enter the AI boundary. Groups, campaigns, automatic
+writes, and broad enrollment remain off.
 
 ## Rollback
 
 Pause Fortune outbound first if any accepted sends await callbacks. Disable the
-provider webhook, preserve its recorded dashboard state, then stop
-`ffl-loopmessage-ingress.service`. Restore the same Fortune target and header
-only after the deployment is healthy again.
+provider webhook or restore the recorded dashboard target, preserve its
+dashboard/revision evidence, then stop `ffl-loopmessage-ingress.service` and
+the worker timer. Restore only after a new private readiness and canary review;
+never resend an ambiguous delivery as rollback.

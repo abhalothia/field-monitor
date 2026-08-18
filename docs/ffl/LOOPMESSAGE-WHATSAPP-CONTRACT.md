@@ -1,63 +1,88 @@
 # LoopMessage WhatsApp contract boundary
 
-Status: **DIRECT ADAPTER SOURCE+TESTED; ACCOUNT/SENDER LIVE PROOF BLOCKED.**
+**State: source-tested; sandbox, deployment, and live-canary proof are all
+pending.** Nothing in this document enables traffic.
 
-Fortune's direct LoopMessage transport is implemented dark as of 17 August
-2026. LoopMessage can call Fortune's private webhook directly; Fortune verifies
-the dashboard Authorization value, exact WhatsApp sender/channel/direct-message
-shape, seals the receipt, and deduplicates by `webhook_id`. The private worker
-then resolves Fortune identity/RBAC/context and retains media.
+Fortune owns a deliberately narrow direct LoopMessage adapter. The only
+receiving route is the private Fortune ingress:
 
-This repository does not contain credentials for a named non-production
-LoopMessage sandbox account or an authorized test contact. No message was sent
-while establishing this boundary. Current public documentation establishes
-ordinary sends, WhatsApp channel selection, webhooks, attachments, reactions,
-and status lookup. It still does not establish a purpose-specific WhatsApp
-template request or a campaign request with an exact sender/channel binding,
-so proactive/template transport remains disabled.
+```text
+POST /api/v1/communications/loopmessage/webhook
+```
 
-## Required proof record
+The ingress authenticates the dashboard `Authorization` value, admits only the
+exact configured Fortune sender and direct WhatsApp shape, seals a minimal
+receipt, and deduplicates by `webhook_id`. It returns promptly; a private worker
+performs identity/context resolution, media retention, and all later work.
+Groups, other senders, non-WhatsApp channels, malformed payloads, and oversized
+bodies are quarantined. Unknown direct contacts are retained only for
+`identity_review` and gain no person, membership, endpoint, farm, or send
+authority.
 
-The table freezes the provider-neutral fields that downstream FFL code may use.
-It does not claim that the similarly named fields are LoopMessage JSON keys.
+## Evidence state is not activation state
 
-| Capability | Sandbox result | Required adapter field |
-|---|---|---|
-| Direct webhook auth/deduplication | SOURCE+TESTED; private deployment pending | Authorization header, `webhook_id` |
-| Inbound text | SOURCE+TESTED; exact sender/account canary pending | contact, message ID, text, sender, channel |
-| Reaction | SOURCE+TESTED as review-only context; canary pending | reacted-to message ID, reaction retained only in sealed receipt |
-| Delivery/status | SOURCE+TESTED; provider callback canary pending | provider message ID, status, passthrough |
-| Media | SOURCE+TESTED with HTTPS/SSRF/size bounds; real image/voice canary pending | opaque attachment reference |
-| Ordinary reply | SOURCE+TESTED with no-resend ambiguity; real in-window canary pending | contact, text, sender, WhatsApp channel, passthrough |
-| Proactive/template campaign | BLOCKED — no exact sender/channel/template wire contract | template ID, locale, parameter map, passthrough |
-| Opt-out | BLOCKED — exact provider/account behavior not observed | `opt_out` intent |
+| Capability | Source-tested | Sandbox-proven | Deployed | Live canary |
+|---|---|---|---|---|
+| Authenticated direct receipt and deduplication | Yes | No | No proof recorded | No |
+| Direct text, image/audio receipt, reaction, lifecycle projection | Yes | No | No proof recorded | No |
+| Retained-media interpretation and exact sender confirmation | Yes | Not applicable to provider wire | No proof recorded | No |
+| Admin read command and ordinary direct reply | Yes | No | No proof recorded | No |
+| Ordinary proactive workflow send | Yes, gated | No | No proof recorded | No |
+| Provider campaigns/templates/destructive APIs | Deliberately absent | No | Off | Off |
 
-## Frozen internal behavior
+“Source-tested” means deterministic tests exercise the code and fake provider;
+it is not an account, DNS, secret, sender, or production claim. A sandbox proof
+must record a reviewed, non-secret reference before the corresponding live gate
+can be eligible. Deployment means the private ingress, worker, migrations, and
+secret-store configuration have been independently evidenced. A live canary is
+one separately approved direct message with content-free receipt/worker
+evidence.
 
-- `CommunicationsProvider.send_template()` accepts contact, sender, provider
-  template ID, locale, a string parameter map, and passthrough context.
-- `FakeLoopMessageProvider` preserves those values and returns deterministic
-  provider message IDs without network access.
-- A normalized inbound event carries an optional `reply_to_message_id`, one of
-  the constrained FFL intents (or no intent), and opaque attachment references.
-- The deterministic fake recognizes exact `STOP` text as `opt_out` and accepts
-  the fake-only top-level `reply_to_message_id` used by contract tests.
-- The real adapter uses a reaction's documented message ID only to resolve
-  context. A reaction never confirms work, writes farm truth, or closes the
-  interaction.
-- The real adapter deliberately returns no ordinary reply correlation or
-  inferred opt-out mapping and refuses template sends because those exact
-  provider/account behaviors remain unverified.
-- Raw payloads, contact addresses, and remote media URLs remain available only
-  during sealed-receipt processing; routine event storage receives redacted
-  metadata and opaque references.
+## Frozen direct wire subset
 
-## Evidence needed to unblock
+The typed client follows LoopMessage's published
+[credentials](https://loopmessage.com/apidocs/credentials),
+[send](https://loopmessage.com/apidocs/send-message),
+[webhooks](https://loopmessage.com/apidocs/conversation-api-webhooks), and
+[status](https://loopmessage.com/apidocs/statuses) references. Fortune uses a
+small, fail-closed subset: ordinary `send_message` with the exact configured
+sender and `whatsapp` channel; direct inbound, image/audio attachment
+references, reaction context, and lifecycle/status projections; sender-status
+lookup for worker-owned health; and the dashboard webhook authorization value.
 
-Using a named, non-production LoopMessage sandbox account and authorized test
-contact, capture immutable non-secret evidence for every pending row above. Record
-the sandbox account label, UTC observation time, API/version reference, sanitized
-request/response field paths, configured sender callback behavior, and provider
-message/event IDs in redacted form. Only then may the real adapter map and send
-the verified template payload. Credentials, full phone numbers, message content,
-raw payloads, and remote media URLs must not be committed.
+The adapter does not call campaign, template, audience mutation, sender
+mutation, contact-enrollment, or destructive provider APIs. It never infers a
+provider opt-out from ordinary prose. A reaction is context only: it cannot
+confirm a draft, close work, establish consent, or write farm truth.
+
+Raw contacts, message text, provider payloads, attachment URLs, credentials,
+and secret values are sealed/private and do not enter normal event records,
+metrics, readiness, manager routes, or this repository.
+
+## Governed interpretation and confirmation
+
+Only retained image/audio evidence may reach the optional Gemini boundary.
+Text and transcripts never cross that boundary; they route to human review.
+The model emits a bounded finite observation draft, not prose, advice, or a
+write. Every observation draft requires an exact sender `yes`/`no` confirmation.
+`yes` creates a normal review candidate only after current endpoint, membership,
+role, relationship, allocation, and linked-context checks. `no`, a reaction,
+free text, a wrong token, or an ambiguous open draft creates no candidate.
+
+Neither interpretation nor confirmation creates a signal, reflection event,
+outbound workflow, or canonical farm fact. An authorized admin/owner uses the
+existing reviewed, audited publication path for any canonical result.
+
+## Ordinary proactive boundary
+
+An ordinary proactive workflow send is a separate, dark capability. It needs
+the normal direct transport proof plus a reviewed
+`conversation-window-proven` proof and bounded proof reference, a current
+active WhatsApp sender-health snapshot bound with a private HMAC to the exact
+configured sender, current consent/quiet-hours/context authority, and the
+existing workflow/outbox final-send gate. An ambiguous or malformed provider
+result is terminal `unknown`; it is never retried automatically.
+
+The weekly code-defined group agent remains disabled. Transport-edge groups,
+broad enrollment, provider campaigns/templates, legacy portal-wide daily
+scheduling, automatic farm-truth writes, and all traffic are off.

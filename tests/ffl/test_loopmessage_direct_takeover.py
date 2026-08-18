@@ -115,3 +115,34 @@ def test_reaction_targets_context_but_never_becomes_an_instruction():
 
     assert event["reply_to_message_id"] == "provider-message-1"
     assert event["intent"] is None
+
+
+def test_direct_dark_path_never_enables_template_campaign_or_farm_truth(tmp_path):
+    provider = _provider()
+    app = create_app(
+        str(tmp_path / "dark-path.db"),
+        communication_provider=provider,
+        communication_receipt_key="private-receipt-key",
+        communication_context_token_key="private-context-token-key-value",
+    )
+
+    # A direct event can be durably processed while still having no approved
+    # endpoint/context. That must not turn provider capability into a campaign,
+    # candidate, or canonical farm write.
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/communications/loopmessage/webhook",
+            json=_payload(webhook_id="dark-path-webhook", message_id="dark-path-message"),
+            headers={"Authorization": "direct-webhook-secret"},
+        )
+        assert response.json()["status"] == "accepted"
+        assert process_pending_communications(
+            app.state.conn, provider, "private-receipt-key",
+        ) == 1
+        assert app.state.conn.execute(
+            "SELECT count(*) FROM communication_candidates",
+        ).fetchone()[0] == 0
+        assert app.state.conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 0
+
+    assert provider.whatsapp_template_transport_enabled is False
+    assert not hasattr(provider, "send_campaign")
