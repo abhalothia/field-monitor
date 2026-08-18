@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 from ffl.communications import persistence
 from ffl.communications.campaigns import complete_workflow_response
 from ffl.communications.commands import execute_admin_read_command
+from ffl.communications.identity import resolve_communication_endpoint
 from ffl.communications.interactions import (
     find_interaction_for_inbound,
     mark_interaction_responded,
@@ -96,7 +97,12 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         execute_admin_read_command(
             conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
         )
-        if event.get("event_type") == "message_inbound"
+        if (
+            event.get("event_type") == "message_inbound"
+            and not attachments
+            and isinstance(event.get("text"), str)
+            and event["text"].strip()
+        )
         else None
     )
     if admin_query is not None:
@@ -124,6 +130,19 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         context_token_hash=event.get("_ffl_context_token_hash"),
     )
     if interaction is None:
+        # An ordinary direct media update is eligible only when the endpoint's
+        # *current* Fortune authority resolves to exactly one allocation.  No
+        # contact, prose, or media itself supplies identity/scope.  Admins,
+        # unknown identities, groups, and ambiguous field coverage remain a
+        # human context review.
+        context = _unprompted_interpretation_context(conn, provider.name, endpoint, event)
+        if context is not None:
+            profile_id, allocation_id = context
+            persistence.create_interpretation_job(
+                conn, event_id, None, None, profile_id, endpoint["id"], allocation_id,
+                endpoint["person_id"],
+            )
+            return _review(conn, event_id, "context_review", "interpretation_pending")
         return _review(conn, event_id, "context_review", "interaction_unresolved")
 
     # A reaction is useful timeline/context evidence, but it is never an
@@ -228,6 +247,47 @@ def _endpoint_for_stored_event(conn, provider, stored_event: Dict[str, Any]) -> 
         (endpoint_id, provider.name),
     ).fetchone()
     return dict(row) if row is not None else None
+
+
+def _unprompted_interpretation_context(
+    conn, provider_name: str, endpoint: Dict[str, Any], event: Dict[str, Any],
+) -> Optional[tuple[str, str]]:
+    """Return one verified farmer/worker profile+allocation for direct media.
+
+    This remains intentionally stricter than endpoint lookup: one person can
+    have more than one profile or allocation, and neither ambiguity is safe to
+    resolve from a WhatsApp message.  The later worker repeats the same
+    authority and relational checks immediately before model I/O.
+    """
+    if (
+        event.get("event_type") != "message_inbound"
+        or not isinstance(event.get("attachments"), list)
+        or not event["attachments"]
+    ):
+        return None
+    profiles = conn.execute(
+        """SELECT profile.id, profile.portal_id
+           FROM communication_profiles profile
+           JOIN communication_endpoint_verifications verification
+             ON verification.profile_id = profile.id
+            AND verification.endpoint_id = ?
+            AND verification.status = 'active'
+           WHERE profile.person_id = ? AND profile.status = 'active'""",
+        (endpoint["id"], endpoint["person_id"]),
+    ).fetchall()
+    matches: list[tuple[str, str]] = []
+    for profile in profiles:
+        resolution = resolve_communication_endpoint(
+            conn, provider_name, endpoint["address"], profile["portal_id"],
+        )
+        if (
+            resolution.state in {"eligible_farmer", "eligible_field_worker"}
+            and resolution.person_id == endpoint["person_id"]
+            and resolution.endpoint_id == endpoint["id"]
+            and len(resolution.allocation_ids) == 1
+        ):
+            matches.append((profile["id"], resolution.allocation_ids[0]))
+    return matches[0] if len(matches) == 1 else None
 
 
 def _intent(event: Dict[str, Any]) -> Optional[str]:

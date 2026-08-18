@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS agro_communication_interpretations (
     )),
     claim_token TEXT,
     claim_expires_at TIMESTAMPTZ,
+    attempt_started_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
     CHECK ((status = 'awaiting_confirmation' AND draft_json IS NOT NULL)
@@ -52,7 +53,9 @@ CREATE INDEX IF NOT EXISTS agro_idx_communication_interpretations_actor
     ON agro_communication_interpretations (actor_person_id);
 CREATE INDEX IF NOT EXISTS agro_idx_communication_interpretations_claimable
     ON agro_communication_interpretations (status, claim_expires_at, created_at, id)
-    WHERE status IN ('pending', 'waiting_for_evidence');
+    WHERE status IN ('pending', 'waiting_for_evidence')
+      AND claim_token IS NULL
+      AND attempt_started_at IS NULL;
 
 CREATE OR REPLACE FUNCTION agro_reject_communication_interpretation_capture_mutation()
 RETURNS trigger

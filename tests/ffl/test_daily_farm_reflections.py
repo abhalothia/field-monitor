@@ -220,3 +220,63 @@ def test_daily_reflection_queues_an_exact_unstructured_photo_for_sender_confirma
     ).fetchone()
     assert job["interaction_run_id"] == run.interaction_run_id
     assert job["status"] == "pending"
+
+
+def test_unprompted_direct_media_queues_only_unique_farmer_scope(ffl_db, crop_allocation):
+    admin, farmer, _farm, profile, endpoint, _workflow = _context(ffl_db, crop_allocation)
+    provider = FakeLoopMessageProvider()
+
+    def route(event_id, inbound_endpoint, contact):
+        stored, _created = persistence.record_event_with_receipt(
+            ffl_db, "loopmessage", event_id, event_id + "-message", "message_inbound",
+            contact, inbound_endpoint["id"], {"message_type": "attachments"}, "sealed-receipt",
+        )
+        return process_inbound_event(
+            ffl_db, provider,
+            {
+                "event_id": event_id, "message_id": event_id + "-message",
+                "event_type": "message_inbound", "contact": contact, "text": "",
+                "message_type": "attachments", "attachments": ["https://provider.invalid/opaque"],
+                "reply_to_message_id": None, "passthrough": None, "raw": {},
+            }, stored,
+        ), stored
+
+    unique, unique_stored = route("unprompted-unique", endpoint, "+15550100002")
+    assert unique.kind == "context_review"
+    unique_job = ffl_db.execute(
+        "SELECT interaction_run_id, reflection_id, profile_id, allocation_id FROM communication_interpretations WHERE event_id = ?",
+        (unique_stored["id"],),
+    ).fetchone()
+    assert tuple(unique_job) == (None, None, profile["id"], crop_allocation.id)
+
+    block = repository.create_operational_block(
+        ffl_db, crop_allocation.operating_unit_id, "Second Direct Block", 2.0,
+    )
+    season = repository.create_season(
+        ffl_db, crop_allocation.operating_unit_id, "Direct Scope Season", "2026-06-01", "2026-11-30",
+    )
+    repository.create_crop_allocation(
+        ffl_db, crop_allocation.operating_unit_id, block.id, season.id, "Maize", None, 2.0,
+    )
+    repository.create_person_operating_relationship(
+        ffl_db, farmer.id, "operating_unit", crop_allocation.operating_unit_id, "grower", "2026-08-01",
+        reviewed_by_person_id=admin.id,
+    )
+    ambiguous, ambiguous_stored = route("unprompted-ambiguous", endpoint, "+15550100002")
+    assert ambiguous.kind == "context_review"
+    assert ffl_db.execute(
+        "SELECT COUNT(*) FROM communication_interpretations WHERE event_id = ?", (ambiguous_stored["id"],),
+    ).fetchone()[0] == 0
+
+    admin_profile = persistence.create_communication_profile(
+        ffl_db, "daily-portal", admin.id, "en-US", "America/New_York",
+    )
+    admin_endpoint = persistence.verify_endpoint(
+        ffl_db, admin_profile["id"], "loopmessage", "+15550100001", "reviewed roster", admin.id,
+    )
+    admin_outcome, admin_stored = route("unprompted-admin", admin_endpoint, "+15550100001")
+    assert admin_outcome.kind == "context_review"
+    assert ffl_db.execute(
+        "SELECT COUNT(*) FROM communication_interpretations WHERE event_id = ?", (admin_stored["id"],),
+    ).fetchone()[0] == 0
+    assert ffl_db.execute("SELECT COUNT(*) FROM communication_candidates").fetchone()[0] == 0

@@ -129,5 +129,10 @@ event ledger for retained image/audio interpretation. It stores opaque evidence
 references/digests and validated typed drafts only; sealed receipts remain the
 only raw-message store. A job cannot create a candidate, signal, exception, or
 farm-reflection event until later sender-confirmation and manager-review paths.
+An interpreter attempt is durably fenced before model I/O; an expired worker
+lease becomes terminal human review rather than a second model call. Only a
+currently verified farmer/field-worker with exactly one active allocation may
+queue an unprompted direct-media observation; admins and ambiguous scopes stay
+in human review.
 Apply it after `0033`; it remains outside the Data API and does not enable the
 interpreter or WhatsApp traffic.

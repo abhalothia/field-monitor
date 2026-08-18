@@ -9,7 +9,6 @@ from ffl.communications import private
 from ffl.communications.communication_interpreter import (
     InterpretationEvidence, InterpretationRequest, InterpretationResult,
 )
-from ffl.communications.identity import resolve_communication_endpoint
 from ffl.communications.inbound import process_inbound_event
 from ffl.communications.outbox import (
     dispatch_ready_interaction,
@@ -372,6 +371,9 @@ def process_pending_interpretations(
     counts = {"drafted": 0, "review_required": 0, "waiting_for_evidence": 0}
     if not getattr(interpreter, "enabled", False):
         return counts
+    # A remote model call is non-idempotent.  If a worker crashes after
+    # leasing a job, review it instead of making a second call after expiry.
+    counts["review_required"] += persistence.expire_interpretation_claims(conn)
     for queued in persistence.pending_interpretation_jobs(conn):
         job = persistence.claim_interpretation_job(conn, queued["id"])
         if job is None:
@@ -380,11 +382,14 @@ def process_pending_interpretations(
         # joined context selected before the claim for revalidation below.
         job = {**queued, **job}
         outcome = _interpret_claimed_job(conn, receipt_key, interpreter, job)
-        counts[outcome] += 1
+        if outcome is not None:
+            counts[outcome] += 1
     return counts
 
 
-def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpreter: Any, job: Dict[str, Any]) -> str:
+def _interpret_claimed_job(
+    conn: sqlite3.Connection, receipt_key: str, interpreter: Any, job: Dict[str, Any],
+) -> Optional[str]:
     """Evaluate one leased job, converting every insufficiency to review.
 
     No exception path can create a candidate or retry a model result.  A lease
@@ -393,21 +398,21 @@ def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpret
     """
     token = job.get("claim_token")
     if not isinstance(token, str):
-        return "review_required"
+        return None
     refs: list[Dict[str, str]] = []
     try:
-        if not _interpretation_authority_is_current(conn, job):
+        if not persistence.interpretation_context_is_current(conn, job):
             return _finish_review(conn, job, token, refs)
         # A production event always has a sealed receipt.  Verify its
         # integrity inside this private worker but deliberately discard raw
         # text/transcript/payload before the model boundary.
-        receipt = conn.execute(
-            "SELECT ciphertext FROM communication_receipts WHERE event_id = ?", (job["event_id"],),
-        ).fetchone()
-        if receipt is not None:
-            if not receipt_key:
-                return _finish_review(conn, job, token, refs)
-            private.open_receipt(receipt_key, receipt["ciphertext"])
+        receipts = conn.execute(
+            "SELECT ciphertext, status FROM communication_receipts WHERE event_id = ?", (job["event_id"],),
+        ).fetchall()
+        if len(receipts) != 1 or receipts[0]["status"] != "processed" or not receipt_key:
+            return _finish_review(conn, job, token, refs)
+        if type(private.open_receipt(receipt_key, receipts[0]["ciphertext"])) is not dict:
+            return _finish_review(conn, job, token, refs)
         attachments = conn.execute(
             """SELECT attachment.id, attachment.media_type, attachment.status,
                       artifact.id AS evidence_id, artifact.content_hash, artifact.storage_reference
@@ -419,11 +424,13 @@ def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpret
         ).fetchall()
         if not attachments:
             return _finish_review(conn, job, token, refs)
+        if any(row["status"] == "failed" for row in attachments):
+            return _finish_review(conn, job, token, refs)
         if any(row["status"] == "unavailable" for row in attachments):
-            persistence.finish_interpretation_job(
+            completed = persistence.finish_interpretation_job(
                 conn, job["id"], token, status="waiting_for_evidence", evidence_refs=refs,
             )
-            return "waiting_for_evidence"
+            return "waiting_for_evidence" if completed else None
         if any(row["status"] != "retained" or not row["evidence_id"] for row in attachments):
             return _finish_review(conn, job, token, refs)
         store = evidence_store_from_environment()
@@ -444,10 +451,6 @@ def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpret
             event_id=job["event_id"], allocation_id=job["allocation_id"],
             actor_role=_actor_role(conn, job), evidence=tuple(media),
         )
-        result = interpreter.interpret(request)
-        if type(result) is not InterpretationResult:
-            return _finish_review(conn, job, token, refs)
-        projection = _draft_projection(result)
         evidence_digest = hashlib.sha256(
             json.dumps(refs, sort_keys=True, separators=(",", ":")).encode("utf-8"),
         ).hexdigest()
@@ -456,39 +459,63 @@ def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpret
                         "actor_role": request.actor_role, "evidence_digest": evidence_digest},
                        sort_keys=True, separators=(",", ":")).encode("utf-8"),
         ).hexdigest()
+        interpreter_version, model = _interpreter_metadata(interpreter)
+        # Re-resolve exact profile/endpoint/allocation/reflection bindings and
+        # persist a durable input/version fence immediately before I/O.
+        if not persistence.interpretation_context_is_current(conn, job):
+            return _finish_review(conn, job, token, refs)
+        if not persistence.record_interpretation_attempt(
+            conn, job["id"], token, evidence_refs=refs, evidence_digest=evidence_digest,
+            input_digest=input_digest, interpreter_version=interpreter_version, model=model,
+        ):
+            return None
+        if not persistence.interpretation_claim_is_current(conn, job["id"], token):
+            return None
+        result = interpreter.interpret(request)
+        if type(result) is not InterpretationResult:
+            return _finish_review(conn, job, token, refs)
+        if not _media_only_citations(result, refs):
+            return _finish_review(conn, job, token, refs)
+        projection = _draft_projection(result)
         output_digest = hashlib.sha256(
             json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8"),
         ).hexdigest()
-        persistence.finish_interpretation_job(
+        completed = persistence.finish_interpretation_job(
             conn, job["id"], token, status="awaiting_confirmation", evidence_refs=refs,
             evidence_digest=evidence_digest, input_digest=input_digest, output_digest=output_digest,
-            draft_json=projection, interpreter_version=result.adapter_version, model=result.model,
+            draft_json=projection, interpreter_version=interpreter_version, model=model,
         )
-        return "drafted"
+        return "drafted" if completed else None
     except Exception:
         return _finish_review(conn, job, token, refs)
 
 
-def _finish_review(conn: sqlite3.Connection, job: Dict[str, Any], token: str, refs: list[Dict[str, str]]) -> str:
-    persistence.finish_interpretation_job(
+def _finish_review(
+    conn: sqlite3.Connection, job: Dict[str, Any], token: str, refs: list[Dict[str, str]],
+) -> Optional[str]:
+    completed = persistence.finish_interpretation_job(
         conn, job["id"], token, status="review_required", evidence_refs=refs,
     )
-    return "review_required"
+    return "review_required" if completed else None
 
 
-def _interpretation_authority_is_current(conn: sqlite3.Connection, job: Dict[str, Any]) -> bool:
-    """Re-resolve profile, endpoint, role, and allocation just before AI I/O."""
-    resolution = resolve_communication_endpoint(
-        conn, job["provider"], job["address"], job["portal_id"], job["allocation_id"],
-        received_at=job["received_at"],
-    )
-    allowed = {"eligible_farmer", "eligible_field_worker"}
-    return (
-        resolution.state in allowed
-        and resolution.person_id == job["actor_person_id"]
-        and resolution.endpoint_id == job["endpoint_id"]
-        and resolution.allocation_ids == (job["allocation_id"],)
-    )
+def _interpreter_metadata(interpreter: Any) -> tuple[str, str]:
+    """Capture bounded configured adapter/model identity before model I/O."""
+    version = getattr(interpreter, "version", None)
+    if not isinstance(version, str) or not version or len(version) > 200:
+        raise ValueError("interpreter version is required before model I/O")
+    model = getattr(interpreter, "model", version)
+    if not isinstance(model, str) or not model or len(model) > 200:
+        model = version
+    return version, model
+
+
+def _media_only_citations(result: InterpretationResult, refs: list[Dict[str, str]]) -> bool:
+    """Require all v1 claim citations to name retained media, never event text."""
+    allowed = {reference["evidence_id"] for reference in refs}
+    citations = result.draft.citations.values()
+    uncertainty_citations = (item.citations for item in result.draft.uncertainties)
+    return all(set(group) <= allowed for group in (*citations, *uncertainty_citations))
 
 
 def _actor_role(conn: sqlite3.Connection, job: Dict[str, Any]) -> str:
