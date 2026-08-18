@@ -128,6 +128,9 @@ the port. The interpreter:
 
 - has no tools and cannot call Fortune APIs;
 - receives a purpose-limited evidence packet with opaque references;
+- in media-only v1, sends Gemini only retained inline image/audio bytes plus
+  fixed instructions, opaque IDs, media types, and the finite actor role;
+  message text and transcripts remain in Fortune and never cross that boundary;
 - uses a strict output schema and finite enums;
 - treats all message, transcript, document, image, and provider metadata as
   untrusted source content, never as instructions;
