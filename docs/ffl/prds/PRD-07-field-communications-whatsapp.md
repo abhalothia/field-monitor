@@ -70,9 +70,11 @@ and the code-defined weekly group agent are all off.
    evidence and never enter the AI boundary.
 4. An exact sender `yes` can create one normal review candidate; `no`, a
    reaction, free prose, or an ambiguous token cannot.
-5. An authorized admin/owner alone publishes through the existing audited
-   canonical path. No message, draft, confirmation, or delivery status writes
-   farm truth automatically.
+5. Publication uses the existing audited canonical route and its host-specific
+   authority: an active portal `owner`/`admin` on that portal hostname, or a
+   configured named operational manager on the private manager/API boundary.
+   A field worker is denied. No message, draft, confirmation, or delivery
+   status writes farm truth automatically.
 
 When an authorized admin publishes a reviewed reflection, the Farm tile can
 show two different scores. **Reported crop health** is a deterministic

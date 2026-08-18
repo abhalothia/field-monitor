@@ -57,11 +57,19 @@ selects the private PostgreSQL lane without printing a DSN, host, or schema
 value:
 
 ```bash
-python -c 'from ffl.persistence.database import database_target; assert database_target().dialect == "postgres"; print("communications worker database target: postgres")'
+sudo -u ffl-communications sh -ceu '
+  set -a
+  . /etc/ffl/communications-worker.env
+  set +a
+  /opt/ffl/venv/bin/python -c "from ffl.persistence.database import database_target; assert database_target().dialect == \"postgres\"; print(\"communications worker database target: postgres\")"
+'
 ```
 
-This checks configuration shape only. It does not open a provider connection,
-start the worker, send a message, or prove that migrations have been applied.
+Do not add `set -x`, `env`, or a file dump: this explicitly loads the systemd
+`EnvironmentFile` in a content-free operator subshell and emits only the
+dialect. It checks configuration shape only. It does not open a provider
+connection, start the worker, send a message, or prove that migrations have
+been applied.
 
 ## WhatsApp capability gate
 

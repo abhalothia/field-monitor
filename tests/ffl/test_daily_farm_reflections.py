@@ -1,23 +1,63 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
+from fastapi.testclient import TestClient
+
+from ffl.app import create_app
 from ffl.communications import persistence
+from ffl.communications.communication_interpreter import (
+    InterpretationRequest, InterpretationResult, validate_interpretation,
+)
 from ffl.communications.fake import FakeLoopMessageProvider
 from ffl.communications.inbound import process_inbound_event
 from ffl.communications.interactions import record_interaction_dispatch
+from ffl.communications.ports import AttachmentContent
 from ffl.communications.reflections import (
-    capture_reflection_candidate,
     farm_reflection_timeline,
     publish_daily_reflection_workflow,
-    reflection_review_queue,
-    review_reflection,
     schedule_due_daily_reflections,
 )
 from ffl.communications.worker import run_once
 from ffl.persistence import repository
-from ffl.services.evidence import retain_evidence
-from ffl.services.evidence_store import LocalEvidenceStore
-from ffl.services.farm_profiles import farm_record
+from ffl.portal_auth import VerifiedPhone
+
+
+class _JourneyPhoneProvider:
+    """Minimal OTP boundary for the authenticated portal-route assertion."""
+
+    configured = True
+    delivery_channel = "whatsapp"
+
+    def request_code(self, phone_e164):
+        self.requested_phone = phone_e164
+
+    def verify_code(self, phone_e164, code):
+        assert code == "123456"
+        return VerifiedPhone(auth_subject="daily-admin", phone_e164=phone_e164)
+
+
+class _MediaOnlyJourneyInterpreter:
+    """A deterministic adapter that can see only retained image/audio evidence."""
+
+    enabled = True
+    model = "journey-test-model"
+    adapter_version = "journey-v1"
+
+    def __init__(self):
+        self.requests = []
+
+    def interpret(self, request: InterpretationRequest):
+        self.requests.append(request)
+        evidence_id = request.evidence[0].evidence_id
+        payload = {
+            "condition": "watch",
+            "support_requested": True,
+            "citations": {"condition": [evidence_id], "support_requested": [evidence_id]},
+            "uncertainties": [{"code": "diagnosis_not_made", "citations": [evidence_id]}],
+        }
+        return InterpretationResult(
+            validate_interpretation(payload, request), self.model, self.adapter_version,
+        )
 
 
 def _context(conn, crop_allocation):
@@ -122,82 +162,195 @@ def test_worker_never_uses_legacy_portal_wide_daily_scheduler(ffl_db, crop_alloc
     assert provider.sent == []
 
 
-def test_reviewed_multimodal_reflection_drives_farm_timeline(
-    ffl_db, crop_allocation, tmp_path: Path,
+def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publication(
+    tmp_path: Path, monkeypatch,
 ):
-    admin, _farmer, farm, _profile, endpoint, _workflow = _context(ffl_db, crop_allocation)
-    run = schedule_due_daily_reflections(
-        ffl_db, "2026-08-11T13:00:00+00:00",
-    )[0]
-    reflection_id = ffl_db.execute(
-        "SELECT id FROM communication_farm_reflections WHERE workflow_run_id = ?", (run.id,),
-    ).fetchone()["id"]
-    store = LocalEvidenceStore(tmp_path / "evidence")
-    for index, (media_type, content) in enumerate((
-        ("image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
-        ("audio/wav", b"RIFFsample-daily-voice-note"),
-    )):
-        event_id = "daily-event-" + str(index)
-        candidate_id = "daily-candidate-" + str(index)
-        attachment_id = "daily-attachment-" + str(index)
-        ffl_db.execute(
-            """INSERT INTO communication_events
-               (id, provider, provider_event_id, provider_message_id, event_type,
-                contact_fingerprint, endpoint_id, envelope_json, status, received_at)
-               VALUES (?, 'loopmessage', ?, ?, 'message.received', ?, ?, '{}', 'processed', ?)""",
-            (event_id, event_id, event_id, "0" * 64, endpoint["id"], "2026-08-11T14:00:00+00:00"),
-        )
-        ffl_db.execute(
-            """INSERT INTO communication_candidates
-               (id, event_id, prompt_id, allocation_id, work_item_id, endpoint_id, kind,
-                status, draft_json, created_at)
-               VALUES (?, ?, NULL, ?, NULL, ?, 'signal', 'review', '{}', ?)""",
-            (candidate_id, event_id, crop_allocation.id, endpoint["id"], "2026-08-11T14:00:00+00:00"),
-        )
-        ffl_db.execute(
-            """INSERT INTO communication_attachments
-               (id, event_id, source_reference, media_type, status, attempts,
-                last_attempt_at, last_error, created_at)
-               VALUES (?, ?, ?, ?, 'retained', 1, ?, NULL, ?)""",
-            (attachment_id, event_id, "f" * 64, media_type, "2026-08-11T14:00:00+00:00", "2026-08-11T14:00:00+00:00"),
-        )
-        artifact = retain_evidence(
-            ffl_db, content, media_type, created_by_person_id=admin.id, store=store,
-        )
-        ffl_db.execute(
-            "INSERT INTO communication_evidence_links VALUES (?, ?, ?)",
-            (attachment_id, artifact.id, "2026-08-11T14:00:00+00:00"),
-        )
-        ffl_db.commit()
-        assert capture_reflection_candidate(
-            ffl_db, interaction_run_id=run.interaction_run_id,
-            event_id=event_id, candidate_id=candidate_id,
-        ) == reflection_id
-
-    reviewed = review_reflection(
-        ffl_db, reflection_id, reviewer_id=admin.id,
-        crop_stage="Tillering; irrigation checked",
-        condition="on_track",
-        support_needed="No help needed today",
-        summary="Rice canopy is even and the farmer reports normal water depth.",
+    """Prove the dark journey without seeding receipts, media, drafts, or review writes."""
+    receipt_key = "journey-receipt-key"
+    context_key = "journey-context-key-is-at-least-thirty-two-bytes"
+    evidence_dir = tmp_path / "journey-evidence"
+    monkeypatch.setenv("FFL_EVIDENCE_DIR", str(evidence_dir))
+    monkeypatch.setenv("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY", context_key)
+    provider = FakeLoopMessageProvider(webhook_authorization="journey-webhook-secret")
+    phone_provider = _JourneyPhoneProvider()
+    interpreter = _MediaOnlyJourneyInterpreter()
+    app = create_app(
+        str(tmp_path / "journey.db"), communication_provider=provider,
+        communication_receipt_key=receipt_key, communication_context_token_key=context_key,
+        manager_api_token="journey-manager-token", portal_auth_provider=phone_provider,
+        portal_session_secret="journey-portal-signing-secret",
     )
 
-    assert reviewed["reported_health_score"] == 80
-    assert reviewed["evidence_completeness_score"] == 100
-    assert {item["kind"] for item in reviewed["media"]} == {"photo", "voice"}
-    timeline = farm_reflection_timeline(ffl_db, farm.id)
-    assert timeline["latest"]["reported_health_score"] == 80
-    record = farm_record(ffl_db, farm.id)
-    assert record is not None
-    assert record["reflections"]["items"][0]["summary"].startswith("Rice canopy")
-    assert record["updates"][0]["kind"] == "daily_farm_reflection"
-    assert reflection_review_queue(ffl_db, portal_id="daily-portal") == ()
-    candidate_states = ffl_db.execute(
-        "SELECT status, accepted_record_type, accepted_record_id FROM communication_candidates",
-    ).fetchall()
-    assert {row["status"] for row in candidate_states} == {"accepted"}
-    assert {row["accepted_record_type"] for row in candidate_states} == {"farm_reflection"}
-    assert {row["accepted_record_id"] for row in candidate_states} == {reflection_id}
+    with TestClient(app, base_url="https://fortune.agroceo.com") as portal_client:
+        unit = repository.create_operating_unit(app.state.conn, "Journey Unit")
+        block = repository.create_operational_block(app.state.conn, unit.id, "Journey Block", 5.0)
+        season = repository.create_season(
+            app.state.conn, unit.id, "Journey Season", "2026-08-01", "2026-12-31",
+        )
+        allocation = repository.create_crop_allocation(
+            app.state.conn, unit.id, block.id, season.id, "Rice", "Journey", 5.0,
+        )
+        admin, farmer, farm, _profile, endpoint, _workflow = _context(
+            app.state.conn, allocation,
+        )
+        app.state.conn.execute(
+            "UPDATE customer_portals SET hostname = 'fortune.agroceo.com' WHERE id = 'daily-portal'",
+        )
+        app.state.conn.commit()
+        run = schedule_due_daily_reflections(
+            app.state.conn, "2098-08-11T13:00:00+00:00",
+        )[0]
+        record_interaction_dispatch(app.state.conn, run.interaction_run_id, "journey-prompt")
+        reflection_id = app.state.conn.execute(
+            "SELECT id FROM communication_farm_reflections WHERE workflow_run_id = ?", (run.id,),
+        ).fetchone()["id"]
+        provider.attachments = {
+            "https://media.example.invalid/journey-photo": AttachmentContent(b"\xff\xd8journey-photo", "image/jpeg"),
+            "https://media.example.invalid/journey-audio": AttachmentContent(b"RIFFjourney-audio", "audio/wav"),
+        }
+
+        accepted = portal_client.post(
+            "/api/v1/communications/loopmessage/webhook",
+            json={
+                "event": "message_inbound", "channel": "whatsapp", "contact": "+15550100002",
+                "sender": "fake-whatsapp-sender", "text": "", "message_type": "attachments",
+                "attachments": list(provider.attachments), "message_id": "journey-media-message",
+                "webhook_id": "journey-media-webhook", "api_version": "1.0",
+                "reply_to_message_id": "journey-prompt",
+            }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
+        )
+        assert accepted.status_code == 200
+        assert accepted.json()["status"] == "accepted"
+        assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
+        assert app.state.conn.execute("SELECT COUNT(*) FROM field_signals").fetchone()[0] == 0
+
+        first_worker = run_once(
+            app.state.conn, provider, receipt_key,
+            now=datetime(2098, 8, 11, 14, 0, tzinfo=timezone.utc), interpreter=interpreter,
+        )
+        assert {key: first_worker[key] for key in (
+            "receipts_processed", "media_retained", "interpretations_drafted",
+            "interpretation_confirmations_sent", "daily_reflections_scheduled", "workflows_scheduled",
+            "workflows_dispatched", "workflow_reminders_dispatched",
+        )} == {
+            "receipts_processed": 1, "media_retained": 2, "interpretations_drafted": 1,
+            "interpretation_confirmations_sent": 1, "daily_reflections_scheduled": 0,
+            "workflows_scheduled": 0, "workflows_dispatched": 0,
+            "workflow_reminders_dispatched": 0,
+        }
+        assert len(interpreter.requests) == 1
+        assert {item.media_type for item in interpreter.requests[0].evidence} == {"image/jpeg", "audio/wav"}
+        assert app.state.conn.execute("SELECT COUNT(*) FROM communication_receipts").fetchone()[0] == 1
+        assert app.state.conn.execute(
+            "SELECT COUNT(*) FROM communication_attachments WHERE status = 'retained'",
+        ).fetchone()[0] == 2
+        assert app.state.conn.execute(
+            """SELECT COUNT(*) FROM communication_interpretations
+               WHERE status = 'awaiting_confirmation' AND input_digest IS NOT NULL
+                 AND output_digest IS NOT NULL""",
+        ).fetchone()[0] == 1
+        assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
+        assert app.state.conn.execute("SELECT COUNT(*) FROM field_signals").fetchone()[0] == 0
+
+        confirmed = portal_client.post(
+            "/api/v1/communications/loopmessage/webhook",
+            json={
+                "event": "message_inbound", "channel": "whatsapp", "contact": "+15550100002",
+                "sender": "fake-whatsapp-sender", "text": "yes", "message_type": "text",
+                "message_id": "journey-confirm-message", "webhook_id": "journey-confirm-webhook",
+                "api_version": "1.0", "passthrough": "ffl:" + provider.sent[-1]["passthrough"],
+            }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
+        )
+        assert confirmed.status_code == 200
+        confirmed_worker = run_once(
+            app.state.conn, provider, receipt_key,
+            now=datetime(2098, 8, 11, 14, 1, tzinfo=timezone.utc), interpreter=interpreter,
+        )
+        assert confirmed_worker["receipts_processed"] == 1
+        assert confirmed_worker["daily_reflections_scheduled"] == 0
+        assert confirmed_worker["workflows_scheduled"] == 0
+        assert len(provider.sent) == 1
+        assert app.state.conn.execute(
+            "SELECT COUNT(*) FROM communication_farm_reflection_events WHERE reflection_id = ?",
+            (reflection_id,),
+        ).fetchone()[0] == 1
+        assert app.state.conn.execute(
+            """SELECT COUNT(*) FROM communication_evidence_links link
+               JOIN communication_attachments attachment ON attachment.id = link.attachment_id
+               JOIN communication_farm_reflection_events reflection_event
+                 ON reflection_event.event_id = attachment.event_id
+               WHERE reflection_event.reflection_id = ?""",
+            (reflection_id,),
+        ).fetchone()[0] == 2
+        assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
+
+        lifecycle = portal_client.post(
+            "/api/v1/communications/loopmessage/webhook",
+            json={
+                "event": "message_delivered", "channel": "whatsapp", "contact": "+15550100002",
+                "sender": "fake-whatsapp-sender", "text": "", "message_type": "text",
+                "message_id": "journey-confirmation-delivery", "webhook_id": "journey-delivery-webhook",
+                "api_version": "1.0",
+            }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
+        )
+        assert lifecycle.status_code == 200
+        lifecycle_worker = run_once(
+            app.state.conn, provider, receipt_key,
+            now=datetime(2098, 8, 11, 14, 2, tzinfo=timezone.utc), interpreter=interpreter,
+        )
+        assert lifecycle_worker["receipts_processed"] == 1
+        assert lifecycle_worker["daily_reflections_scheduled"] == 0
+        assert lifecycle_worker["workflows_scheduled"] == 0
+        assert len(provider.sent) == 1
+
+        app.state.manager_person_id = farmer.id
+        denied = portal_client.post(
+            "/api/v1/communications/reflections/" + reflection_id + "/review",
+            json={
+                "crop_stage": "Tillering", "condition": "watch",
+                "support_needed": "Check water", "summary": "Reviewed farmer report.",
+            }, headers={"X-FFL-Manager-Token": "journey-manager-token", "Host": "private.test"},
+        )
+        assert denied.status_code == 403
+
+        # The configured private operational manager crosses the same
+        # publication route, but this deliberately invalid review must not
+        # publish before the portal-host authority proof below.
+        app.state.manager_person_id = admin.id
+        private_authorized = portal_client.post(
+            "/api/v1/communications/reflections/" + reflection_id + "/review",
+            json={
+                "crop_stage": "Tillering", "condition": "not-a-condition",
+                "support_needed": "Check water", "summary": "Reviewed farmer report.",
+            }, headers={"X-FFL-Manager-Token": "journey-manager-token", "Host": "private.test"},
+        )
+        assert private_authorized.status_code == 422
+        assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
+
+        requested = portal_client.post(
+            "/api/v1/portal/auth/request-code", json={"phone": "+15550100001"},
+        )
+        signed_in = portal_client.post(
+            "/api/v1/portal/auth/verify-code", json={"phone": "+15550100001", "code": "123456"},
+        )
+        published = portal_client.post(
+            "/api/v1/communications/reflections/" + reflection_id + "/review",
+            json={
+                "crop_stage": "Tillering", "condition": "watch",
+                "support_needed": "Check water", "summary": "Reviewed farmer report.",
+            },
+        )
+        assert requested.status_code == 200
+        assert phone_provider.requested_phone == "+15550100001"
+        assert signed_in.status_code == 200
+        assert published.status_code == 200
+        assert published.json()["reported_health_score"] == 55
+        assert published.json()["evidence_completeness_score"] == 100
+        timeline = farm_reflection_timeline(app.state.conn, farm.id)
+        assert timeline["latest"] == {
+            "reported_health_score": 55, "condition": "watch", "evidence_completeness_score": 100,
+            "reflection_on": "2098-08-11", "photo_count": 1, "voice_count": 1,
+        }
 
 
 def test_daily_reflection_queues_an_exact_unstructured_photo_for_sender_confirmation(ffl_db, crop_allocation):
