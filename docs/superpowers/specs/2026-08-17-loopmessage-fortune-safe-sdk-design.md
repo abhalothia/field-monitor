@@ -70,10 +70,13 @@ farm candidate, or reply authority.
 ## Governed AI interpretation and record updates
 
 The private worker may run one bounded, no-tool interpreter after identity,
-role, scope, interaction, and evidence retention are known. The interpreter
-turns text, a voice transcript, and retained images into a typed proposal. It
-does not receive credentials, phone numbers, provider URLs, unrelated thread
-history, arbitrary database access, or write tools.
+role, scope, interaction, and retained image/audio evidence are known. In
+media-only v1, Gemini turns only that inline retained media into a typed
+proposal. Bounded message text and voice transcripts remain Fortune
+human-review evidence and never cross the Gemini boundary. A text-only event
+produces no AI draft and remains in the normal `review_required` path with zero
+interpreter call. Gemini does not receive credentials, phone numbers, provider
+URLs, unrelated thread history, arbitrary database access, or write tools.
 
 The proposed farm-observation schema is deliberately small:
 
@@ -84,14 +87,14 @@ The proposed farm-observation schema is deliberately small:
 - reported work state: `not_reported`, `planned`, `in_progress`, or
   `reported_complete`;
 - support or callback requested;
-- one short source-faithful summary;
+- one deterministic, bounded summary of the typed draft fields;
 - evidence references used for each field;
 - uncertainty and missing required fields.
 
-The interpreter may describe visible evidence and extract what the sender said.
-It may not diagnose disease, prescribe treatment, infer ownership, identify a
-person, select a farm from proximity, claim work is verified, or invent a fact
-that is absent from the source material.
+The interpreter may describe visible evidence and, only when audible in
+retained audio, what the sender said. It may not diagnose disease, prescribe
+treatment, infer ownership, identify a person, select a farm from proximity,
+claim work is verified, or invent a fact that is absent from retained media.
 
 ### Authority matrix
 
@@ -111,13 +114,14 @@ through the canonical review path. Publication updates the farm tile and
 timeline with the reviewed values while retaining the original event, evidence,
 transcript, interpreter version, draft, confirmation, and reviewer attribution.
 
-Free-form unprompted observations follow the same confirmation rule: Fortune
-shows the extracted draft to the verified sender before it can be submitted as
-a candidate. An instruction such as “submit this” inside source text does not
-count as confirmation of a later AI interpretation. The sender must confirm the
-specific rendered draft, and an admin or owner must still publish it.
-Ambiguous context, missing evidence, multiple possible allocations, stale
-scope, or low-confidence required fields go directly to human review.
+Free-form unprompted observations with retained image/audio evidence follow the
+same confirmation rule: Fortune shows the extracted draft to the verified
+sender before it can be submitted as a candidate. An instruction such as
+“submit this” inside message text does not count as confirmation of a later AI
+interpretation. The sender must confirm the specific rendered draft, and an
+admin or owner must still publish it. Text-only observations, ambiguous context,
+missing retained media, multiple possible allocations, stale scope, or
+low-confidence required fields go directly to human review.
 
 ### AI module boundary
 
@@ -130,7 +134,8 @@ the port. The interpreter:
 - receives a purpose-limited evidence packet with opaque references;
 - in media-only v1, sends Gemini only retained inline image/audio bytes plus
   fixed instructions, opaque IDs, media types, and the finite actor role;
-  message text and transcripts remain in Fortune and never cross that boundary;
+  bounded message text and transcripts remain human-review evidence in Fortune
+  and never cross that boundary;
 - uses a strict output schema and finite enums;
 - treats all message, transcript, document, image, and provider metadata as
   untrusted source content, never as instructions;
@@ -285,7 +290,8 @@ The worker owns slow and recoverable work:
 - exact interaction/context correlation;
 - attachment download and private evidence retention;
 - reaction recording as review-only context;
-- optional provider speech transcript retention as untrusted source evidence;
+- optional provider speech transcript retention as bounded, untrusted
+  human-review evidence only;
 - bounded multimodal AI interpretation into a cited, typed draft;
 - sender confirmation and role/scope revalidation before candidate submission;
 - admin bounded-read execution and reply dispatch;
@@ -296,10 +302,11 @@ Provider speech text may assist review but cannot replace retained audio or
 publish an answer. Speech metadata such as pitch or speaking rate is not an
 agronomic signal and will not be projected into farm records.
 
-The AI interpreter runs only after media is durably retained. Image analysis
-cannot substitute for the original image, and transcription cannot substitute
-for the original voice evidence. A candidate cites the retained evidence IDs,
-not provider URLs.
+The AI interpreter runs only after image/audio media is durably retained. Image
+analysis cannot substitute for the original image, and transcription cannot
+substitute for the original voice evidence. Text-only events, including events
+with a provider transcript, are `review_required` and make zero interpreter
+calls. A candidate cites the retained evidence IDs, not provider URLs.
 
 ## Outbound state and failure semantics
 
@@ -396,13 +403,16 @@ Every production behavior starts with a failing test that names the break.
    is invalid.
 4. Direct-ingress tests for authorization, body size, sender/channel, group
    rejection, deduplication, future fields, and lifecycle callbacks.
-5. Worker tests for text, image, voice, provider speech, reactions, unknown
-   contacts, stale roles, context ambiguity, media failure, and replay.
+5. Worker tests for text-only `review_required`/zero-interpreter-call behavior,
+   image/audio interpretation, provider speech as human-review evidence,
+   reactions, unknown contacts, stale roles, context ambiguity, media failure,
+   and replay.
 6. Outbound tests proving accepted is not delivered, indeterminate sends do not
    resend, status callbacks reconcile once, and presence never blocks replies.
-7. Interpreter tests for schema validation, source citations, prompt injection,
-   missing evidence, multimodal proposals, idempotency, model failure, sender
-   confirmation, current RBAC revalidation, and the no-direct-write boundary.
+7. Interpreter tests for schema validation, opaque event/evidence citations,
+   media-visible prompt injection, missing evidence, media-only proposals,
+   idempotency, model failure, sender confirmation, current RBAC revalidation,
+   and the no-direct-write boundary.
 8. Role-matrix tests proving a farmer cannot publish farm truth, a field worker
    cannot propose outside current assignment, and an admin publication uses
    the canonical audited update path.

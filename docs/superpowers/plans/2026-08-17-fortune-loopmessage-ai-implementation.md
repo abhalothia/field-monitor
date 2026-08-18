@@ -366,7 +366,10 @@ git commit -m "feat: reconcile LoopMessage lifecycle evidence"
 - Produces: `InterpretationEvidence`, `InterpretationRequest`, `InterpretationDraft`, `InterpretationResult`
 - Produces: `CommunicationInterpreter.interpret(request) -> InterpretationResult | None`
 - Produces: `validate_interpretation(payload, request) -> InterpretationDraft`
-- Consumes: opaque evidence IDs, bounded source text/transcript, and ephemeral retained image/audio bytes; never provider URLs or identities
+- Consumes: opaque evidence IDs, bounded source text/transcript retained for
+  Fortune human review, and ephemeral retained image/audio bytes; never
+  provider URLs or identities. The media-only v1 Gemini adapter never sends
+  source text or transcripts across its provider boundary.
 
 - [ ] **Step 1: Write failing schema and authority tests**
 
@@ -552,7 +555,9 @@ git commit -m "feat: add dark communication interpretation adapter"
 - Produces: `create_interpretation_job(conn, event_id, interaction_run_id, reflection_id, profile_id, endpoint_id, allocation_id, actor_person_id)` where interaction/reflection may be absent only for an unprompted uniquely scoped observation
 - Produces: `process_pending_interpretations(conn, provider, receipt_key, interpreter) -> dict[str, int]`
 - Stores: one job per event, opaque evidence references, digests, validated draft JSON, finite status, and model/adapter version
-- Consumes: the retained evidence link, encrypted receipt, current endpoint resolution, and Task 5 interpreter port
+- Consumes: retained image/audio evidence links, encrypted receipt, current
+  endpoint resolution, and the Task 5 interpreter port. Bounded source text
+  and transcripts remain Fortune human-review evidence only.
 
 - [ ] **Step 1: Write failing persistence and worker tests**
 
@@ -571,14 +576,34 @@ def test_interpreter_runs_once_only_after_all_media_is_retained(interpretation_c
     assert interpretation_context.interpreter.calls == 1
 
 
-def test_interpretation_never_creates_a_canonical_candidate_by_itself(interpretation_context):
-    interpretation_context.receive_and_interpret_text()
+def test_retained_media_interpretation_never_creates_a_canonical_candidate_by_itself(interpretation_context):
+    interpretation_context.receive_photo_update()
+    interpretation_context.retain_media()
+    process_pending_interpretations(
+        interpretation_context.conn, interpretation_context.provider,
+        "receipt-key", interpretation_context.interpreter,
+    )
     assert interpretation_context.interpretation_status() == "awaiting_confirmation"
     assert interpretation_context.candidate_count() == 0
     assert interpretation_context.canonical_signal_count() == 0
+
+
+def test_text_only_event_requires_human_review_without_an_interpreter_call(interpretation_context):
+    interpretation_context.receive_text_update()
+    assert process_pending_interpretations(
+        interpretation_context.conn, interpretation_context.provider,
+        "receipt-key", interpretation_context.interpreter,
+    ) == {"drafted": 0, "review_required": 1, "waiting_for_evidence": 0}
+    assert interpretation_context.interpretation_status() == "review_required"
+    assert interpretation_context.interpreter.calls == 0
 ```
 
-Add tests for unknown endpoint, stale membership, stale allocation scope, ambiguous context, missing/failed evidence, malformed model output, retry/replay, changed interpreter version, encrypted receipt failure, and content-free worker metrics. Add a PostgreSQL-to-SQLite migration execution test following existing communications migration tests.
+Add tests for text-only and transcript-only `review_required`/zero-call behavior,
+unknown endpoint, stale membership, stale allocation scope, ambiguous context,
+missing/failed evidence, malformed model output, retry/replay, changed
+interpreter version, encrypted receipt failure, and content-free worker metrics.
+Add a PostgreSQL-to-SQLite migration execution test following existing
+communications migration tests.
 
 - [ ] **Step 2: Run the new worker tests and verify missing schema/functions**
 
@@ -632,7 +657,7 @@ def process_pending_interpretations(conn, provider, receipt_key, interpreter):
     return counts
 ```
 
-Queue only a currently resolved farmer/field-worker observation: either an exact daily-reflection interaction or an unprompted event for which current Fortune relationships resolve exactly one active allocation. Store exact interaction/reflection references when present, but do not create or link a `communication_candidates` row yet. Multiple possible allocations, an admin media message without exact interaction context, or a stale relationship remains human context review. Run interpretation after `process_pending_communication_media`; inject the interpreter into `run_once` for tests and otherwise construct the configured Gemini adapter. When its feature flag is false, leave jobs pending without a claim or model call. When enabled, decrypt the original receipt only inside this worker call; load retained evidence by opaque ID; re-run active portal membership, endpoint verification, role, relationship, and allocation checks immediately before the model boundary; store digests and typed draft; and convert any missing prerequisite/model failure into `review_required`, never an empty draft.
+Queue only a currently resolved farmer/field-worker observation: either an exact daily-reflection interaction or an unprompted event for which current Fortune relationships resolve exactly one active allocation. Store exact interaction/reflection references when present, but do not create or link a `communication_candidates` row yet. Only retained image/audio evidence is eligible for Gemini interpretation; source text and transcripts remain bounded human-review evidence and a text-only event becomes `review_required` with zero interpreter calls. Multiple possible allocations, an admin media message without exact interaction context, or a stale relationship remains human context review. Run interpretation after `process_pending_communication_media`; inject the interpreter into `run_once` for tests and otherwise construct the configured Gemini adapter. When its feature flag is false, leave jobs pending without a claim or model call. When enabled, decrypt the original receipt only inside this worker call; load retained evidence by opaque ID; re-run active portal membership, endpoint verification, role, relationship, and allocation checks immediately before the model boundary; store digests and typed draft; and convert any missing prerequisite/model failure into `review_required`, never an empty draft.
 
 - [ ] **Step 5: Run migration, worker, media, and replay tests**
 
