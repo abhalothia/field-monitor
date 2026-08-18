@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import ipaddress
 import re
 from typing import Mapping
+import unicodedata
 
 from ffl.communications.communication_interpreter import (
     INTERPRETATION_SCHEMA,
@@ -16,10 +18,22 @@ from ffl.services import gemini_structured
 
 
 _ADAPTER_VERSION = "communication-v1"
-_URL = re.compile(r"https?://\S+", re.IGNORECASE)
-_PHONE = re.compile(r"(?<!\w)\+?\d(?:[ .()-]*\d){6,}\b")
+_EMAIL = re.compile(r"(?<![\w.@+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", re.IGNORECASE)
+_URI = re.compile(
+    r"\b(?:[A-Z][A-Z0-9+.-]{1,31}://|HTTP:|HTTPS:|FTP:|FILE:|DATA:|MAILTO:|TEL:|SMS:|WHATSAPP:|GEO:)\S+",
+    re.IGNORECASE,
+)
+_WWW = re.compile(r"(?<![\w.-])www\.[A-Z0-9-]+(?:\.[A-Z0-9-]+)+(?![\w.-])", re.IGNORECASE)
+_DOMAIN = re.compile(
+    r"(?<![\w@.-])(?:[A-Z0-9-]+\.)+(?:COM|NET|ORG|EDU|GOV|IO|AI|CO|IN|INFO|BIZ|APP|DEV|ME|US|UK|AG|FARM|XYZ)(?![\w.-])",
+    re.IGNORECASE,
+)
+_PHONE = re.compile(r"(?<!\w)(?:\+|00)\s*\d(?:[\d .()/\-]*\d){6,}(?!\w)")
+_IP_CANDIDATE = re.compile(r"(?<![\w:.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|(?<![\w:])(?:[0-9A-F]{0,4}:){2,}[0-9A-F:]+(?![\w:])", re.IGNORECASE)
 _CREDENTIAL = re.compile(
-    r"\b(?:api[ _-]?key|token|password|secret|authorization)\b\s*(?:[:=]\s*|\s+)\S+",
+    r"\b(?:(?:x-)?api[ _-]?key|token|password|secret|authorization|key)\b\s*[:=]\s*\S+"
+    r"|\bbearer\s+[A-Z0-9._~+/-]{6,}\b"
+    r"|\b(?:token|password|secret)\s+[A-Z0-9._~+/-]{8,}\b",
     re.IGNORECASE,
 )
 
@@ -46,6 +60,11 @@ class GeminiCommunicationInterpreter:
 
     def interpret(self, request: InterpretationRequest) -> InterpretationResult | None:
         if not self.enabled or type(request) is not InterpretationRequest:
+            return None
+        if _contains_disallowed_private_material(request.source_text) or (
+            request.transcript is not None and _contains_disallowed_private_material(request.transcript)
+        ):
+            # Fail closed with no source-derived error or prompt construction.
             return None
         try:
             payload, model = gemini_structured.structured_multimodal_output(
@@ -84,14 +103,36 @@ def _prompt(request: InterpretationRequest) -> str:
         f"Evidence IDs and media types: {evidence}",
     ]
     if request.source_text:
-        parts.extend(("Source text:", _redact_contacts_and_urls(request.source_text)))
+        parts.extend(("Source text:", request.source_text))
     if request.transcript is not None:
-        parts.extend(("Transcript:", _redact_contacts_and_urls(request.transcript)))
+        parts.extend(("Transcript:", request.transcript))
     return "\n".join(parts)
 
 
-def _redact_contacts_and_urls(value: str) -> str:
-    return _CREDENTIAL.sub(
-        "[redacted-credential]",
-        _PHONE.sub("[redacted-contact]", _URL.sub("[redacted-url]", value)),
+def _contains_disallowed_private_material(value: str) -> bool:
+    """Detect private routing/credential material without altering evidence.
+
+    NFKC is used only to make visual variants detectable.  Clean text reaches
+    the prompt byte-for-byte as Task 5 retained it; unsafe text yields a fixed
+    fail-closed result before the Gemini boundary is reached.
+    """
+    normalized = unicodedata.normalize("NFKC", value)
+    return bool(
+        _EMAIL.search(normalized)
+        or _URI.search(normalized)
+        or _WWW.search(normalized)
+        or _DOMAIN.search(normalized)
+        or _PHONE.search(normalized)
+        or _CREDENTIAL.search(normalized)
+        or _contains_ip_address(normalized)
     )
+
+
+def _contains_ip_address(value: str) -> bool:
+    for candidate in _IP_CANDIDATE.findall(value):
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        return True
+    return False

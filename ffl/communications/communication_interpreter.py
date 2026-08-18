@@ -85,40 +85,35 @@ def _freeze_json(value: Any) -> Any:
 
 
 def interpretation_schema() -> Mapping[str, Any]:
-    """Return the one immutable JSON schema for the Task 5 output union.
+    """Return immutable Gemini response-format guidance for the Task 5 union.
 
-    Gemini receives this as response-format guidance only; ``validate_interpretation``
-    remains the authority at the untrusted JSON boundary.  Keeping this next to
-    the finite Task 5 vocabularies prevents adapters from drifting into their
-    own output language.
+    This deliberately uses only the documented Interactions schema subset.
+    ``validate_interpretation`` remains the authority for exact citations,
+    preference coupling, Python types, and all other strict output rules.
     """
     citation_references = {
-        "type": "array", "minItems": 1, "maxItems": MAX_CITATIONS_PER_FIELD,
-        "items": {"type": "string", "pattern": _OPAQUE_ID.pattern},
-        "uniqueItems": True,
+        "type": "array", "maxItems": MAX_CITATIONS_PER_FIELD,
+        "items": {"type": "string"},
     }
     citations = {
-        "type": "object", "additionalProperties": False,
+        "type": "object",
         "properties": {
             field: citation_references for field in sorted(_CITED_OBSERVATION_FIELDS)
         },
     }
-    preference = {
-        "type": "object", "additionalProperties": False,
-        "required": ["kind", "value"],
-        "properties": {
-            "kind": {"type": "string", "enum": sorted(_PREFERENCE_KINDS)},
-            "value": {"oneOf": [{"type": "string", "pattern": _LOCALE.pattern}, {"type": "boolean"}]},
-        },
-    }
     uncertainty = {
-        "type": "object", "additionalProperties": False,
+        "type": "object",
         "required": ["code", "citations"],
         "properties": {
             "code": {"type": "string", "enum": sorted(UNCERTAINTY_CODES)},
             "citations": citation_references,
         },
     }
+    preference_values = [
+        _provider_preference_value("locale", {"type": "string"}),
+        _provider_preference_value("reminder", {"type": "boolean"}),
+        _provider_preference_value("opt_out", {"type": "boolean", "enum": [True]}),
+    ]
     observation_properties = {
         "condition": {"type": "string", "enum": sorted(CONDITIONS)},
         "support_requested": {"type": "boolean"},
@@ -131,24 +126,18 @@ def interpretation_schema() -> Mapping[str, Any]:
         "problem_type": {"type": "string", "enum": sorted(PROBLEM_TYPES)},
         "work_status": {"type": "string", "enum": sorted(WORK_STATUSES)},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "communication_preference": preference,
+        "communication_preference": {"anyOf": preference_values},
     }
+    preference_variants = [
+        _provider_preference_schema("locale", {"type": "string"}),
+        _provider_preference_schema("reminder", {"type": "boolean"}),
+        _provider_preference_schema("opt_out", {"type": "boolean", "enum": [True]}),
+    ]
     return _freeze_json({
-        "oneOf": [
+        "anyOf": [
+            *preference_variants,
             {
-                "type": "object", "additionalProperties": False,
-                "required": ["communication_preference", "citations"],
-                "properties": {
-                    "communication_preference": preference,
-                    "citations": {
-                        "type": "object", "additionalProperties": False,
-                        "required": ["communication_preference"],
-                        "properties": {"communication_preference": citation_references},
-                    },
-                },
-            },
-            {
-                "type": "object", "additionalProperties": False,
+                "type": "object",
                 "required": ["condition", "support_requested", "citations", "uncertainties"],
                 "properties": observation_properties,
             },
@@ -156,8 +145,32 @@ def interpretation_schema() -> Mapping[str, Any]:
     })
 
 
-# Adapters consume this single frozen instance.  The factory remains available
-# for code that needs a schema without importing a module-level value.
+def _provider_preference_schema(kind: str, value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "required": ["communication_preference", "citations"],
+        "properties": {
+            "communication_preference": _provider_preference_value(kind, value),
+            "citations": {
+                "type": "object", "required": ["communication_preference"],
+                "properties": {"communication_preference": {"type": "array", "items": {"type": "string"}}},
+            },
+        },
+    }
+
+
+def _provider_preference_value(kind: str, value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object", "required": ["kind", "value"],
+        "properties": {
+            "kind": {"type": "string", "enum": [kind]},
+            "value": value,
+        },
+    }
+
+
+# Adapters consume this single frozen provider-guidance instance. The factory
+# remains available for code that needs guidance without importing this value.
 INTERPRETATION_SCHEMA = interpretation_schema()
 
 

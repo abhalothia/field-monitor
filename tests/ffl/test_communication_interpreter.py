@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict
 import math
 
@@ -301,7 +302,39 @@ def test_protocol_is_a_no_tool_shape():
 
 
 def test_canonical_interaction_schema_is_immutable_and_uses_task_five_vocabularies():
-    condition_schema = INTERPRETATION_SCHEMA["oneOf"][1]["properties"]["condition"]
+    condition_schema = INTERPRETATION_SCHEMA["anyOf"][-1]["properties"]["condition"]
     assert condition_schema["enum"] == tuple(sorted(CONDITIONS))
     with pytest.raises(TypeError):
         INTERPRETATION_SCHEMA["unexpected"] = {}  # type: ignore[index]
+
+
+def test_provider_schema_uses_only_bounded_guidance_not_validator_exactness():
+    forbidden = {"oneOf", "pattern", "uniqueItems", "additionalProperties"}
+
+    def keys(value):
+        if isinstance(value, Mapping):
+            yield from value
+            for item in value.values():
+                yield from keys(item)
+        elif isinstance(value, tuple):
+            for item in value:
+                yield from keys(item)
+
+    assert "anyOf" in INTERPRETATION_SCHEMA
+    assert forbidden.isdisjoint(keys(INTERPRETATION_SCHEMA))
+    assert len(INTERPRETATION_SCHEMA["anyOf"]) == 4
+
+
+@pytest.mark.parametrize("payload", [
+    observation_payload(citations={
+        "condition": [], "problem_type": ["event-1"], "support_requested": ["event-1"],
+    }),
+    preference_payload(communication_preference={"kind": "opt_out", "value": False}),
+    observation_payload(confidence=1, citations={
+        "condition": ["event-1"], "problem_type": ["event-1"],
+        "support_requested": ["event-1"],
+    }),
+])
+def test_validator_remains_authority_for_provider_schema_gaps(payload):
+    with pytest.raises(ValueError):
+        validate_interpretation(payload, request_fixture())

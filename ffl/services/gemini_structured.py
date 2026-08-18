@@ -151,14 +151,8 @@ def structured_multimodal_output(
         body = response.json()
     except (httpx.HTTPError, ValueError, TypeError, OverflowError):
         return None, None
-    text = _completed_response_text(body)
-    if text is None:
-        return None, None
-    try:
-        payload = json.loads(strip_code_fence(text))
-    except (TypeError, json.JSONDecodeError):
-        return None, None
-    return (dict(payload), selected_model) if type(payload) is dict else (None, None)
+    payload = _parse_completed_multimodal_response(body)
+    return (payload, selected_model) if payload is not None else (None, None)
 
 
 def response_text(payload: Any) -> str | None:
@@ -251,22 +245,49 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def _completed_response_text(payload: Any) -> str | None:
-    if type(payload) is not dict or payload.get("status") != "completed" or _has_action(payload):
+def _parse_completed_multimodal_response(payload: Any) -> dict[str, Any] | None:
+    """Parse only the documented REST model-output envelope for this boundary."""
+    if (
+        type(payload) is not dict
+        or type(payload.get("status")) is not str
+        or payload["status"] != "completed"
+        or any(key in payload for key in ("text", "output_text", "outputText", "output", "outputs"))
+        or _has_disallowed_response_shape(payload)
+    ):
         return None
-    return response_text(payload)
+    steps = payload.get("steps")
+    if type(steps) is not list:
+        return None
+    model_steps = [step for step in steps if type(step) is dict and step.get("type") == "model_output"]
+    if len(model_steps) != 1:
+        return None
+    content = model_steps[0].get("content")
+    if type(content) is not list or len(content) != 1:
+        return None
+    block = content[0]
+    if type(block) is not dict or block.get("type") != "text" or type(block.get("text")) is not str:
+        return None
+    try:
+        decoded = json.loads(block["text"])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return decoded if type(decoded) is dict else None
 
 
-def _has_action(value: Any) -> bool:
+def _has_disallowed_response_shape(value: Any) -> bool:
     if isinstance(value, Mapping):
-        if any(key in value for key in ("tool_calls", "function_call", "action", "actions")):
+        if any(key in value for key in (
+            "error", "errors", "refusal", "refusals", "tool", "tools", "tool_call", "tool_calls",
+            "function_call", "function_calls", "action", "actions",
+        )):
             return True
         kind = value.get("type")
         if isinstance(kind, str) and kind.lower() in {
-            "tool_call", "function_call", "action", "computer_call", "agent",
+            "tool_call", "function_call", "action", "computer_call", "agent", "message", "assistant_output",
+            "refusal", "error",
         }:
             return True
-        return any(_has_action(item) for item in value.values())
+        return any(_has_disallowed_response_shape(item) for item in value.values())
     if isinstance(value, (list, tuple)):
-        return any(_has_action(item) for item in value)
+        return any(_has_disallowed_response_shape(item) for item in value)
     return False
