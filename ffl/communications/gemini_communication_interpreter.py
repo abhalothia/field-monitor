@@ -18,22 +18,20 @@ from ffl.services import gemini_structured
 
 
 _ADAPTER_VERSION = "communication-v1"
-_EMAIL = re.compile(r"(?<![\w.@+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}(?![\w.-])", re.IGNORECASE)
+_EMAIL = re.compile(r"(?<![\w@])[^\s@]+@(?:[^\s@./]+\.)+[^\s@./]+", re.UNICODE)
 _URI = re.compile(
-    r"\b(?:[A-Z][A-Z0-9+.-]{1,31}://|HTTP:|HTTPS:|FTP:|FILE:|DATA:|MAILTO:|TEL:|SMS:|WHATSAPP:|GEO:)\S+",
+    r"(?<![\w.+-])(?:[A-Z][A-Z0-9+.-]{0,63}://|URN:|MAILTO:|TEL:|SMS:|DATA:|FILE:|FTP:|GEO:|WHATSAPP:)\S+",
     re.IGNORECASE,
 )
-_WWW = re.compile(r"(?<![\w.-])www\.[A-Z0-9-]+(?:\.[A-Z0-9-]+)+(?![\w.-])", re.IGNORECASE)
 _DOMAIN = re.compile(
-    r"(?<![\w@.-])(?:[A-Z0-9-]+\.)+(?:COM|NET|ORG|EDU|GOV|IO|AI|CO|IN|INFO|BIZ|APP|DEV|ME|US|UK|AG|FARM|XYZ)(?![\w.-])",
-    re.IGNORECASE,
+    r"(?<![\w@.-])(?=[^\s/]*[^\W\d_])(?:[^\s./@,:;!?]+\.)+[^\s./@,:;!?]+(?:/\S*)?",
+    re.UNICODE,
 )
-_PHONE = re.compile(r"(?<!\w)(?:\+|00)\s*\d(?:[\d .()/\-]*\d){6,}(?!\w)")
+_PHONE_CANDIDATE = re.compile(r"(?<![\w+])(?:\+|00)?\d(?:[\d .()/\-]*\d)?(?!\w)")
 _IP_CANDIDATE = re.compile(r"(?<![\w:.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|(?<![\w:])(?:[0-9A-F]{0,4}:){2,}[0-9A-F:]+(?![\w:])", re.IGNORECASE)
 _CREDENTIAL = re.compile(
-    r"\b(?:(?:x-)?api[ _-]?key|token|password|secret|authorization|key)\b\s*[:=]\s*\S+"
-    r"|\bbearer\s+[A-Z0-9._~+/-]{6,}\b"
-    r"|\b(?:token|password|secret)\s+[A-Z0-9._~+/-]{8,}\b",
+    r"\b(?:PASSWORD|API[ _-]?KEY|SECRET|X[ _-]?GOOG[ _-]?API[ _-]?KEY|BEARER|TOKEN)\b"
+    r"(?:\s*[:=]\s*|\s+(?:IS\s+)?)(?=\S)\S+",
     re.IGNORECASE,
 )
 
@@ -120,9 +118,8 @@ def _contains_disallowed_private_material(value: str) -> bool:
     return bool(
         _EMAIL.search(normalized)
         or _URI.search(normalized)
-        or _WWW.search(normalized)
         or _DOMAIN.search(normalized)
-        or _PHONE.search(normalized)
+        or _contains_plausible_phone(normalized)
         or _CREDENTIAL.search(normalized)
         or _contains_ip_address(normalized)
     )
@@ -133,6 +130,32 @@ def _contains_ip_address(value: str) -> bool:
         try:
             ipaddress.ip_address(candidate)
         except ValueError:
+            continue
+        return True
+    return False
+
+
+def _contains_plausible_phone(value: str) -> bool:
+    for candidate in _PHONE_CANDIDATE.findall(value):
+        digits = "".join(character for character in candidate if character.isdecimal())
+        compact = candidate.strip()
+        if len(set(digits)) <= 1:
+            continue
+        if compact.startswith("+"):
+            if 8 <= len(digits) <= 15:
+                return True
+            continue
+        if not 10 <= len(digits) <= 15 or not (
+            compact.startswith("00") or any(mark in candidate for mark in " ()/-")
+        ):
+            continue
+        groups = re.findall(r"\d+", candidate)
+        if (
+            len(groups) == 3
+            and len(groups[0]) == 4
+            and 1 <= int(groups[1]) <= 12
+            and 1 <= int(groups[2]) <= 31
+        ):
             continue
         return True
     return False

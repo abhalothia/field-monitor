@@ -112,7 +112,7 @@ def interpretation_schema() -> Mapping[str, Any]:
     preference_values = [
         _provider_preference_value("locale", {"type": "string"}),
         _provider_preference_value("reminder", {"type": "boolean"}),
-        _provider_preference_value("opt_out", {"type": "boolean", "enum": [True]}),
+        _provider_preference_value("opt_out", {"type": "boolean"}),
     ]
     observation_properties = {
         "condition": {"type": "string", "enum": sorted(CONDITIONS)},
@@ -131,7 +131,7 @@ def interpretation_schema() -> Mapping[str, Any]:
     preference_variants = [
         _provider_preference_schema("locale", {"type": "string"}),
         _provider_preference_schema("reminder", {"type": "boolean"}),
-        _provider_preference_schema("opt_out", {"type": "boolean", "enum": [True]}),
+        _provider_preference_schema("opt_out", {"type": "boolean"}),
     ]
     return _freeze_json({
         "anyOf": [

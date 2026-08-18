@@ -152,6 +152,34 @@ def test_structured_multimodal_output_returns_no_payload_for_noncompleted_or_act
         {"type": "model_output", "content": [{"type": "text", "text": '{"label":"one"}'}]},
         {"type": "model_output", "content": [{"type": "text", "text": '{"label":"two"}'}]},
     ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "function_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "code_execution_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "url_context_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "web_search_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "mcp_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "file_search_result", "content": []},
+    ]},
+    {"status": "completed", "steps": [
+        {"type": "model_output", "content": [{"type": "text", "text": '{"label":"x"}'}]},
+        {"type": "maps_result", "content": []},
+    ]},
     {"status": "completed", "steps": [{
         "type": "model_output", "content": [{"type": "text", "text": '```json\n{"label":"fenced"}\n```'}],
     }]},

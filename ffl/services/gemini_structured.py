@@ -256,12 +256,12 @@ def _parse_completed_multimodal_response(payload: Any) -> dict[str, Any] | None:
     ):
         return None
     steps = payload.get("steps")
-    if type(steps) is not list:
+    if type(steps) is not list or len(steps) != 1:
         return None
-    model_steps = [step for step in steps if type(step) is dict and step.get("type") == "model_output"]
-    if len(model_steps) != 1:
+    step = steps[0]
+    if type(step) is not dict or step.get("type") != "model_output":
         return None
-    content = model_steps[0].get("content")
+    content = step.get("content")
     if type(content) is not list or len(content) != 1:
         return None
     block = content[0]

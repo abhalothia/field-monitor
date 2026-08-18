@@ -122,10 +122,23 @@ def test_adapter_version_uses_configured_model_without_exposing_credentials():
     "ftp://provider.example/private",
     "mailto:farmer@example.com",
     "＋９１／９８７６５／４３２１０",
+    "00919876543210",
+    "password is source-secret",
+    "API key source-secret",
+    "x-goog-api-key: source-secret",
+    "secret = source-secret",
     "Bearer source-secret-token",
+    "token source-secret",
     "token=source-secret",
     "api_key=source-secret",
     "password: source-secret",
+    "उपयोगकर्ता@उदाहरण.भारत",
+    "user@xn--e1afmkfd.xn--p1ai",
+    "x://private.example",
+    "urn:private:opaque-value",
+    "field.unknown/path",
+    "例子.测试/path",
+    "xn--e1afmkfd.xn--p1ai/path",
 ])
 def test_adapter_rejects_private_source_material_before_the_boundary(monkeypatch, source):
     calls = []
@@ -139,6 +152,24 @@ def test_adapter_rejects_private_source_material_before_the_boundary(monkeypatch
     assert interpreter.interpret(request_fixture(source_text=source)) is None
     assert calls == []
     assert source not in repr(interpreter)
+
+
+@pytest.mark.parametrize("source", [
+    "+1234567 kg",
+    "Batch 2026-08-17 yielded 1250 kg from plot 12.",
+    "Lot 1234, moisture 12.5%, pH:7.2, irrigation 24/7.",
+])
+def test_adapter_preserves_nonprivate_numeric_agronomy_evidence(monkeypatch, source):
+    captured = {}
+    monkeypatch.setattr(gemini_structured, "structured_multimodal_output", lambda **kwargs: (
+        captured.update(kwargs) or valid_model_payload(), "gemini-test",
+    ))
+    interpreter = GeminiCommunicationInterpreter(environment={
+        "FFL_COMMUNICATION_INTERPRETER_ENABLED": "true", "GEMINI_API_KEY": "test",
+    })
+
+    assert interpreter.interpret(request_fixture(source_text=source)) is not None
+    assert f"Source text:\n{source}" in captured["prompt"]
 
 
 def test_adapter_checks_transcript_privacy_without_changing_ordinary_agronomy_evidence(monkeypatch):

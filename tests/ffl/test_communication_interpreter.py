@@ -310,6 +310,7 @@ def test_canonical_interaction_schema_is_immutable_and_uses_task_five_vocabulari
 
 def test_provider_schema_uses_only_bounded_guidance_not_validator_exactness():
     forbidden = {"oneOf", "pattern", "uniqueItems", "additionalProperties"}
+    documented = {"anyOf", "type", "enum", "properties", "required", "items", "maxItems", "minimum", "maximum"}
 
     def keys(value):
         if isinstance(value, Mapping):
@@ -323,6 +324,19 @@ def test_provider_schema_uses_only_bounded_guidance_not_validator_exactness():
     assert "anyOf" in INTERPRETATION_SCHEMA
     assert forbidden.isdisjoint(keys(INTERPRETATION_SCHEMA))
     assert len(INTERPRETATION_SCHEMA["anyOf"]) == 4
+
+    def audit(value, *, property_names=False):
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                if not property_names:
+                    assert key in documented
+                audit(item, property_names=key == "properties")
+        elif isinstance(value, tuple):
+            for item in value:
+                audit(item, property_names=False)
+
+    audit(INTERPRETATION_SCHEMA)
+    assert not any(value is True for value in _schema_values(INTERPRETATION_SCHEMA))
 
 
 @pytest.mark.parametrize("payload", [
@@ -338,3 +352,14 @@ def test_provider_schema_uses_only_bounded_guidance_not_validator_exactness():
 def test_validator_remains_authority_for_provider_schema_gaps(payload):
     with pytest.raises(ValueError):
         validate_interpretation(payload, request_fixture())
+
+
+def _schema_values(value):
+    if isinstance(value, Mapping):
+        for item in value.values():
+            yield from _schema_values(item)
+    elif isinstance(value, tuple):
+        for item in value:
+            yield from _schema_values(item)
+    else:
+        yield value
