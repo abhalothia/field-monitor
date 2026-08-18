@@ -56,6 +56,7 @@ class WorkflowVersion:
 
 @dataclass(frozen=True)
 class WorkflowTarget:
+    person_id: str
     profile_id: str
     endpoint_id: str
     allocation_id: str
@@ -243,6 +244,7 @@ def eligible_workflow_targets(
     workflow_version_id: str,
     *,
     due_at: Union[datetime, str],
+    person_ids: Optional[Sequence[str]] = None,
 ) -> Tuple[WorkflowTarget, ...]:
     """Return only current, exact farmer/allocation targets for one due instant."""
     version = workflow_version(conn, workflow_version_id)
@@ -254,8 +256,10 @@ def eligible_workflow_targets(
         return ()
     weekly_window = _weekly_window(due)
     template = _template(conn, version.template_id, version.purpose)
+    allowed_people = _person_filter(person_ids)
     candidates = conn.execute(
-        """SELECT DISTINCT profile.id AS profile_id, profile.portal_id, profile.locale,
+        """SELECT DISTINCT profile.id AS profile_id, profile.person_id,
+                          profile.portal_id, profile.locale,
                           endpoint.id AS endpoint_id, endpoint.address, allocation.id AS allocation_id
            FROM communication_profiles profile
            JOIN customer_portals portal
@@ -276,6 +280,8 @@ def eligible_workflow_targets(
     ).fetchall()
     by_target = {}
     for row in candidates:
+        if allowed_people is not None and row["person_id"] not in allowed_people:
+            continue
         key = (row["profile_id"], row["allocation_id"])
         by_target.setdefault(key, []).append(row)
 
@@ -307,7 +313,7 @@ def eligible_workflow_targets(
         ):
             continue
         eligible.append(WorkflowTarget(
-            profile_id=row["profile_id"], endpoint_id=row["endpoint_id"],
+            person_id=row["person_id"], profile_id=row["profile_id"], endpoint_id=row["endpoint_id"],
             allocation_id=row["allocation_id"], portal_id=row["portal_id"], locale=row["locale"],
         ))
     return tuple(eligible)
@@ -319,6 +325,7 @@ def create_workflow_runs(
     *,
     due_at: Union[datetime, str],
     now: Optional[Union[datetime, str]] = None,
+    agent_recipient_ids: Optional[Mapping[str, str]] = None,
 ) -> Tuple[WorkflowRun, ...]:
     """Create at most one immutable interaction per target/version/week.
 
@@ -331,8 +338,12 @@ def create_workflow_runs(
     created_at = _instant(now, "now") if now is not None else datetime.now(timezone.utc)
     weekly_window = _weekly_window(due)
     expiry = created_at + timedelta(hours=version.response_deadline_hours)
+    recipient_ids = _agent_recipient_ids(agent_recipient_ids)
     created = []
-    for target in eligible_workflow_targets(conn, version.id, due_at=due):
+    for target in eligible_workflow_targets(
+        conn, version.id, due_at=due,
+        person_ids=None if recipient_ids is None else tuple(recipient_ids),
+    ):
         try:
             # The interaction and its unique weekly run are one transaction.
             # A competing scheduler can win the uniqueness race, but it cannot
@@ -371,6 +382,16 @@ def create_workflow_runs(
                     ),
                 )
                 _capture_run_steps(conn, workflow_run_id, version, created_at)
+                if recipient_ids is not None:
+                    conn.execute(
+                        """INSERT INTO operating_agent_workflow_links
+                           (id, run_recipient_id, workflow_run_id, created_at)
+                           VALUES (?, ?, ?, ?)""",
+                        (
+                            str(uuid.uuid4()), recipient_ids[target.person_id],
+                            workflow_run_id, created_at.isoformat(),
+                        ),
+                    )
             except sqlite3.IntegrityError:
                 conn.rollback()
                 # Suppress only a confirmed competing weekly-run capture. Any
@@ -396,6 +417,28 @@ def create_workflow_runs(
             context_token=interaction.context_token or "",
         ))
     return tuple(created)
+
+
+def _person_filter(person_ids: Optional[Sequence[str]]) -> Optional[frozenset[str]]:
+    if person_ids is None:
+        return None
+    if isinstance(person_ids, (str, bytes)):
+        raise ValueError("workflow person filter must be a sequence of person IDs")
+    return frozenset(_identifier(person_id, "workflow person_id") for person_id in person_ids)
+
+
+def _agent_recipient_ids(
+    value: Optional[Mapping[str, str]],
+) -> Optional[Mapping[str, str]]:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("agent recipients must map person IDs to recipient IDs")
+    return {
+        _identifier(person_id, "agent recipient person_id"):
+        _identifier(recipient_id, "agent run recipient_id")
+        for person_id, recipient_id in value.items()
+    }
 
 
 def workflow_version(conn, workflow_version_id: str) -> WorkflowVersion:

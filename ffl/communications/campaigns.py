@@ -15,7 +15,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 from ffl.communications import persistence
 from ffl.communications.interactions import create_interaction_run
 from ffl.communications.outbox import DispatchResult, dispatch_ready_interaction
-from ffl.communications.workflows import WorkflowRun, create_workflow_runs
+from ffl.communications.workflows import WorkflowRun, workflow_version
+from ffl.services.agent_execution import execute_weekly_reflection_agent
 
 
 @dataclass(frozen=True)
@@ -43,10 +44,16 @@ def schedule_due_weekly_workflows(
            ORDER BY published_at, id""",
     ).fetchall()
     captured = []
-    for version in versions:
-        captured.extend(create_workflow_runs(
-            conn, version["id"], due_at=instant, now=instant,
-        ))
+    for version_row in versions:
+        version = workflow_version(conn, version_row["id"])
+        portal_id = version.audience.get("portal_id")
+        if not isinstance(portal_id, str):
+            continue
+        execution = execute_weekly_reflection_agent(
+            conn, portal_id=portal_id, workflow_version_id=version.id,
+            scheduled_for=instant, now=instant,
+        )
+        captured.extend(execution.created_workflow_runs)
     return tuple(captured)
 
 

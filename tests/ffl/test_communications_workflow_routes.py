@@ -1,5 +1,6 @@
 """Manager API coverage for the bounded weekly WhatsApp campaign controls."""
 
+from dataclasses import replace
 import json
 
 from fastapi.testclient import TestClient
@@ -14,9 +15,10 @@ from ffl.communications.fake import FakeLoopMessageProvider
 from ffl.communications.outbox import dispatch_due_workflows
 from ffl.persistence import repository
 from ffl.seed import seed_pilot
+from ffl.services import agent_execution, operating_groups
 
 
-def test_manager_can_publish_observe_resolve_and_pause_weekly_workflow(tmp_path):
+def test_manager_can_publish_observe_resolve_and_pause_weekly_workflow(tmp_path, monkeypatch):
     provider = FakeLoopMessageProvider()
     app = create_app(
         str(tmp_path / "weekly-workflow-route.db"),
@@ -76,6 +78,22 @@ def test_manager_can_publish_observe_resolve_and_pause_weekly_workflow(tmp_path)
         )
         template = persistence.publish_template(
             app.state.conn, template["id"], seed["manager_id"],
+        )
+        weekly = replace(
+            agent_execution.get_agent_definition("weekly-farm-reflection"),
+            enabled=True, group_keys=("route-pilot",),
+        )
+        monkeypatch.setattr(
+            agent_execution, "get_agent_definition", lambda _key: weekly,
+        )
+        group = operating_groups.create_group(
+            app.state.conn, portal_id="route-portal", group_key="route-pilot",
+            name="Route pilot", group_type="farmer_cohort",
+            created_by_person_id=seed["manager_id"], now=now,
+        )
+        operating_groups.add_member(
+            app.state.conn, group.id, farmer.id, "farmer", "manual",
+            seed["manager_id"], starts_on="2026-08-07", now=now,
         )
 
         created = client.post(

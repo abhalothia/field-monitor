@@ -13,6 +13,7 @@ from ffl.communications.reflections import (
     review_reflection,
     schedule_due_daily_reflections,
 )
+from ffl.communications.worker import run_once
 from ffl.persistence import repository
 from ffl.services.evidence import retain_evidence
 from ffl.services.evidence_store import LocalEvidenceStore
@@ -102,6 +103,23 @@ def test_daily_reflection_schedules_once_per_local_day(ffl_db, crop_allocation):
     ).fetchone()
     assert reflection["status"] == "collecting"
     assert reflection["farm_id"]
+
+
+def test_worker_never_uses_legacy_portal_wide_daily_scheduler(ffl_db, crop_allocation):
+    _context(ffl_db, crop_allocation)
+    provider = FakeLoopMessageProvider()
+
+    result = run_once(
+        ffl_db, provider, "test-receipt-key",
+        now=datetime(2026, 8, 11, 13, 0, tzinfo=timezone.utc),
+    )
+
+    assert result["daily_reflections_scheduled"] == 0
+    assert result["workflows_scheduled"] == 0
+    assert ffl_db.execute(
+        "SELECT COUNT(*) AS count FROM communication_workflow_runs",
+    ).fetchone()["count"] == 0
+    assert provider.sent == []
 
 
 def test_reviewed_multimodal_reflection_drives_farm_timeline(

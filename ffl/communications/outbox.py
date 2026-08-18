@@ -28,6 +28,7 @@ from ffl.communications.ports import (
     ProviderAmbiguousError,
     ProviderRejectedError,
 )
+from ffl.services.agent_execution import agent_workflow_send_allowed
 
 
 @dataclass(frozen=True)
@@ -155,6 +156,12 @@ def _dispatch_interaction(
     entry, _created = persistence.create_outbox_entry(conn, run.id, run.legacy_prompt_id)
     if entry["status"] != "pending":
         return DispatchResult(run.id, entry["status"], entry["provider_message_id"], entry["policy_code"])
+    if not _agent_group_allowed(conn, run.id):
+        persisted = persistence.update_outbox_entry(
+            conn, run.id, "suppressed", policy_code="group_membership_inactive",
+        )
+        _sync_legacy_prompt(conn, persisted, "failed")
+        return DispatchResult(run.id, "suppressed", reason=persisted["policy_code"])
     details = _dispatch_details(conn, provider, run.id, instant)
     if details is None:
         persisted = persistence.update_outbox_entry(conn, run.id, "suppressed", policy_code="dispatch_not_allowed")
@@ -203,6 +210,12 @@ def _dispatch_interaction(
         persisted = persistence.update_outbox_entry(conn, run.id, "suppressed", policy_code=policy["code"])
         _sync_legacy_prompt(conn, persisted, "failed")
         return DispatchResult(run.id, "suppressed", reason=policy["code"])
+    if not _agent_group_allowed(conn, run.id):
+        persisted = persistence.update_outbox_entry(
+            conn, run.id, "suppressed", policy_code="group_membership_inactive",
+        )
+        _sync_legacy_prompt(conn, persisted, "failed")
+        return DispatchResult(run.id, "suppressed", reason=persisted["policy_code"])
     # This conditional mutation, not the preceding policy read, is the final
     # send gate. An exact scoped opt-out can suppress only while unreserved;
     # once this commits the single provider attempt is auditable and cannot be
@@ -256,6 +269,24 @@ def _dispatch_interaction(
     )
     _sync_legacy_prompt(conn, persisted, dispatch_status)
     return DispatchResult(run.id, "dispatched", sent.provider_message_id)
+
+
+def _agent_group_allowed(conn, interaction_run_id: str) -> bool:
+    row = conn.execute(
+        """SELECT COALESCE(workflow_run.id, parent_workflow_run.id) AS workflow_run_id
+           FROM communication_interaction_runs interaction
+           LEFT JOIN communication_workflow_runs workflow_run
+             ON workflow_run.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_run_steps workflow_step
+             ON workflow_step.interaction_run_id = interaction.id
+           LEFT JOIN communication_workflow_runs parent_workflow_run
+             ON parent_workflow_run.id = workflow_step.workflow_run_id
+           WHERE interaction.id = ?""",
+        (interaction_run_id,),
+    ).fetchone()
+    if row is None or row["workflow_run_id"] is None:
+        return True
+    return agent_workflow_send_allowed(conn, str(row["workflow_run_id"]))
 
 
 def _dispatch_details(conn, provider: CommunicationsProvider, run_id: str, now: datetime):

@@ -1,5 +1,6 @@
 """Versioned, allocation-specific farmer workflow safety checks."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -30,6 +31,7 @@ from ffl.communications.workflows import (
 )
 from ffl.persistence import repository
 from ffl.persistence.database import translate_sqlite_sql
+from ffl.services import agent_execution, operating_groups
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -121,6 +123,19 @@ def _draft(context, **overrides):
     return create_workflow_draft(context.conn, **data)
 
 
+def _group_weekly_agent(monkeypatch, group_keys):
+    original = agent_execution.get_agent_definition
+    weekly = replace(
+        original("weekly-farm-reflection"), enabled=True,
+        group_keys=tuple(group_keys),
+    )
+    monkeypatch.setattr(
+        agent_execution, "get_agent_definition",
+        lambda key: weekly if key == weekly.key else original(key),
+    )
+    return weekly
+
+
 def test_weekly_farmer_workflow_creates_one_run_per_eligible_allocation(workflow_context):
     version = publish_weekly_farmer_workflow(
         workflow_context.conn, owner_id=workflow_context.admin.id,
@@ -149,7 +164,179 @@ def test_weekly_farmer_workflow_creates_one_run_per_eligible_allocation(workflow
     ) == ()
 
 
-def test_weekly_scheduler_is_safe_on_every_worker_tick(workflow_context):
+def test_group_agent_deduplicates_people_freezes_reasons_and_links_existing_workflow(
+    workflow_context, monkeypatch,
+):
+    weekly = _group_weekly_agent(monkeypatch, ("meerut", "pilot-farmers"))
+    memberships = []
+    for key, group_type, district in (
+        ("meerut", "district", "up:meerut"),
+        ("pilot-farmers", "farmer_cohort", None),
+    ):
+        group = operating_groups.create_group(
+            workflow_context.conn, portal_id="workflow-portal", group_key=key,
+            name=key.replace("-", " ").title(), group_type=group_type,
+            district_context_key=district,
+            created_by_person_id=workflow_context.admin.id,
+            now="2026-08-10T04:00:00+00:00",
+        )
+        memberships.append(operating_groups.add_member(
+            workflow_context.conn, group.id, workflow_context.farmer.id,
+            "farmer", "manual", workflow_context.admin.id,
+            starts_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+        ))
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+
+    first = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal",
+        workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00",
+        now="2026-08-10T04:00:00+00:00",
+    )
+    replay = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal",
+        workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00",
+        now="2026-08-10T04:00:00+00:00",
+    )
+
+    assert first.status == "handed_off"
+    assert first.run is not None and replay.run is not None
+    assert first.run.id == replay.run.id
+    assert len(first.recipients) == 1
+    assert first.recipients[0].person_id == workflow_context.farmer.id
+    assert first.recipients[0].group_reasons == ("meerut", "pilot-farmers")
+    assert len(first.workflow_run_ids) == len(replay.workflow_run_ids) == 2
+    assert len(first.created_workflow_runs) == 2
+    assert replay.created_workflow_runs == ()
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS total FROM operating_agent_runs",
+    ).fetchone()["total"] == 1
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS total FROM operating_agent_run_recipients",
+    ).fetchone()["total"] == 1
+    assert all(
+        agent_execution.agent_workflow_send_allowed(workflow_context.conn, run_id)
+        for run_id in first.workflow_run_ids
+    )
+    monkeypatch.setattr(
+        agent_execution, "get_agent_definition",
+        lambda _key: replace(weekly, enabled=False),
+    )
+    assert not any(
+        agent_execution.agent_workflow_send_allowed(workflow_context.conn, run_id)
+        for run_id in first.workflow_run_ids
+    )
+    monkeypatch.setattr(
+        agent_execution, "get_agent_definition", lambda _key: weekly,
+    )
+
+    operating_groups.end_member(
+        workflow_context.conn, memberships[0].id, workflow_context.admin.id,
+        ends_on="2026-08-10", now="2026-08-10T05:00:00+00:00",
+    )
+    assert all(
+        agent_execution.agent_workflow_send_allowed(workflow_context.conn, run_id)
+        for run_id in first.workflow_run_ids
+    )
+    operating_groups.end_member(
+        workflow_context.conn, memberships[1].id, workflow_context.admin.id,
+        ends_on="2026-08-10", now="2026-08-10T05:00:00+00:00",
+    )
+    assert not any(
+        agent_execution.agent_workflow_send_allowed(workflow_context.conn, run_id)
+        for run_id in first.workflow_run_ids
+    )
+    provider = FakeLoopMessageProvider()
+    dispatches = dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T05:00:00+00:00",
+    )
+    assert len(dispatches) == 2
+    assert {item.status for item in dispatches} == {"suppressed"}
+    assert {item.reason for item in dispatches} == {"group_membership_inactive"}
+    assert provider.sent == []
+
+
+def test_disabled_weekly_agent_creates_no_run_or_workflow(workflow_context):
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+
+    result = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal",
+        workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00",
+        now="2026-08-10T04:00:00+00:00",
+    )
+
+    assert result == agent_execution.AgentExecution("disabled", None, (), (), ())
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS total FROM operating_agent_runs",
+    ).fetchone()["total"] == 0
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS total FROM communication_workflow_runs",
+    ).fetchone()["total"] == 0
+    assert schedule_due_weekly_workflows(
+        workflow_context.conn, "2026-08-10T04:00:00+00:00",
+    ) == ()
+
+
+def test_group_revocation_between_plan_and_handoff_suppresses_person(
+    workflow_context, monkeypatch,
+):
+    _group_weekly_agent(monkeypatch, ("pilot-farmers",))
+    group = operating_groups.create_group(
+        workflow_context.conn, portal_id="workflow-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=workflow_context.admin.id,
+        now="2026-08-10T04:00:00+00:00",
+    )
+    membership = operating_groups.add_member(
+        workflow_context.conn, group.id, workflow_context.farmer.id,
+        "farmer", "manual", workflow_context.admin.id,
+        starts_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+    )
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    planned = agent_execution.plan_agent_run(
+        workflow_context.conn, agent_key="weekly-farm-reflection",
+        portal_id="workflow-portal", scheduled_for="2026-08-10T00:00:00+00:00",
+        now="2026-08-10T04:00:00+00:00",
+    )
+    operating_groups.end_member(
+        workflow_context.conn, membership.id, workflow_context.admin.id,
+        ends_on="2026-08-10", now="2026-08-10T05:00:00+00:00",
+    )
+
+    result = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal",
+        workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00",
+        now="2026-08-10T05:00:00+00:00",
+    )
+
+    assert result.run is not None and result.run.id == planned.id
+    assert result.status == "suppressed"
+    assert result.recipients[0].suppression_reason == "group_membership_inactive"
+    assert result.workflow_run_ids == ()
+
+
+def test_weekly_scheduler_is_safe_on_every_worker_tick(workflow_context, monkeypatch):
+    _group_weekly_agent(monkeypatch, ("pilot-farmers",))
+    group = operating_groups.create_group(
+        workflow_context.conn, portal_id="workflow-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=workflow_context.admin.id,
+        now="2026-08-10T04:00:00+00:00",
+    )
+    operating_groups.add_member(
+        workflow_context.conn, group.id, workflow_context.farmer.id,
+        "farmer", "manual", workflow_context.admin.id,
+        starts_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+    )
     publish_weekly_farmer_workflow(
         workflow_context.conn, owner_id=workflow_context.admin.id,
     )
@@ -163,6 +350,45 @@ def test_weekly_scheduler_is_safe_on_every_worker_tick(workflow_context):
     assert workflow_context.conn.execute(
         "SELECT COUNT(*) AS count FROM communication_workflow_runs",
     ).fetchone()["count"] == 2
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS count FROM operating_agent_runs",
+    ).fetchone()["count"] == 1
+
+
+def test_group_agent_retries_same_week_after_quiet_hours(workflow_context, monkeypatch):
+    _group_weekly_agent(monkeypatch, ("pilot-farmers",))
+    group = operating_groups.create_group(
+        workflow_context.conn, portal_id="workflow-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=workflow_context.admin.id,
+        now="2026-08-10T00:00:00+00:00",
+    )
+    operating_groups.add_member(
+        workflow_context.conn, group.id, workflow_context.farmer.id,
+        "farmer", "manual", workflow_context.admin.id,
+        starts_on="2026-08-10", now="2026-08-10T00:00:00+00:00",
+    )
+    publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+
+    quiet_tick = schedule_due_weekly_workflows(
+        workflow_context.conn, "2026-08-10T00:00:00+00:00",
+    )
+    allowed_tick = schedule_due_weekly_workflows(
+        workflow_context.conn, "2026-08-10T04:00:00+00:00",
+    )
+
+    assert quiet_tick == ()
+    assert len(allowed_tick) == 2
+    run = workflow_context.conn.execute(
+        "SELECT scheduled_for, status FROM operating_agent_runs",
+    ).fetchone()
+    assert run["scheduled_for"] == "2026-08-10T00:00:00+00:00"
+    assert run["status"] == "handed_off"
+    assert workflow_context.conn.execute(
+        "SELECT COUNT(*) AS count FROM operating_agent_runs",
+    ).fetchone()["count"] == 1
 
 
 def test_due_reminders_use_the_same_exactly_once_outbox(workflow_context):

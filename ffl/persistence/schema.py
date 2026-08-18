@@ -850,9 +850,103 @@ def create_schema(conn: sqlite3.Connection) -> None:
             )
         );
 
-        -- Private communications authority is anchored to an explicit portal
-        -- membership and canonical person. Provider addresses never establish
-        -- person, role, tenant, or operating scope authority.
+        -- Internal operating audiences for code-defined agents. These are not
+        -- provider group chats and do not grant portal or phone authority.
+        CREATE TABLE IF NOT EXISTS operating_groups (
+            id TEXT PRIMARY KEY,
+            portal_id TEXT NOT NULL REFERENCES customer_portals(id),
+            group_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            group_type TEXT NOT NULL CHECK (group_type IN ('district', 'team', 'farmer_cohort')),
+            district_context_key TEXT,
+            status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'archived')),
+            created_by_person_id TEXT NOT NULL REFERENCES people(id),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (portal_id, group_key),
+            CHECK (length(group_key) BETWEEN 2 AND 80),
+            CHECK (
+                (group_type = 'district' AND district_context_key IS NOT NULL)
+                OR (group_type IN ('team', 'farmer_cohort') AND district_context_key IS NULL)
+            )
+        );
+
+        CREATE TABLE IF NOT EXISTS operating_group_memberships (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL REFERENCES operating_groups(id),
+            person_id TEXT NOT NULL REFERENCES people(id),
+            member_kind TEXT NOT NULL CHECK (member_kind IN ('admin', 'field_worker', 'farmer')),
+            membership_source TEXT NOT NULL CHECK (membership_source IN ('manual', 'district', 'reviewed_rule')),
+            starts_on TEXT NOT NULL,
+            ends_on TEXT,
+            status TEXT NOT NULL CHECK (status IN ('active', 'ended')),
+            reviewed_by_person_id TEXT NOT NULL REFERENCES people(id),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK (
+                (status = 'active' AND ends_on IS NULL)
+                OR (status = 'ended' AND ends_on IS NOT NULL)
+            )
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operating_groups_portal_status
+            ON operating_groups (portal_id, status, group_key);
+        CREATE INDEX IF NOT EXISTS idx_operating_groups_creator
+            ON operating_groups (created_by_person_id);
+        CREATE INDEX IF NOT EXISTS idx_operating_group_memberships_group
+            ON operating_group_memberships (group_id, status, member_kind, person_id);
+        CREATE INDEX IF NOT EXISTS idx_operating_group_memberships_person
+            ON operating_group_memberships (person_id, status, group_id);
+        CREATE INDEX IF NOT EXISTS idx_operating_group_memberships_reviewer
+            ON operating_group_memberships (reviewed_by_person_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_operating_group_memberships_one_active
+            ON operating_group_memberships (group_id, person_id)
+            WHERE status = 'active';
+
+        -- Phone-free execution snapshots for code-defined agents. A snapshot
+        -- selects canonical people and retains every group reason; endpoint,
+        -- consent, allocation, and transport authority stay downstream.
+        CREATE TABLE IF NOT EXISTS operating_agent_runs (
+            id TEXT PRIMARY KEY,
+            portal_id TEXT NOT NULL REFERENCES customer_portals(id),
+            agent_key TEXT NOT NULL,
+            agent_version INTEGER NOT NULL CHECK (agent_version > 0),
+            definition_json TEXT NOT NULL,
+            scheduled_for TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN (
+                'planned', 'handed_off', 'suppressed', 'completed', 'cancelled'
+            )),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (portal_id, agent_key, agent_version, scheduled_for),
+            CHECK (length(agent_key) BETWEEN 2 AND 80)
+        );
+
+        CREATE TABLE IF NOT EXISTS operating_agent_run_recipients (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES operating_agent_runs(id),
+            person_id TEXT NOT NULL REFERENCES people(id),
+            recipient_role TEXT NOT NULL CHECK (recipient_role IN ('admin', 'field_worker', 'farmer')),
+            group_reasons_json TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('selected', 'handed_off', 'suppressed', 'completed')),
+            suppression_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (run_id, person_id),
+            CHECK (
+                (status = 'suppressed' AND suppression_reason IS NOT NULL)
+                OR (status <> 'suppressed' AND suppression_reason IS NULL)
+            )
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operating_agent_runs_portal_status
+            ON operating_agent_runs (portal_id, status, scheduled_for DESC);
+        CREATE INDEX IF NOT EXISTS idx_operating_agent_run_recipients_person
+            ON operating_agent_run_recipients (person_id, status, run_id);
+
+        -- A unique verified provider/phone endpoint is the fast lookup to one
+        -- canonical person. Current portal membership and relationships then
+        -- determine role and operating scope; an unknown phone creates none.
         CREATE TABLE IF NOT EXISTS communication_profiles (
             id TEXT PRIMARY KEY,
             portal_id TEXT NOT NULL REFERENCES customer_portals(id),
@@ -1054,6 +1148,14 @@ def create_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             UNIQUE (profile_id, allocation_id, workflow_version_id, weekly_window)
         );
+        CREATE TABLE IF NOT EXISTS operating_agent_workflow_links (
+            id TEXT PRIMARY KEY,
+            run_recipient_id TEXT NOT NULL REFERENCES operating_agent_run_recipients(id),
+            workflow_run_id TEXT NOT NULL UNIQUE REFERENCES communication_workflow_runs(id),
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_operating_agent_workflow_links_recipient
+            ON operating_agent_workflow_links (run_recipient_id, workflow_run_id);
         -- Daily farm reflections reuse the workflow run's immutable window as
         -- a local calendar date.  The reflection remains a review ledger: raw
         -- media is retained through evidence_artifacts and reported answers do

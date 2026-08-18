@@ -987,6 +987,10 @@ def create_endpoint(conn: sqlite3.Connection, person_id: str, provider: str, add
     address = _normalize_e164(address)
     existing = conn.execute("SELECT * FROM communication_endpoints WHERE provider = ? AND address = ?", (provider, address)).fetchone()
     if existing is not None:
+        if existing["person_id"] != person_id:
+            raise ValueError("communication phone is already mapped to another person")
+        if existing["status"] != "active":
+            raise ValueError("communication endpoint is not active")
         return dict(existing)
     identifier, created_at = _identity()
     conn.execute("INSERT INTO communication_endpoints VALUES (?, ?, ?, ?, ?, 'active', ?)", (identifier, person_id, provider, address, locale, created_at))

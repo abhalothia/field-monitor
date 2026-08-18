@@ -118,6 +118,14 @@ browser access, SQL/tool execution, write capability, or phone-derived
 authority. Apply it after the customer portal and person migrations and keep
 the table outside the Data API.
 
+`0036_agro_operating_groups.sql` adds private internal groups and reviewed
+many-to-many memberships for code-defined agent audiences. District groups can
+be reconciled from existing reviewed operating relationships; team and farmer
+cohort membership remains explicit. A group is never a WhatsApp group chat,
+does not grant a portal role, and cannot establish identity, consent, or send
+authority from a phone number. Apply it after the customer portal, person, and
+operating-relationship migrations and keep both tables outside the Data API.
+
 `0037_agro_communication_provider_health.sql` adds the worker-owned,
 content-free sender-health snapshot. It holds only the provider name, sender
 presence/activity booleans, finite WhatsApp state, and check time. It does not
@@ -146,6 +154,13 @@ relationship, and allocation revalidation. A provider-ambiguous confirmation
 send is terminal `unknown` and is never automatically retried. This migration
 does not enable traffic, confirm reactions, publish farm truth, or grant
 browser/Data API access. Apply it after `0038`.
+
+`0040_agro_operating_agent_runs.sql` adds a private, phone-free execution
+ledger for code-defined agents: one idempotent run, one deduplicated canonical
+person snapshot with every group reason, and an append-only link to workflow
+runs created by the existing communications stack. It does not select an
+endpoint, grant consent, or authorize transport. Apply it after `0036` and the
+communications workflow migration; keep all three tables outside the Data API.
 
 `0041_agro_communication_interpretation_declines.sql` adds the terminal,
 content-free `declined` inbound outcome used when a sender rejects a governed
