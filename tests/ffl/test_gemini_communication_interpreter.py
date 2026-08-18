@@ -130,7 +130,7 @@ def test_adapter_makes_media_only_request_and_accepts_a_valid_structured_respons
 def test_source_and_transcript_never_change_the_media_only_boundary_request(monkeypatch, source):
     calls = []
     monkeypatch.setattr(gemini_structured, "structured_multimodal_output", lambda **kwargs: (
-        calls.append(media_only_projection(kwargs)) or valid_model_payload(), "gemini-test",
+        calls.append(media_only_projection(kwargs)) or valid_model_payload(), kwargs["model"],
     ))
     interpreter = GeminiCommunicationInterpreter(environment={
         "FFL_COMMUNICATION_INTERPRETER_ENABLED": "true", "GEMINI_API_KEY": "test",
@@ -207,12 +207,24 @@ def test_adapter_fails_closed_for_unavailable_malformed_or_action_payloads(monke
     assert interpreter.interpret(request_fixture()) is None
 
 
-def test_adapter_version_uses_configured_model_without_exposing_credentials():
+def test_adapter_exposes_separate_safe_model_and_adapter_metadata_without_credentials():
     interpreter = GeminiCommunicationInterpreter(environment={
         "FFL_COMMUNICATION_INTERPRETER_ENABLED": "true", "GEMINI_API_KEY": "private-key",
         "FFL_GEMINI_MODEL": "gemini-custom",
     })
 
     assert interpreter.enabled is True
-    assert interpreter.version == "gemini:gemini-custom:communication-v1"
+    assert interpreter.model == "gemini-custom"
+    assert interpreter.adapter_version == "communication-v1"
+    assert interpreter.version == "communication-v1"
     assert "private-key" not in repr(interpreter)
+
+
+def test_adapter_metadata_rejects_an_unsafe_configured_model_by_falling_back_to_the_safe_default():
+    interpreter = GeminiCommunicationInterpreter(environment={
+        "FFL_COMMUNICATION_INTERPRETER_ENABLED": "true", "GEMINI_API_KEY": "private-key",
+        "FFL_GEMINI_MODEL": "unsafe model\nprivate-key",
+    })
+
+    assert interpreter.model == gemini_structured.DEFAULT_MODEL
+    assert interpreter.adapter_version == "communication-v1"

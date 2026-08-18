@@ -408,6 +408,11 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_communication_interpretations_pending
             ON communication_interpretations(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_communication_interpretations_claimable
+            ON communication_interpretations(status, claim_expires_at, created_at, id)
+            WHERE status IN ('pending', 'waiting_for_evidence')
+              AND claim_token IS NULL
+              AND attempt_started_at IS NULL;
         -- SQLite mirrors every non-unique interpretation FK index from the
         -- private PostgreSQL migration.  The event foreign key is covered by
         -- its UNIQUE constraint, so it deliberately needs no duplicate index.
@@ -1991,13 +1996,37 @@ def finish_interpretation_job(
     now = datetime.now(timezone.utc).isoformat()
     changed = conn.execute(
         """UPDATE communication_interpretations
-           SET status = ?, evidence_refs_json = ?, evidence_digest = ?, input_digest = ?,
-               output_digest = ?, draft_json = ?, interpreter_version = ?, model = ?,
+           SET status = ?,
+               evidence_refs_json = CASE
+                   WHEN ? = 'review_required' AND attempt_started_at IS NOT NULL THEN evidence_refs_json
+                   ELSE ? END,
+               evidence_digest = CASE
+                   WHEN ? = 'review_required' AND attempt_started_at IS NOT NULL THEN evidence_digest
+                   ELSE ? END,
+               input_digest = CASE
+                   WHEN ? = 'review_required' AND attempt_started_at IS NOT NULL THEN input_digest
+                   ELSE ? END,
+               output_digest = CASE WHEN ? = 'review_required' THEN NULL ELSE ? END,
+               draft_json = CASE WHEN ? = 'review_required' THEN NULL ELSE ? END,
+               interpreter_version = CASE
+                   WHEN ? = 'review_required' AND attempt_started_at IS NOT NULL THEN interpreter_version
+                   ELSE ? END,
+               model = CASE
+                   WHEN ? = 'review_required' AND attempt_started_at IS NOT NULL THEN model
+                   ELSE ? END,
                claim_token = NULL, claim_expires_at = NULL, updated_at = ?
            WHERE id = ? AND claim_token = ? AND status IN ('pending', 'waiting_for_evidence')""",
-        (status, _json(evidence_refs), evidence_digest, input_digest, output_digest,
-         _json(draft_json) if draft_json is not None else None, interpreter_version,
-         model, now, job_id, claim_token),
+        (
+            status,
+            status, _json(evidence_refs),
+            status, evidence_digest,
+            status, input_digest,
+            status, output_digest,
+            status, _json(draft_json) if draft_json is not None else None,
+            status, interpreter_version,
+            status, model,
+            now, job_id, claim_token,
+        ),
     ).rowcount
     conn.commit()
     return changed == 1

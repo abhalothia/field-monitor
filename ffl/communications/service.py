@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
@@ -459,20 +460,22 @@ def _interpret_claimed_job(
                         "actor_role": request.actor_role, "evidence_digest": evidence_digest},
                        sort_keys=True, separators=(",", ":")).encode("utf-8"),
         ).hexdigest()
-        interpreter_version, model = _interpreter_metadata(interpreter)
+        adapter_version, model = _interpreter_metadata(interpreter)
         # Re-resolve exact profile/endpoint/allocation/reflection bindings and
         # persist a durable input/version fence immediately before I/O.
         if not persistence.interpretation_context_is_current(conn, job):
             return _finish_review(conn, job, token, refs)
         if not persistence.record_interpretation_attempt(
             conn, job["id"], token, evidence_refs=refs, evidence_digest=evidence_digest,
-            input_digest=input_digest, interpreter_version=interpreter_version, model=model,
+            input_digest=input_digest, interpreter_version=adapter_version, model=model,
         ):
             return None
         if not persistence.interpretation_claim_is_current(conn, job["id"], token):
             return None
         result = interpreter.interpret(request)
         if type(result) is not InterpretationResult:
+            return _finish_review(conn, job, token, refs)
+        if result.model != model or result.adapter_version != adapter_version:
             return _finish_review(conn, job, token, refs)
         if not _media_only_citations(result, refs):
             return _finish_review(conn, job, token, refs)
@@ -483,7 +486,7 @@ def _interpret_claimed_job(
         completed = persistence.finish_interpretation_job(
             conn, job["id"], token, status="awaiting_confirmation", evidence_refs=refs,
             evidence_digest=evidence_digest, input_digest=input_digest, output_digest=output_digest,
-            draft_json=projection, interpreter_version=interpreter_version, model=model,
+            draft_json=projection, interpreter_version=adapter_version, model=model,
         )
         return "drafted" if completed else None
     except Exception:
@@ -499,15 +502,23 @@ def _finish_review(
     return "review_required" if completed else None
 
 
+_INTERPRETER_METADATA = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+
+
 def _interpreter_metadata(interpreter: Any) -> tuple[str, str]:
-    """Capture bounded configured adapter/model identity before model I/O."""
-    version = getattr(interpreter, "version", None)
-    if not isinstance(version, str) or not version or len(version) > 200:
-        raise ValueError("interpreter version is required before model I/O")
-    model = getattr(interpreter, "model", version)
-    if not isinstance(model, str) or not model or len(model) > 200:
-        model = version
-    return version, model
+    """Capture distinct finite-safe adapter and model identities before I/O.
+
+    ``version`` remains a compatibility fallback only for older adapters' *own*
+    version.  It is never used as a model identity: model and adapter changes
+    are distinct audit events and must remain independently fenceable.
+    """
+    adapter_version = getattr(interpreter, "adapter_version", getattr(interpreter, "version", None))
+    model = getattr(interpreter, "model", None)
+    if not isinstance(adapter_version, str) or _INTERPRETER_METADATA.fullmatch(adapter_version) is None:
+        raise ValueError("interpreter adapter version is required before model I/O")
+    if not isinstance(model, str) or _INTERPRETER_METADATA.fullmatch(model) is None:
+        raise ValueError("interpreter model is required before model I/O")
+    return adapter_version, model
 
 
 def _media_only_citations(result: InterpretationResult, refs: list[Dict[str, str]]) -> bool:

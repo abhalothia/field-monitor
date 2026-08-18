@@ -13,6 +13,7 @@ from ffl.communications import private
 from ffl.communications.communication_interpreter import (
     InterpretationEvidence, InterpretationRequest, InterpretationResult, validate_interpretation,
 )
+from ffl.communications.interactions import create_interaction_run
 from ffl.communications.service import process_pending_interpretations
 from ffl.persistence.database import translate_sqlite_sql
 from ffl.persistence import repository
@@ -22,6 +23,8 @@ from ffl.services.evidence import retain_evidence
 
 class _Interpreter:
     enabled = True
+    model = "test-model"
+    adapter_version = "v1"
     version = "test:communication-v1"
 
     def __init__(self) -> None:
@@ -55,6 +58,18 @@ class _MalformedInterpreter(_Interpreter):
     def interpret(self, request: InterpretationRequest):
         self.calls += 1
         return object()
+
+
+class _MismatchedMetadataInterpreter(_Interpreter):
+    def interpret(self, request: InterpretationRequest):
+        self.calls += 1
+        evidence_id = request.evidence[0].evidence_id
+        payload = {
+            "condition": "watch", "support_requested": True,
+            "citations": {"condition": [evidence_id], "support_requested": [evidence_id]},
+            "uncertainties": [{"code": "diagnosis_not_made", "citations": [evidence_id]}],
+        }
+        return InterpretationResult(validate_interpretation(payload, request), "other-model", "v1")
 
 
 class _DisabledInterpreter:
@@ -141,7 +156,18 @@ def test_retained_media_interpretation_runs_once_and_never_creates_candidate(ffl
         "drafted": 0, "review_required": 0, "waiting_for_evidence": 0,
     }
     assert interpreter.calls == 1
-    assert ffl_db.execute("SELECT status FROM communication_interpretations WHERE id = ?", (job["id"],)).fetchone()[0] == "awaiting_confirmation"
+    stored = ffl_db.execute(
+        """SELECT status, evidence_digest, input_digest, model, interpreter_version,
+                  attempt_started_at, output_digest, draft_json
+           FROM communication_interpretations WHERE id = ?""",
+        (job["id"],),
+    ).fetchone()
+    assert stored["status"] == "awaiting_confirmation"
+    assert all(stored[key] for key in (
+        "evidence_digest", "input_digest", "model", "interpreter_version",
+        "attempt_started_at", "output_digest", "draft_json",
+    ))
+    assert (stored["model"], stored["interpreter_version"]) == ("test-model", "v1")
     assert ffl_db.execute("SELECT COUNT(*) FROM communication_candidates").fetchone()[0] == 0
 
 
@@ -308,7 +334,44 @@ def test_malformed_result_is_terminal_and_replay_or_version_change_never_calls_a
     }
     assert malformed.calls == 1
     assert changed.calls == 0
-    assert ffl_db.execute("SELECT status FROM communication_interpretations WHERE id = ?", (job["id"],)).fetchone()[0] == "review_required"
+    stored = ffl_db.execute(
+        """SELECT status, evidence_digest, input_digest, model, interpreter_version,
+                  attempt_started_at, output_digest, draft_json
+           FROM communication_interpretations WHERE id = ?""",
+        (job["id"],),
+    ).fetchone()
+    assert stored["status"] == "review_required"
+    assert all(stored[key] for key in (
+        "evidence_digest", "input_digest", "model", "interpreter_version", "attempt_started_at",
+    ))
+    assert (stored["model"], stored["interpreter_version"]) == ("test-model", "v1")
+    assert stored["output_digest"] is None
+    assert stored["draft_json"] is None
+
+
+def test_result_metadata_mismatch_requires_review_and_preserves_the_pre_io_fence(
+    ffl_db, crop_allocation, tmp_path, monkeypatch,
+):
+    job = _job_context(ffl_db, crop_allocation, tmp_path)
+    monkeypatch.setenv("FFL_EVIDENCE_DIR", str(tmp_path / "evidence"))
+    interpreter = _MismatchedMetadataInterpreter()
+
+    assert process_pending_interpretations(ffl_db, None, "test-receipt-key", interpreter) == {
+        "drafted": 0, "review_required": 1, "waiting_for_evidence": 0,
+    }
+    stored = ffl_db.execute(
+        """SELECT status, evidence_digest, input_digest, model, interpreter_version,
+                  attempt_started_at, output_digest, draft_json
+           FROM communication_interpretations WHERE id = ?""",
+        (job["id"],),
+    ).fetchone()
+    assert stored["status"] == "review_required"
+    assert all(stored[key] for key in (
+        "evidence_digest", "input_digest", "model", "interpreter_version", "attempt_started_at",
+    ))
+    assert (stored["model"], stored["interpreter_version"]) == ("test-model", "v1")
+    assert stored["output_digest"] is None
+    assert stored["draft_json"] is None
 
 
 def test_decrypt_failure_and_disabled_interpreter_leave_no_model_side_effect(ffl_db, crop_allocation, tmp_path, monkeypatch):
@@ -355,6 +418,75 @@ def test_job_creation_rejects_cross_wired_profile_endpoint_and_interaction_conte
         raise AssertionError("cross-wired endpoint/profile context must be rejected")
 
 
+def test_job_creation_rejects_mismatched_interaction_reflection_and_workflow_binding(
+    ffl_db, crop_allocation, tmp_path,
+):
+    job = _job_context(ffl_db, crop_allocation, tmp_path)
+    farmer_id = job["actor_person_id"]
+    now = "2026-08-11T14:00:00+00:00"
+    farm = repository.create_farm(
+        ffl_db, crop_allocation.operating_unit_id, "Binding Farm", farmer_id,
+    )
+    # This is deliberately a minimal relational fixture: two distinct daily
+    # workflow captures for the same authorized person/allocation.  Crossing
+    # their interaction and reflection IDs must never make a valid job.
+    ffl_db.execute(
+        """INSERT INTO communication_workflows (id, workflow_key, owner_id, created_at)
+           VALUES ('binding-workflow', 'binding-workflow', ?, ?)""",
+        (farmer_id, now),
+    )
+    template = persistence.create_template(
+        ffl_db, "binding-template", 1, "en-US", "operational_campaign",
+        "Binding fixture", farmer_id,
+    )
+    ffl_db.execute(
+        """INSERT INTO communication_workflow_versions
+           (id, workflow_id, version, purpose, owner_id, status, trigger_json, audience_json,
+            template_id, expected_intents_json, response_deadline_hours, quiet_hours_json,
+            frequency_cap, escalation_owner_id, created_at, published_at)
+           VALUES ('binding-version', 'binding-workflow', 1, 'operational_campaign', ?, 'published',
+                   '{"kind":"daily_farm_reflection"}', '{}', ?, '[]', 24, '[]', NULL, ?, ?, ?)""",
+        (farmer_id, template["id"], farmer_id, now, now),
+    )
+    for suffix in ("one", "two"):
+        run_id = "binding-run-" + suffix
+        reflection_id = "binding-reflection-" + suffix
+        interaction = create_interaction_run(
+            ffl_db, job["profile_id"], job["endpoint_id"], allocation_id=job["allocation_id"],
+            workflow_version_id="binding-version", expected_intents=("submit_evidence",),
+            created_at=now, expires_at="2026-08-12T14:00:00+00:00",
+        )
+        ffl_db.execute(
+            """INSERT INTO communication_workflow_runs
+               (id, profile_id, endpoint_id, allocation_id, workflow_version_id,
+                interaction_run_id, weekly_window, created_at)
+               VALUES (?, ?, ?, ?, 'binding-version', ?, ?, ?)""",
+            (run_id, job["profile_id"], job["endpoint_id"], job["allocation_id"], interaction.id, suffix, now),
+        )
+        ffl_db.execute(
+            """INSERT INTO communication_farm_reflections
+               (id, workflow_run_id, farm_id, allocation_id, profile_id, reflection_on,
+                status, evidence_completeness_score, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'collecting', 0, ?, ?)""",
+            (reflection_id, run_id, farm.id, job["allocation_id"], job["profile_id"], "2026-08-1" + ("1" if suffix == "one" else "2"), now, now),
+        )
+    ffl_db.execute(
+        """INSERT INTO communication_events
+           VALUES ('binding-event', 'loopmessage', 'binding-webhook', 'binding-message',
+                   'message_inbound', ?, ?, '{}', 'processed', ?)""",
+        (hashlib.sha256(b"binding-contact").hexdigest(), job["endpoint_id"], now),
+    )
+    ffl_db.commit()
+
+    with pytest.raises(ValueError, match="cross-wired"):
+        persistence.create_interpretation_job(
+            ffl_db, "binding-event",
+            ffl_db.execute("SELECT interaction_run_id FROM communication_workflow_runs WHERE id = 'binding-run-one'").fetchone()[0],
+            "binding-reflection-two",
+            job["profile_id"], job["endpoint_id"], job["allocation_id"], farmer_id,
+        )
+
+
 def test_sqlite_interpretation_schema_has_foreign_key_indexes(ffl_db):
     persistence.create_communications_schema(ffl_db)
     indexes = {row[1] for row in ffl_db.execute("PRAGMA index_list(communication_interpretations)")}
@@ -365,6 +497,7 @@ def test_sqlite_interpretation_schema_has_foreign_key_indexes(ffl_db):
         "idx_communication_interpretations_endpoint",
         "idx_communication_interpretations_allocation",
         "idx_communication_interpretations_actor",
+        "idx_communication_interpretations_claimable",
     } <= indexes
 
 

@@ -35,7 +35,18 @@ class GeminiCommunicationInterpreter:
 
     @property
     def version(self) -> str:
-        return f"gemini:{gemini_structured.configured_model(self._environment)}:{_ADAPTER_VERSION}"
+        """Legacy adapter identifier; model identity is exposed separately."""
+        return self.adapter_version
+
+    @property
+    def adapter_version(self) -> str:
+        """Fixed, bounded adapter implementation identifier for audit fences."""
+        return _ADAPTER_VERSION
+
+    @property
+    def model(self) -> str:
+        """The one safe configured Gemini model choice for this attempt."""
+        return gemini_structured.configured_model(self._environment)
 
     def interpret(self, request: InterpretationRequest) -> InterpretationResult | None:
         if not self.enabled or type(request) is not InterpretationRequest:
@@ -43,7 +54,8 @@ class GeminiCommunicationInterpreter:
         if not request.evidence:
             return None
         try:
-            payload, model = gemini_structured.structured_multimodal_output(
+            model = self.model
+            payload, returned_model = gemini_structured.structured_multimodal_output(
                 prompt=_prompt(request),
                 schema_name="communication_observation_v1",
                 schema=INTERPRETATION_SCHEMA,
@@ -51,15 +63,18 @@ class GeminiCommunicationInterpreter:
                     gemini_structured.InlineMedia(item.media_type, item.content)
                     for item in request.evidence
                 ),
+                model=model,
                 environment=self._environment,
             )
         except Exception:
             return None
-        if payload is None or model is None:
+        if payload is None or returned_model != model:
             return None
         try:
             draft = validate_interpretation(payload, request)
-            return InterpretationResult(draft=draft, model=model, adapter_version=_ADAPTER_VERSION)
+            return InterpretationResult(
+                draft=draft, model=model, adapter_version=self.adapter_version,
+            )
         except (TypeError, ValueError):
             return None
 
