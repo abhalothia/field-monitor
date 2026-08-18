@@ -62,7 +62,7 @@ sudo sh -ceu '
   . /etc/ffl/communications-worker.env
   set +a
   exec runuser --user ffl-communications --preserve-environment -- \
-    /opt/ffl/venv/bin/python -c "from ffl.persistence.database import database_target; assert database_target().dialect == \"postgres\"; print(\"communications worker database target: postgres\")"
+    /srv/ffl/app/.venv/bin/python -c "from ffl.persistence.database import database_target; assert database_target().dialect == \"postgres\"; print(\"communications worker database target: postgres\")"
 '
 ```
 

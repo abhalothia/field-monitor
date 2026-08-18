@@ -1,4 +1,6 @@
 import json
+import re
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -6,6 +8,9 @@ from ffl.app import create_app
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.loopmessage_ingress import MAX_WEBHOOK_BODY_BYTES
 from ffl.communications.service import process_pending_communications
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _provider():
@@ -146,3 +151,38 @@ def test_direct_dark_path_never_enables_template_campaign_or_farm_truth(tmp_path
 
     assert provider.whatsapp_template_transport_enabled is False
     assert not hasattr(provider, "send_campaign")
+
+
+def test_runbook_database_check_uses_worker_runtime_after_root_env_load():
+    runbook = (ROOT / "docs/ffl/LOOPMESSAGE-RUNBOOK.md").read_text()
+    worker_unit = (
+        ROOT / "deploy/hetzner/ffl-communications-worker.service"
+    ).read_text()
+
+    unit_runtime = re.search(
+        r"^ExecStart=(\S+python) -m ffl\.communications\.worker --once$",
+        worker_unit,
+        re.MULTILINE,
+    )
+    runbook_check = re.search(
+        r"sudo sh -ceu '(?P<command>.*?)\n'",
+        runbook,
+        re.DOTALL,
+    )
+    assert unit_runtime is not None
+    assert runbook_check is not None
+
+    command = runbook_check.group("command")
+    source_at = command.index(". /etc/ffl/communications-worker.env")
+    drop_at = command.index(
+        "runuser --user ffl-communications --preserve-environment"
+    )
+    runtime_check = re.search(
+        r"^\s+(\S+python) -c \"from ffl\.persistence\.database import database_target;",
+        command,
+        re.MULTILINE,
+    )
+
+    assert source_at < drop_at
+    assert runtime_check is not None
+    assert runtime_check.group(1) == unit_runtime.group(1)
