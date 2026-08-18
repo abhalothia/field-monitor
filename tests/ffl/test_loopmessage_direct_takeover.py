@@ -178,7 +178,7 @@ def test_runbook_database_check_uses_worker_runtime_after_root_env_load():
         "runuser --user ffl-communications --preserve-environment"
     )
     runtime_check = re.search(
-        r"^\s+(\S+python) -c \"from ffl\.persistence\.database import database_target;",
+        r"^\s+(\S+python) -m ffl\.communications\.database_preflight$",
         command,
         re.MULTILINE,
     )

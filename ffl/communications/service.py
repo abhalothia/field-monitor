@@ -1,5 +1,4 @@
 import hashlib
-import hmac
 import json
 import re
 import sqlite3
@@ -8,6 +7,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ffl.communications import persistence
 from ffl.communications.provider_health import sender_fingerprint
+from ffl.communications.loopmessage_contract import identifiers_match
 from ffl.communications import private
 from ffl.communications.communication_interpreter import (
     InterpretationEvidence, InterpretationRequest, InterpretationResult,
@@ -208,16 +208,17 @@ def refresh_provider_health(conn: sqlite3.Connection, provider: CommunicationsPr
         )
         return False
     status = getattr(details, "status", "unknown")
-    channel = getattr(details, "channel", None)
     returned_sender_id = getattr(details, "sender_id", None)
-    sender_matches = isinstance(returned_sender_id, str) and hmac.compare_digest(returned_sender_id, sender_id)
-    sender_active = sender_matches and status == "active" and channel == "whatsapp"
-    whatsapp_state = "active" if sender_active else "outage" if status == "inactive" else "unknown"
+    sender_matches = identifiers_match(returned_sender_id, sender_id)
+    sender_active = sender_matches and status == "active"
+    whatsapp_state = getattr(details, "whatsapp_state", "unknown") if sender_matches else "unknown"
+    if whatsapp_state not in {"active", "degradation", "outage", "unknown"}:
+        whatsapp_state = "unknown"
     persistence.record_provider_health(
         conn, provider.name, sender_found=True, sender_active=sender_active,
         whatsapp_state=whatsapp_state, sender_fingerprint=binding,
     )
-    return sender_active
+    return sender_active and whatsapp_state == "active"
 
 
 def process_pending_communications(
@@ -688,6 +689,18 @@ def reconcile_outbound_messages(conn: sqlite3.Connection, provider: Communicatio
         if status is None:
             persistence.create_reconciliation(conn, prompt["id"], "lookup_unavailable", prompt["provider_message_id"])
             continue
+        try:
+            returned_message_id = status.provider_message_id
+        except Exception:
+            returned_message_id = None
+        if (
+            not isinstance(returned_message_id, str)
+            or not identifiers_match(returned_message_id, prompt["provider_message_id"])
+        ):
+            persistence.create_reconciliation(
+                conn, prompt["id"], "lookup_unavailable", prompt["provider_message_id"],
+            )
+            continue
         persistence.create_reconciliation(
             conn, prompt["id"], "reconciled", status.provider_message_id, status.status, status.error_code,
         )
@@ -872,20 +885,21 @@ def accept_candidate(
     signal_values: Optional[Dict[str, Any]] = None, evidence_artifact_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     candidate = persistence.get_candidate(conn, candidate_id)
-    if candidate is None or candidate["status"] != "review":
+    if candidate is None:
         raise ValueError("reviewable communication candidate not found")
-    if not candidate["allocation_id"] or not candidate["endpoint_id"]:
-        raise ValueError("candidate identity or farm context is ambiguous")
-    endpoint = conn.execute("SELECT * FROM communication_endpoints WHERE id = ?", (candidate["endpoint_id"],)).fetchone()
-    event = conn.execute("SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],)).fetchone()
-    if endpoint is None or event is None:
-        raise ValueError("candidate linkage is incomplete")
-    draft = _candidate_draft(candidate)
-    observed_at = draft.get("observed_at") or event["received_at"]
-    if draft.get("attachment_ids"):
-        if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(conn, candidate["event_id"], evidence_artifact_id):
-            raise ValueError("communication attachment requires retained evidence linked to this communication")
     if candidate["kind"] == "exception":
+        if candidate["status"] != "review":
+            raise ValueError("reviewable communication candidate not found")
+        if not candidate["allocation_id"] or not candidate["endpoint_id"]:
+            raise ValueError("candidate identity or farm context is ambiguous")
+        event = conn.execute("SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],)).fetchone()
+        if event is None:
+            raise ValueError("candidate linkage is incomplete")
+        draft = _candidate_draft(candidate)
+        observed_at = draft.get("observed_at") or event["received_at"]
+        if draft.get("attachment_ids"):
+            if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(conn, candidate["event_id"], evidence_artifact_id):
+                raise ValueError("communication attachment requires retained evidence linked to this communication")
         if not exception_owner_id or not exception_fallback_owner_id:
             raise ValueError("exception acceptance requires owner and fallback owner")
         record = operations.report_exception(
@@ -893,15 +907,84 @@ def accept_candidate(
             exception_owner_id, exception_fallback_owner_id, observed_at, "communication-candidate:" + candidate["id"],
         )
         return persistence.review_candidate(conn, candidate_id, "accepted", reviewer_id, "exception_record", record.id)
+    if candidate["status"] == "accepted":
+        if candidate["accepted_record_type"] == "field_signal" and candidate["accepted_record_id"]:
+            linked = conn.execute("SELECT 1 FROM field_signals WHERE id = ?", (candidate["accepted_record_id"],)).fetchone()
+            if linked is not None:
+                return candidate
+        raise ValueError("accepted communication candidate link is unavailable")
+    if candidate["status"] != "review":
+        raise ValueError("reviewable communication candidate not found")
     if not signal_template_id or signal_template_version is None:
         raise ValueError("signal acceptance requires template id and version")
     if signal_values is None:
         raise ValueError("signal acceptance requires reviewed signal values")
-    record = season.record_field_signal(
-        conn, candidate["allocation_id"], signal_template_id, signal_template_version, observed_at,
-        endpoint["person_id"], signal_values, evidence_artifact_id=evidence_artifact_id, status="submitted",
-    )
-    return persistence.review_candidate(conn, candidate_id, "accepted", reviewer_id, "field_signal", record.id)
+
+    # The same conditional no-op update is both a PostgreSQL row claim and,
+    # after BEGIN IMMEDIATE, a SQLite single-writer claim.  No durable field
+    # signal exists until the candidate link and record commit together.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        claimed_row = conn.execute(
+            """UPDATE communication_candidates SET status = 'review'
+               WHERE id = ? AND status = 'review'
+               RETURNING *""",
+            (candidate_id,),
+        ).fetchone()
+        if claimed_row is None:
+            replay = persistence.get_candidate(conn, candidate_id)
+            if (
+                replay is not None
+                and replay["status"] == "accepted"
+                and replay["accepted_record_type"] == "field_signal"
+                and replay["accepted_record_id"]
+                and conn.execute("SELECT 1 FROM field_signals WHERE id = ?", (replay["accepted_record_id"],)).fetchone() is not None
+            ):
+                conn.commit()
+                return replay
+            raise ValueError("reviewable communication candidate not found")
+        candidate = dict(claimed_row)
+        if not candidate["allocation_id"] or not candidate["endpoint_id"]:
+            raise ValueError("candidate identity or farm context is ambiguous")
+        endpoint = conn.execute(
+            "SELECT * FROM communication_endpoints WHERE id = ?", (candidate["endpoint_id"],),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],),
+        ).fetchone()
+        if endpoint is None or event is None:
+            raise ValueError("candidate linkage is incomplete")
+        if conn.execute("SELECT 1 FROM people WHERE id = ?", (reviewer_id,)).fetchone() is None:
+            raise ValueError("invalid communication candidate review")
+        draft = _candidate_draft(candidate)
+        observed_at = draft.get("observed_at") or event["received_at"]
+        if draft.get("attachment_ids"):
+            if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(
+                conn, candidate["event_id"], evidence_artifact_id,
+            ):
+                raise ValueError("communication attachment requires retained evidence linked to this communication")
+        record = season.record_field_signal(
+            conn, candidate["allocation_id"], signal_template_id, signal_template_version, observed_at,
+            endpoint["person_id"], signal_values, evidence_artifact_id=evidence_artifact_id,
+            status="submitted", commit=False,
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        accepted_row = conn.execute(
+            """UPDATE communication_candidates
+               SET status = 'accepted', accepted_record_type = 'field_signal',
+                   accepted_record_id = ?, reviewed_by_person_id = ?, reviewed_at = ?
+               WHERE id = ? AND status = 'review'
+               RETURNING *""",
+            (record.id, reviewer_id, now, candidate_id),
+        ).fetchone()
+        if accepted_row is None:
+            raise RuntimeError("communication candidate publication claim was lost")
+        accepted = dict(accepted_row)
+        conn.commit()
+        return accepted
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def reject_candidate(conn: sqlite3.Connection, candidate_id: str, reviewer_id: str) -> Dict[str, Any]:

@@ -25,6 +25,7 @@ from ffl.communications.interactions import (
 )
 from ffl.communications.policy import may_dispatch
 from ffl.communications.provider_health import sender_fingerprint
+from ffl.communications.loopmessage_contract import identifiers_match
 from ffl.communications.ports import (
     CommunicationsProvider,
     ProviderAmbiguousError,
@@ -105,6 +106,15 @@ def reconcile_outbox_messages(conn, provider: CommunicationsProvider) -> int:
         except Exception:
             continue
         if status is None:
+            continue
+        try:
+            returned_message_id = status.provider_message_id
+        except Exception:
+            continue
+        if (
+            not isinstance(returned_message_id, str)
+            or not identifiers_match(returned_message_id, message_id)
+        ):
             continue
         desired = {"processing": "accepted", "failed": "failed", "delivered": "delivered", "unknown": "unknown"}.get(status.status)
         if desired is None:

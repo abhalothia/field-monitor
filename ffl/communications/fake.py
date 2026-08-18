@@ -102,7 +102,7 @@ class FakeLoopMessageProvider(LoopMessageProvider):
         self._require_transport()
         if sender_id != self.sender_id:
             raise ValueError("sender does not match configured sender")
-        return SenderDetails(self.sender_id or "", "active")
+        return SenderDetails(self.sender_id or "", "active", "active")
 
     def send_template(
         self, contact: str, sender: str, template_id: str, locale: str,

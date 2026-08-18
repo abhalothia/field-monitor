@@ -7,7 +7,7 @@ tested without leaking API details into workflow, identity, or farm logic.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 import math
 from urllib.parse import quote, urlparse
 
@@ -27,6 +27,7 @@ from ffl.communications.loopmessage_contract import (
     SendMessageRequest,
     SenderDetails,
     VoiceMessageRequest,
+    identifiers_match,
     require_e164,
     require_identifier,
 )
@@ -34,6 +35,7 @@ from ffl.communications.loopmessage_contract import (
 
 DEFAULT_API_BASE_URL = "https://a.loopmessage.com"
 DEFAULT_TIMEOUT_SECONDS = 15.0
+OPT_IN_BODY = "Continue with Fortune [opt-in-code]"
 
 HttpRequest = Callable[..., httpx.Response]
 
@@ -119,15 +121,13 @@ class LoopMessageApiClient:
         if not isinstance(parameter, str) or not parameter or len(parameter) > 1000:
             raise ValueError("LoopMessage opt-in parameter is required")
         response = self._read_call(
-            "POST", "/api/v1/opt-in/generate-url/", json={"parameter": parameter},
+            "POST", "/api/v1/opt-in/generate-url/",
+            json={"body": OPT_IN_BODY, "ffl_correlation": parameter},
         )
         body = _required_json(response)
-        url = body.get("url") or body.get("opt_in_url")
-        if not isinstance(url, str):
-            raise ProviderUnavailableError("LoopMessage opt-in URL was unavailable")
         try:
-            return OptInUrl(url=url, parameter=parameter)
-        except ValueError as error:
+            return OptInUrl(opt_in_id=body.get("id"), url=body.get("url"))
+        except (TypeError, ValueError) as error:
             raise ProviderUnavailableError("LoopMessage opt-in URL was unavailable") from error
 
     def get_audience_status(self, contact: str) -> AudienceStatus:
@@ -152,13 +152,27 @@ class LoopMessageApiClient:
             "GET", "/api/v1/sender/{0}/".format(quote(sender_id, safe="")),
         )
         if response.status_code == 404:
-            return SenderDetails(sender_id=sender_id, status="unknown")
+            raise ProviderUnavailableError("LoopMessage sender details were unavailable")
         body = _required_json(response)
+        try:
+            returned_id = require_identifier(body.get("id"), "sender_id")
+        except ValueError as error:
+            raise ProviderUnavailableError("LoopMessage sender details were unavailable") from error
+        if not identifiers_match(returned_id, sender_id):
+            raise ProviderUnavailableError("LoopMessage sender details were unavailable")
         value = body.get("status")
         normalized = value.lower() if isinstance(value, str) else "unknown"
         if normalized not in {"active", "inactive"}:
             normalized = "unknown"
-        return SenderDetails(sender_id=sender_id, status=normalized)
+        system = body.get("system")
+        if not isinstance(system, Mapping):
+            raise ProviderUnavailableError("LoopMessage sender details were unavailable")
+        whatsapp_state = system.get("whatsapp")
+        if whatsapp_state not in {"active", "degradation", "outage"}:
+            raise ProviderUnavailableError("LoopMessage sender details were unavailable")
+        return SenderDetails(
+            sender_id=returned_id, status=normalized, whatsapp_state=whatsapp_state,
+        )
 
     def get_message_status(self, provider_message_id: str) -> Optional[MessageStatus]:
         if not isinstance(provider_message_id, str) or not provider_message_id:
@@ -185,6 +199,8 @@ class LoopMessageApiClient:
                 returned_id = require_identifier(returned_id, "message_id")
             except ValueError as error:
                 raise ProviderUnavailableError("LoopMessage status was unavailable") from error
+            if not identifiers_match(returned_id, requested_id):
+                raise ProviderUnavailableError("LoopMessage status was unavailable")
         return MessageStatus(
             returned_id,
             value.lower(),

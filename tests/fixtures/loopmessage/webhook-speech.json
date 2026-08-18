@@ -1,0 +1,42 @@
+{
+  "event": "message_inbound",
+  "webhook_id": "webhook-1",
+  "message_id": "message-1",
+  "contact": "+12025550123",
+  "message_type": "audio",
+  "language": {
+    "code": "en",
+    "name": "English"
+  },
+  "speech": {
+    "text": "bounded transcript",
+    "language": {
+      "code": "en",
+      "name": "English"
+    },
+    "metadata": {
+      "speaking_rate": 121.5,
+      "average_pause_duration": 0.25,
+      "speech_start_timestamp": 0.0,
+      "speech_duration": 3.5,
+      "jitter": 0.01,
+      "shimmer": 0.02,
+      "pitch": 0.5,
+      "voicing": 0.9
+    }
+  },
+  "parameters": {
+    "campaign": {
+      "labels": [
+        "review-only"
+      ]
+    }
+  },
+  "future_provider_field": {
+    "nested": [
+      {
+        "kept": true
+      }
+    ]
+  }
+}

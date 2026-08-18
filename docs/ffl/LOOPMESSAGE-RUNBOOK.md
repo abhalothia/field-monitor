@@ -24,7 +24,7 @@ Create `/etc/ffl/communications-worker.env` as `root:root` with `0600` mode:
 
 ```ini
 # Private secret-store PostgreSQL DSN; never use a browser, Vercel, or local SQLite path.
-FFL_DATABASE_URL=<least-privilege-private-PostgreSQL-DSN>
+FFL_DATABASE_URL=<unprivileged-private-PostgreSQL-login-DSN>
 FFL_POSTGRES_SCHEMA=agro
 FFL_EVIDENCE_DIR=/srv/ffl/evidence
 FFL_COMMUNICATION_RECEIPT_KEY=<private receipt key>
@@ -52,9 +52,12 @@ No real values belong in Git, test data, seed data, Vercel configuration, logs,
 or this runbook. Alert payloads contain counts only—never contacts, field text,
 attachment URLs, ciphertext, or provider payloads.
 
-Before enabling the unit, prove the same target resolution used by the worker
-selects the private PostgreSQL lane without printing a DSN, host, or schema
-value:
+The DSN login must be an unprivileged, inheriting member of the checked
+`agro_communications_worker` NOLOGIN group role. It must not own the schema,
+tables, sequences, functions, or migration ledger and must not inherit any
+other application role.
+
+Before enabling the unit, run the content-free database preflight:
 
 ```bash
 sudo sh -ceu '
@@ -62,16 +65,20 @@ sudo sh -ceu '
   . /etc/ffl/communications-worker.env
   set +a
   exec runuser --user ffl-communications --preserve-environment -- \
-    /srv/ffl/app/.venv/bin/python -c "from ffl.persistence.database import database_target; assert database_target().dialect == \"postgres\"; print(\"communications worker database target: postgres\")"
+    /srv/ffl/app/.venv/bin/python -m ffl.communications.database_preflight
 '
 ```
 
 Do not add `set -x`, `env`, or a file dump: this explicitly loads the systemd
 `EnvironmentFile` as root (required for the root-owned `0600` file), then
 drops to `ffl-communications` while preserving that loaded environment and
-emits only the dialect. It checks configuration shape only. It does not open a
-provider connection, start the worker, send a message, or prove that migrations
-have been applied.
+opens the database as that unprivileged service identity. It verifies the
+private schema, exact `0044` migration head, group-role attributes and
+membership, exact table privileges, required `SELECT`/`INSERT`/`UPDATE`
+capabilities, and the absence of ownership, DDL, destructive table, sequence,
+or function privileges. It prints no DSN, schema, catalog data, or application data.
+It does not open a provider connection, start the worker, or send a
+message.
 
 ## WhatsApp capability gate
 
@@ -177,9 +184,12 @@ manual database change.
 
 ## Deployment and activation ladder
 
-1. Apply the reviewed private migrations through
-   `0042_agro_communication_sender_bound_provider_health.sql` to the private
-   Fortune `agro` schema. Confirm no browser/Data API role receives access.
+1. Provision the reviewed unprivileged login and the
+   `agro_communications_worker` NOLOGIN group role without granting either
+   ownership. Apply the reviewed private migrations through
+   `0044_agro_communications_worker_role.sql` to the private Fortune schema,
+   grant the login membership in that one group role, and run the preflight
+   above. Confirm no browser/Data API role receives access.
 2. Install the ingress, worker, and timer as the dedicated unprivileged user;
    prove localhost ingress, narrow TLS route, worker scheduling, receipt
    storage, context-token key, evidence storage, and health refresh without

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from datetime import datetime, timezone
 
 import pytest
@@ -129,6 +130,55 @@ def test_readiness_returns_only_content_free_provider_evidence(ffl_db):
         assert protected not in rendered
 
 
+@pytest.mark.parametrize(
+    ("status", "whatsapp_state", "expected_healthy"),
+    [
+        ("active", "active", True),
+        ("active", "degradation", False),
+        ("active", "outage", False),
+        ("inactive", "active", False),
+        ("unknown", "active", False),
+    ],
+)
+def test_health_refresh_requires_both_exact_active_sender_and_active_whatsapp_state(
+    ffl_db, monkeypatch, status, whatsapp_state, expected_healthy,
+):
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "h" * 32)
+    create_schema(ffl_db)
+    persistence.create_communications_schema(ffl_db)
+    provider = FakeLoopMessageProvider()
+    provider.get_sender_details = lambda sender_id: __import__(
+        "ffl.communications.loopmessage_contract", fromlist=["SenderDetails"]
+    ).SenderDetails(sender_id, status, whatsapp_state)
+
+    assert refresh_provider_health(ffl_db, provider) is expected_healthy
+    snapshot = persistence.provider_health(ffl_db, provider.name)
+    assert snapshot is not None
+    assert snapshot["sender_found"] is True
+    assert snapshot["sender_active"] is (status == "active")
+    assert snapshot["whatsapp_state"] == whatsapp_state
+
+
+def test_health_refresh_rejects_an_exact_sender_id_mismatch_without_leaking_it(ffl_db, monkeypatch):
+    from ffl.communications.loopmessage_contract import SenderDetails
+
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "h" * 32)
+    create_schema(ffl_db)
+    persistence.create_communications_schema(ffl_db)
+    provider = FakeLoopMessageProvider()
+    provider.get_sender_details = lambda _sender_id: SenderDetails(
+        "different-sender", "active", "active",
+    )
+
+    assert refresh_provider_health(ffl_db, provider) is False
+    snapshot = persistence.provider_health(ffl_db, provider.name)
+    assert snapshot is not None
+    assert snapshot["sender_found"] is True
+    assert snapshot["sender_active"] is False
+    assert snapshot["whatsapp_state"] == "unknown"
+    assert "different-sender" not in json.dumps(snapshot)
+
+
 def test_readiness_requires_current_health_bound_to_the_configured_sender(monkeypatch):
     monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "r" * 32)
     provider = _provider(
@@ -208,3 +258,48 @@ def test_sender_health_binding_migration_and_sqlite_mirror_are_private(ffl_db):
     assert "sender_fingerprint" in columns
     assert "ADD COLUMN IF NOT EXISTS sender_fingerprint TEXT" in migration
     assert "REVOKE ALL ON TABLE agro_communication_provider_health FROM PUBLIC" in migration
+
+
+@pytest.mark.parametrize("fingerprint", ["a" * 63, "A" * 64, "g" * 64, "a" * 65])
+def test_fresh_sqlite_health_schema_rejects_non_lowercase_hex_fingerprints(ffl_db, fingerprint):
+    create_schema(ffl_db)
+    persistence.create_communications_schema(ffl_db)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        ffl_db.execute(
+            """INSERT INTO communication_provider_health
+               (provider, sender_found, sender_active, whatsapp_state, sender_fingerprint, checked_at)
+               VALUES ('loopmessage', 1, 1, 'active', ?, '2026-08-18T00:00:00+00:00')""",
+            (fingerprint,),
+        )
+
+
+def test_upgraded_sqlite_health_schema_quarantines_invalid_legacy_fingerprint_and_enforces_parity(ffl_db):
+    create_schema(ffl_db)
+    ffl_db.executescript(
+        """
+        CREATE TABLE communication_provider_health (
+            provider TEXT PRIMARY KEY,
+            sender_found INTEGER NOT NULL,
+            sender_active INTEGER NOT NULL,
+            whatsapp_state TEXT NOT NULL,
+            sender_fingerprint TEXT,
+            checked_at TEXT NOT NULL
+        );
+        INSERT INTO communication_provider_health VALUES
+            ('loopmessage', 1, 1, 'active', 'INVALID-LEGACY-FINGERPRINT', '2026-08-18T00:00:00+00:00');
+        """,
+    )
+    ffl_db.commit()
+
+    persistence.create_communications_schema(ffl_db)
+
+    stored = ffl_db.execute(
+        "SELECT sender_fingerprint FROM communication_provider_health WHERE provider = 'loopmessage'",
+    ).fetchone()
+    assert stored["sender_fingerprint"] is None
+    with pytest.raises(sqlite3.IntegrityError):
+        ffl_db.execute(
+            "UPDATE communication_provider_health SET sender_fingerprint = ? WHERE provider = 'loopmessage'",
+            ("A" * 64,),
+        )

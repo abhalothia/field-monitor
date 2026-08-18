@@ -614,6 +614,31 @@ def test_provider_returned_unknown_with_message_id_is_reconcilable(dispatch_cont
     assert len(provider.sent) == 1
 
 
+def test_outbox_reconciliation_rejects_a_status_for_a_different_message(dispatch_context):
+    class MismatchedStatusProvider(FakeLoopMessageProvider):
+        def send_message(self, *args, **kwargs):
+            accepted = super().send_message(*args, **kwargs)
+            return SendResult(accepted.provider_message_id, "unknown")
+
+        def get_message_status(self, _provider_message_id):
+            return MessageStatus("different-message", "delivered")
+
+    provider = MismatchedStatusProvider()
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        datetime(2026, 8, 10, 4, 0, tzinfo=timezone.utc),
+        context_token=dispatch_context.run.context_token,
+    )
+
+    assert result.status == "unknown"
+    assert reconcile_outbox_messages(dispatch_context.conn, provider) == 0
+    outbox = dispatch_context.conn.execute(
+        "SELECT status, provider_message_id FROM communication_outbox",
+    ).fetchone()
+    assert outbox["status"] == "unknown"
+    assert outbox["provider_message_id"] == result.provider_message_id
+
+
 @pytest.mark.parametrize(
     "malformed",
     (

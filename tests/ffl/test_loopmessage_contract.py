@@ -1,4 +1,8 @@
+import json
+from pathlib import Path
+
 from ffl.communications.loopmessage_contract import (
+    OptInUrl,
     PresenceRequest,
     ReactionRequest,
     SendMessageRequest,
@@ -7,6 +11,20 @@ from ffl.communications.loopmessage_contract import (
     WebhookEnvelope,
 )
 import pytest
+
+
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "loopmessage"
+
+
+def _fixture(name):
+    return json.loads((_FIXTURES / (name + ".json")).read_text(encoding="utf-8"))
+
+
+def test_official_fixture_manifest_is_current_primary_documentation_only():
+    manifest = _fixture("source-manifest")
+    assert manifest["captured_on"] == "2026-08-18"
+    assert manifest["sources"]
+    assert all(source.startswith("https://loopmessage.com/apidocs/") for source in manifest["sources"])
 
 
 def test_send_request_forces_whatsapp_and_bounds_media():
@@ -28,6 +46,41 @@ def test_voice_and_presence_use_documented_wire_field_names():
     assert PresenceRequest(message_id="message-1", typing_seconds=5).to_payload()["typing"] == 5
 
 
+def test_message_and_voice_media_urls_follow_the_documented_256_character_boundary_and_allow_queries():
+    base = "https://media.example/asset?token="
+    exact = base + "x" * (256 - len(base))
+
+    assert SendMessageRequest(
+        "+15550000001", "sender", attachments=(exact,),
+    ).to_payload()["attachments"] == [exact]
+    assert VoiceMessageRequest(
+        "+15550000001", "sender", exact,
+    ).to_payload()["media_url"] == exact
+
+    with pytest.raises(ValueError, match="URL"):
+        SendMessageRequest(
+            "+15550000001", "sender", attachments=(exact + "x",),
+        ).to_payload()
+    with pytest.raises(ValueError, match="URL"):
+        VoiceMessageRequest("+15550000001", "sender", exact + "x").to_payload()
+
+
+@pytest.mark.parametrize(
+    "reaction",
+    _fixture("reactions")["outbound"],
+)
+def test_outbound_reaction_vocabulary_matches_the_current_official_send_contract(reaction):
+    assert ReactionRequest(
+        "+15550000001", "sender", "message", reaction,
+    ).to_payload()["reaction"] == reaction
+
+
+@pytest.mark.parametrize("reaction", ["wow", "sad", "angry", "unknown", "-unknown"])
+def test_outbound_reaction_rejects_undocumented_values(reaction):
+    with pytest.raises(ValueError, match="documented"):
+        ReactionRequest("+15550000001", "sender", "message", reaction).to_payload()
+
+
 def test_webhook_envelope_types_group_without_authorizing_it():
     envelope = WebhookEnvelope.from_payload({
         "event": "message_inbound", "webhook_id": "webhook-1",
@@ -38,6 +91,62 @@ def test_webhook_envelope_types_group_without_authorizing_it():
     })
     assert envelope.group_present is True
     assert envelope.extra_fields == {"future_provider_field": {"kept": True}}
+
+
+def test_official_nested_language_and_speech_shape_is_typed_and_deeply_frozen():
+    payload = _fixture("webhook-speech")
+
+    envelope = WebhookEnvelope.from_payload(payload)
+    payload["language"]["code"] = "fr"
+    payload["speech"]["language"]["code"] = "fr"
+    payload["speech"]["metadata"]["speaking_rate"] = 1.0
+    payload["parameters"]["campaign"]["labels"].append("mutated")
+    payload["future_provider_field"]["nested"][0]["kept"] = False
+
+    assert envelope.language["code"] == "en"
+    assert envelope.speech["language"]["code"] == "en"
+    assert envelope.speech["metadata"]["speaking_rate"] == 121.5
+    assert envelope.parameters["campaign"]["labels"] == ("review-only",)
+    assert envelope.extra_fields["future_provider_field"]["nested"][0]["kept"] is True
+    with pytest.raises(TypeError):
+        envelope.speech["metadata"]["pitch"] = 2.0
+
+
+@pytest.mark.parametrize("reaction", _fixture("reactions")["inbound"])
+def test_inbound_reaction_vocabulary_matches_the_current_official_webhook_contract(reaction):
+    envelope = WebhookEnvelope.from_payload({
+        "event": "message_reaction", "webhook_id": "webhook-1",
+        "message_id": "message-1", "contact": "+15550000001",
+        "message_type": "reaction", "reaction": reaction,
+    })
+    assert envelope.reaction == reaction
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"language": "en"},
+        {"speech": {"text": "ok", "language": "en"}},
+        {"speech": {"text": "ok", "language": {"code": "en", "name": "English"}, "metadata": {"pitch": "high"}}},
+        {"speech": {"text": "ok", "language": {"code": "en", "name": "English"}, "metadata": {"pitch": float("nan")}}},
+    ],
+)
+def test_webhook_rejects_malformed_documented_language_and_speech_shapes(updates):
+    payload = {
+        "event": "message_inbound", "webhook_id": "webhook",
+        "message_id": "message", "contact": "+15550000001",
+        **updates,
+    }
+    with pytest.raises(ValueError):
+        WebhookEnvelope.from_payload(payload)
+
+
+def test_opt_in_smart_url_accepts_the_documented_query_bearing_https_response():
+    result = OptInUrl(
+        opt_in_id="opt-in-1",
+        url="https://opt-in.imsg.link/opt-in/example/?id=opt-in-1&body=code",
+    )
+    assert result.opt_in_id == "opt-in-1"
 
 
 @pytest.mark.parametrize("req", [
@@ -71,19 +180,19 @@ def test_webhook_rejects_malformed_identifier_contact_attachment_and_event(paylo
 def test_speech_metadata_is_flat_bounded_and_typed():
     base = {"event": "message_inbound", "webhook_id": "webhook", "message_id": "message", "contact": "+15550000001"}
     with pytest.raises(ValueError):
-        WebhookEnvelope.from_payload({**base, "speech": {"text": "ok", "nested": {"unsafe": True}}})
+        WebhookEnvelope.from_payload({**base, "speech": {"text": "ok", "language": {"code": "en", "name": "English"}, "metadata": {"nested": {"unsafe": True}}}})
     with pytest.raises(ValueError):
-        WebhookEnvelope.from_payload({**base, "speech": {"text": "x" * 10_001}})
+        WebhookEnvelope.from_payload({**base, "speech": {"text": "x" * 10_001, "language": {"code": "en", "name": "English"}}})
     with pytest.raises(ValueError):
-        WebhookEnvelope.from_payload({**base, "speech": {"score": 1_000_001}})
+        WebhookEnvelope.from_payload({**base, "speech": {"text": "ok", "language": {"code": "en", "name": "English"}, "metadata": {"pitch": 1_000_001.0}}})
 
 
 @pytest.mark.parametrize("details", [
-    {"sender_id": "", "status": "active"},
-    {"sender_id": "sender", "status": "active", "channel": "sms"},
-    {"sender_id": 1, "status": "active"},
-    {"sender_id": "sender", "status": 1},
-    {"sender_id": "sender", "status": "healthy"},
+    {"sender_id": "", "status": "active", "whatsapp_state": "active"},
+    {"sender_id": 1, "status": "active", "whatsapp_state": "active"},
+    {"sender_id": "sender", "status": 1, "whatsapp_state": "active"},
+    {"sender_id": "sender", "status": "healthy", "whatsapp_state": "active"},
+    {"sender_id": "sender", "status": "active", "whatsapp_state": "healthy"},
 ])
 def test_sender_details_are_bounded_whatsapp_only(details):
     with pytest.raises(ValueError):

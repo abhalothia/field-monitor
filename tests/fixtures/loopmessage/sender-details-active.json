@@ -1,0 +1,8 @@
+{
+  "id": "sender-1",
+  "status": "active",
+  "system": {
+    "imessage": "active",
+    "whatsapp": "active"
+  }
+}

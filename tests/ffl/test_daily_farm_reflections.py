@@ -52,7 +52,7 @@ class _JourneyLoopMessageClient:
         return SendResult("journey-confirmation-message", "accepted")
 
     def get_sender_details(self, sender_id):
-        return SenderDetails(sender_id, "active")
+        return SenderDetails(sender_id, "active", "active")
 
     def get_message_status(self, provider_message_id):
         del provider_message_id

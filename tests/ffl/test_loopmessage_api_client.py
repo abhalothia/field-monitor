@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -11,6 +14,13 @@ from ffl.communications.loopmessage_contract import (
     SenderDetails,
     VoiceMessageRequest,
 )
+
+
+_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "loopmessage"
+
+
+def _fixture(name):
+    return json.loads((_FIXTURES / (name + ".json")).read_text(encoding="utf-8"))
 
 
 def _response(status: int, body=None) -> httpx.Response:
@@ -135,21 +145,57 @@ def test_client_converts_malformed_success_json_to_ambiguous():
         client.send_message(SendMessageRequest("+15550000001", "sender", text="hello"))
 
 
-def test_client_normalizes_audience_and_sender_enums_and_handles_missing_records():
+def test_client_normalizes_audience_enum_and_handles_missing_status_records():
     responses = iter([
         _response(200, {"status": "subscribed"}),
-        _response(200, {"status": "provider-new-state"}),
         _response(404, {}),
     ])
     client = LoopMessageApiClient("organization-key", request=lambda *args, **kwargs: next(responses))
     assert client.get_audience_status("+15550000001") == AudienceStatus("+15550000001", "active")
-    assert client.get_sender_details("sender-1") == SenderDetails("sender-1", "unknown")
     assert client.get_message_status("missing") is None
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "expected"),
+    [
+        ("sender-details-active", SenderDetails("sender-1", "active", "active")),
+        ("sender-details-degradation", SenderDetails("sender-1", "active", "degradation")),
+        ("sender-details-outage", SenderDetails("sender-1", "active", "outage")),
+    ],
+)
+def test_client_parses_the_current_official_nested_sender_whatsapp_state(fixture_name, expected):
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(200, _fixture(fixture_name)),
+    )
+    assert client.get_sender_details("sender-1") == expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"id": "different-sender", "status": "active", "system": {"whatsapp": "active"}},
+        {"id": "différent-sender", "status": "active", "system": {"whatsapp": "active"}},
+        {"status": "active", "system": {"whatsapp": "active"}},
+        {"id": "sender-1", "status": "active"},
+        {"id": "sender-1", "status": "active", "system": []},
+        {"id": "sender-1", "status": "active", "system": {"whatsapp": "new-state"}},
+    ],
+)
+def test_client_fails_closed_for_mismatched_or_malformed_sender_details(body):
+    client = LoopMessageApiClient(
+        "organization-key", request=lambda *args, **kwargs: _response(200, body),
+    )
+    with pytest.raises(ProviderUnavailableError, match="unavailable"):
+        client.get_sender_details("sender-1")
 
 
 def test_client_uses_explicit_audience_and_sender_get_paths():
     seen = []
-    responses = iter([_response(200, {"status": "active"}), _response(200, {"status": "inactive"})])
+    responses = iter([
+        _response(200, {"status": "active"}),
+        _response(200, {"id": "sender-1", "status": "inactive", "system": {"whatsapp": "outage"}}),
+    ])
     client = LoopMessageApiClient("organization-key", request=lambda method, url, **kwargs: seen.append((method, url)) or next(responses))
     client.get_audience_status("+15550000001")
     client.get_sender_details("sender-1")
@@ -161,14 +207,31 @@ def test_client_generates_opt_in_url_with_exact_post_wire_contract():
 
     def request(method, url, **kwargs):
         observed.update(method=method, url=url, kwargs=kwargs)
-        return _response(200, {"url": "https://optin.example/form"})
+        return _response(200, _fixture("opt-in-response"))
 
     result = LoopMessageApiClient("organization-key", request=request).generate_opt_in_url("opaque-parameter")
 
-    assert result.url == "https://optin.example/form"
+    assert result.opt_in_id == "opt-in-1"
+    assert result.url == "https://opt-in.imsg.link/opt-in/example/?id=opt-in-1&body=code"
     assert (observed["method"], observed["url"]) == ("POST", "https://a.loopmessage.com/api/v1/opt-in/generate-url/")
-    assert observed["kwargs"]["json"] == {"parameter": "opaque-parameter"}
+    assert observed["kwargs"]["json"] == _fixture("opt-in-request")
     assert "params" not in observed["kwargs"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"url": "https://opt-in.imsg.link/opt-in/example/?id=missing"},
+        {"id": "opt-in-1", "url": "http://opt-in.example.invalid/?id=opt-in-1"},
+        {"id": "opt-in-1", "url": "https://opt-in.example.invalid/" + "x" * 2050},
+    ],
+)
+def test_client_rejects_malformed_opt_in_responses(body):
+    client = LoopMessageApiClient(
+        "organization-key", request=lambda *args, **kwargs: _response(200, body),
+    )
+    with pytest.raises(ProviderUnavailableError, match="unavailable"):
+        client.generate_opt_in_url("opaque-parameter")
 
 
 @pytest.mark.parametrize(
@@ -195,9 +258,7 @@ def test_client_reads_documented_status_without_exposing_provider_prose():
     def request(method, url, **kwargs):
         observed.update({"method": method, "url": url})
         return _response(200, {
-            "message_id": "provider-message-1",
-            "status": "delivered",
-            "error_code": None,
+            **_fixture("status-delivered"),
             "message": "provider prose must not escape",
         })
 
@@ -239,10 +300,10 @@ def test_client_bounds_and_encodes_status_id_and_validates_provider_id():
 
     def request(method, url, **kwargs):
         observed.update(method=method, url=url)
-        return _response(200, {"status": "delivered", "message_id": "provider-status-1"})
+        return _response(200, {"status": "delivered", "message_id": "id/with?delimiters"})
 
     status = LoopMessageApiClient("organization-key", request=request).get_message_status("id/with?delimiters")
-    assert status.provider_message_id == "provider-status-1"
+    assert status.provider_message_id == "id/with?delimiters"
     assert observed["url"].endswith("/v1/message/status/id%2Fwith%3Fdelimiters/")
 
     client = LoopMessageApiClient(
@@ -250,3 +311,36 @@ def test_client_bounds_and_encodes_status_id_and_validates_provider_id():
     )
     with pytest.raises(ProviderUnavailableError, match="unavailable"):
         client.get_message_status("message-1")
+
+
+def test_client_status_falls_back_only_when_the_documented_optional_id_is_absent():
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(200, _fixture("status-processing-without-optional-id")),
+    )
+    status = client.get_message_status("requested-message")
+    assert status is not None
+    assert status.provider_message_id == "requested-message"
+    assert status.status == "processing"
+
+
+def test_client_status_rejects_a_different_returned_message_id():
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(200, {
+            "status": "delivered", "message_id": "different-message",
+        }),
+    )
+    with pytest.raises(ProviderUnavailableError, match="unavailable"):
+        client.get_message_status("requested-message")
+
+
+def test_client_status_treats_a_non_ascii_returned_id_as_unavailable():
+    client = LoopMessageApiClient(
+        "organization-key",
+        request=lambda *args, **kwargs: _response(200, {
+            "status": "delivered", "message_id": "différent-message",
+        }),
+    )
+    with pytest.raises(ProviderUnavailableError, match="unavailable"):
+        client.get_message_status("requested-message")

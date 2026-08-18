@@ -253,7 +253,7 @@ def test_attachment_download_requires_transport_proof_before_http(monkeypatch):
 
 
 @pytest.mark.parametrize("event", ["message_delivered", "message_failed", "message_scheduled", "unknown"])
-@pytest.mark.parametrize("sender", [None, "wrong-sender", "fortune-sender"])
+@pytest.mark.parametrize("sender", [None, "wrong-sender", "différent-sender", "fortune-sender"])
 def test_every_admitted_webhook_event_requires_configured_sender(event, sender):
     payload = _payload(event=event, sender=sender)
     provider = proven_provider()

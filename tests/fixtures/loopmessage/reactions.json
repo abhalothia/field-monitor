@@ -1,0 +1,25 @@
+{
+  "outbound": [
+    "love",
+    "like",
+    "dislike",
+    "laugh",
+    "emphasize",
+    "question",
+    "-love",
+    "-like",
+    "-dislike",
+    "-laugh",
+    "-emphasize",
+    "-question"
+  ],
+  "inbound": [
+    "love",
+    "like",
+    "dislike",
+    "laugh",
+    "emphasize",
+    "question",
+    "unknown"
+  ]
+}

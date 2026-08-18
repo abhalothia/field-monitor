@@ -369,7 +369,14 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             ),
             sender_fingerprint TEXT,
             checked_at TEXT NOT NULL,
-            CHECK (sender_active = 0 OR sender_found = 1)
+            CHECK (sender_active = 0 OR sender_found = 1),
+            CONSTRAINT communication_provider_health_sender_fingerprint_check CHECK (
+                sender_fingerprint IS NULL OR (
+                    length(sender_fingerprint) = 64
+                    AND sender_fingerprint = lower(sender_fingerprint)
+                    AND sender_fingerprint NOT GLOB '*[^0-9a-f]*'
+                )
+            )
         );
         CREATE TABLE IF NOT EXISTS communication_attachments (
             id TEXT PRIMARY KEY,
@@ -493,6 +500,9 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             reviewed_at TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_candidates_accepted_record
+            ON communication_candidates(accepted_record_type, accepted_record_id)
+            WHERE accepted_record_type = 'field_signal' AND accepted_record_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS communication_farm_reflections (
             id TEXT PRIMARY KEY,
             workflow_run_id TEXT NOT NULL UNIQUE REFERENCES communication_workflow_runs(id),
@@ -746,6 +756,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     # stay readable for operator diagnosis, but all production send/readiness
     # gates fail closed until the worker refreshes the HMAC binding.
     _add_column(conn, "communication_provider_health", "sender_fingerprint TEXT")
+    _migrate_provider_health_fingerprint_constraint(conn)
     _migrate_inbound_outcome_declines(conn)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_prompts_logical_action ON communication_prompts(logical_action_key) WHERE logical_action_key IS NOT NULL")
     # Repair previews created before reflection review atomically closed its
@@ -780,6 +791,52 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
     conn.commit()
+
+
+def _migrate_provider_health_fingerprint_constraint(conn: sqlite3.Connection) -> None:
+    """Rebuild legacy SQLite health snapshots with PostgreSQL-equivalent checks."""
+    definition = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_provider_health'",
+    ).fetchone()
+    if definition is None or "communication_provider_health_sender_fingerprint_check" in definition["sql"]:
+        return
+    conn.execute("ALTER TABLE communication_provider_health RENAME TO communication_provider_health_legacy")
+    conn.execute(
+        """CREATE TABLE communication_provider_health (
+               provider TEXT PRIMARY KEY,
+               sender_found INTEGER NOT NULL CHECK (sender_found IN (0, 1)),
+               sender_active INTEGER NOT NULL CHECK (sender_active IN (0, 1)),
+               whatsapp_state TEXT NOT NULL CHECK (
+                   whatsapp_state IN ('active', 'degradation', 'outage', 'unknown')
+               ),
+               sender_fingerprint TEXT,
+               checked_at TEXT NOT NULL,
+               CHECK (sender_active = 0 OR sender_found = 1),
+               CONSTRAINT communication_provider_health_sender_fingerprint_check CHECK (
+                   sender_fingerprint IS NULL OR (
+                       length(sender_fingerprint) = 64
+                       AND sender_fingerprint = lower(sender_fingerprint)
+                       AND sender_fingerprint NOT GLOB '*[^0-9a-f]*'
+                   )
+               )
+           )""",
+    )
+    conn.execute(
+        """INSERT INTO communication_provider_health
+               (provider, sender_found, sender_active, whatsapp_state, sender_fingerprint, checked_at)
+           SELECT provider, sender_found, sender_active, whatsapp_state,
+                  CASE
+                      WHEN sender_fingerprint IS NULL THEN NULL
+                      WHEN length(sender_fingerprint) = 64
+                           AND sender_fingerprint = lower(sender_fingerprint)
+                           AND sender_fingerprint NOT GLOB '*[^0-9a-f]*'
+                      THEN sender_fingerprint
+                      ELSE NULL
+                  END,
+                  checked_at
+           FROM communication_provider_health_legacy""",
+    )
+    conn.execute("DROP TABLE communication_provider_health_legacy")
 
 
 def _migrate_inbound_outcome_declines(conn: sqlite3.Connection) -> None:
@@ -1687,19 +1744,27 @@ def record_event_with_receipt(
     now = datetime.now(timezone.utc).isoformat()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        try:
-            conn.execute(
-                "INSERT INTO communication_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)",
-                (identifier, provider, event_id, message_id or None, event_type, fingerprint, endpoint_id, encoded_envelope, received_at),
-            )
-            stored = dict(conn.execute("SELECT * FROM communication_events WHERE id = ?", (identifier,)).fetchone())
+        inserted = conn.execute(
+            """INSERT INTO communication_events
+               (id, provider, provider_event_id, provider_message_id, event_type,
+                contact_fingerprint, endpoint_id, envelope_json, status, received_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?)
+               ON CONFLICT(provider, provider_event_id) DO NOTHING
+               RETURNING *""",
+            (
+                identifier, provider, event_id, message_id or None, event_type,
+                fingerprint, endpoint_id, encoded_envelope, received_at,
+            ),
+        ).fetchone()
+        if inserted is not None:
+            stored = dict(inserted)
             created = True
-        except sqlite3.IntegrityError:
+        else:
             stored_row = conn.execute(
                 "SELECT * FROM communication_events WHERE provider = ? AND provider_event_id = ?", (provider, event_id)
             ).fetchone()
             if stored_row is None:
-                raise
+                raise RuntimeError("conflicted communication event was not found")
             stored = dict(stored_row)
             created = False
         conn.execute(

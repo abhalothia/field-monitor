@@ -14,7 +14,7 @@ from ffl.communications.loopmessage_client import LoopMessageApiClient
 from ffl.communications.loopmessage_contract import (
     AudienceStatus, PresenceRequest, ReactionRequest, SendMessageRequest,
     SenderDetails, VoiceMessageRequest, WebhookEnvelope, require_e164,
-    require_public_https_url,
+    identifiers_match, require_public_https_url,
 )
 from ffl.communications.ports import (
     AttachmentContent, MessageStatus, NormalizedInboundEvent, SendResult,
@@ -229,7 +229,7 @@ class LoopMessageProvider:
             raise ValueError("LoopMessage group messages are not supported")
         if not envelope.sender:
             raise ValueError("LoopMessage WhatsApp webhook requires sender")
-        if not self.sender_id or not hmac.compare_digest(envelope.sender, self.sender_id):
+        if not identifiers_match(envelope.sender, self.sender_id):
             raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
         receipt_fields: Dict[str, Any] = {}
         api_version = payload.get("api_version")
