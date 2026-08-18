@@ -97,11 +97,15 @@ ordinary direct WhatsApp text. Prove, without message content or full numbers:
 - no candidate or farm write occurred for this initial direct-text canary;
 - no other application recorded an intake, reply, or delivery.
 
-Then test one image, one voice note, and one reaction separately. A retained
-image/audio can produce only a bounded media-only draft; it still requires an
-exact `yes` confirmation and an authorized admin review before publication.
-Text/transcripts do not enter the AI boundary. Groups, campaigns, automatic
-writes, and broad enrollment remain off.
+Then, while `FFL_COMMUNICATION_INTERPRETER_ENABLED=false`, test one image, one
+voice note, and one reaction separately as retention/context canaries only.
+They do not produce an AI draft or confirmation. A later, separately reviewed
+AI activation requires `FFL_COMMUNICATION_INTERPRETER_ENABLED=true`, the
+secret-store `GEMINI_API_KEY`, and reviewed `FFL_GEMINI_MODEL`, plus proof that
+only retained image/audio reaches the stateless no-tool boundary. Roll it back
+by setting `FFL_COMMUNICATION_INTERPRETER_ENABLED=false`; never resend a prior
+ambiguous confirmation. Text/transcripts never enter the AI boundary. Groups,
+campaigns, automatic writes, and broad enrollment remain off.
 
 ## Rollback
 

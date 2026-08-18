@@ -23,7 +23,9 @@ processing.
 Create `/etc/ffl/communications-worker.env` as `root:root` with `0600` mode:
 
 ```ini
-FFL_DATABASE_PATH=/srv/ffl/data/ffl.db
+# Private secret-store PostgreSQL DSN; never use a browser, Vercel, or local SQLite path.
+FFL_DATABASE_URL=<least-privilege-private-PostgreSQL-DSN>
+FFL_POSTGRES_SCHEMA=agro
 FFL_EVIDENCE_DIR=/srv/ffl/evidence
 FFL_COMMUNICATION_RECEIPT_KEY=<private receipt key>
 FFL_COMMUNICATION_CONTEXT_TOKEN_KEY=<32+ byte private deterministic context-token key>
@@ -42,9 +44,24 @@ FFL_COMMUNICATION_ALERT_WEBHOOK_URL=https://alerts.example.invalid/ffl
 FFL_COMMUNICATION_ALERT_AUTHORIZATION=<optional alert authorization header>
 ```
 
+`FFL_DATABASE_PATH` is a local SQLite preview/test setting only. It must be
+absent from the production worker environment: `FFL_DATABASE_URL` takes
+precedence, but a stray local path is an avoidable deployment ambiguity.
+
 No real values belong in Git, test data, seed data, Vercel configuration, logs,
 or this runbook. Alert payloads contain counts only—never contacts, field text,
 attachment URLs, ciphertext, or provider payloads.
+
+Before enabling the unit, prove the same target resolution used by the worker
+selects the private PostgreSQL lane without printing a DSN, host, or schema
+value:
+
+```bash
+python -c 'from ffl.persistence.database import database_target; assert database_target().dialect == "postgres"; print("communications worker database target: postgres")'
+```
+
+This checks configuration shape only. It does not open a provider connection,
+start the worker, send a message, or prove that migrations have been applied.
 
 ## WhatsApp capability gate
 
@@ -167,13 +184,27 @@ manual database change.
    health is current. This is eligibility, not a live-canary result.
 6. Complete one OTP-activated portal identity and separately verified
    communications endpoint. A telephone number alone never proves either.
+   On a portal hostname, only the current active portal `owner`/`admin` passes
+   the manager boundary. On the private manager/API boundary, the configured
+   named operational manager role is required; a portal role by itself is not a
+   cross-host credential.
 7. Run exactly one direct-text inbound canary. Retain only content-free proof:
    accepted/deduplicated receipt, one processing outcome, expected current
    authority, and zero unrelated sends or canonical writes.
-8. Only after the text canary is reviewed, test one image, one voice memo, and
-   one reaction independently. Image/audio may yield a bounded draft, then an
-   exact sender confirmation, then an admin review candidate; admin publication
-   remains the sole canonical-write path.
+8. With `FFL_COMMUNICATION_INTERPRETER_ENABLED=false`, test one image, one
+   voice memo, and one reaction independently. These are retention/context
+   canaries only: record content-free receipt, retention, and review evidence;
+   do not expect an AI draft or confirmation.
+9. A separate reviewed AI-activation change may set
+   `FFL_COMMUNICATION_INTERPRETER_ENABLED=true` only with the existing
+   secret-store `GEMINI_API_KEY` and reviewed `FFL_GEMINI_MODEL`. First prove
+   the privacy contract: only retained image/audio reaches the stateless,
+   no-tool boundary; text/transcripts, contacts, URLs, and provider payloads do
+   not. Record content-free model/adapter, evidence-retention, exact-confirm,
+   and review results. The rollback is
+   `FFL_COMMUNICATION_INTERPRETER_ENABLED=false`; it stops future model calls
+   and never resends an already reserved confirmation. A successful draft still
+   needs exact sender confirmation and authorized review/publication.
 
 Groups at the transport edge, broad enrollment, provider campaigns/templates,
 destructive provider APIs, automatic truth writes, and automatic daily/weekly

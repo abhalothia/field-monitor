@@ -63,8 +63,11 @@ and the code-defined weekly group agent are all off.
    identity or media work.
 2. Current verified endpoint, portal role, relationship, allocation, consent,
    and linked context determine whether it can proceed; ambiguity is review.
-3. Retained image/audio only may form a finite cited draft. Text/transcripts
-   stay private human evidence and never enter the AI boundary.
+3. Retained image/audio only may form a finite cited draft after a separate
+   reviewed AI activation. While
+   `FFL_COMMUNICATION_INTERPRETER_ENABLED=false` (the default), media remains
+   retention/context evidence only. Text/transcripts stay private human
+   evidence and never enter the AI boundary.
 4. An exact sender `yes` can create one normal review candidate; `no`, a
    reaction, free prose, or an ambiguous token cannot.
 5. An authorized admin/owner alone publishes through the existing audited
@@ -106,7 +109,12 @@ phone numbers, and credentials never reach the browser.
 | Change canonical farm/field/assignment facts | Proposal only | Proposal only | Reviewed, audited path |
 | Manage people, consent, campaigns, and reviews | No | No | Active portal |
 
-A phone number is only an endpoint locator. Current profile, membership, relationship, allocation, consent, and scope records authorize every read, reply, and update. An admin is portal-wide, never globally cross-tenant.
+A phone number is only an endpoint locator. Current profile, membership,
+relationship, allocation, consent, and scope records authorize every read,
+reply, and update. On a portal hostname, an active portal owner/admin is
+portal-wide but never cross-tenant. The private manager/API boundary is a
+separate configured named-operational-manager authority; neither identity is
+silently substituted for the other.
 
 ## Required records
 

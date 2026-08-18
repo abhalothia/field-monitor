@@ -123,6 +123,7 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
         )
         session = client.get("/api/v1/portal/session")
         board = client.get("/api/v1/trackwick/board")
+        communications_readiness = client.get("/api/v1/communications/readiness")
         manager_session = client.get("/api/v1/manager-session/status")
         logout = client.post("/api/v1/portal/auth/logout")
         signed_out = client.get("/api/v1/portal/session")
@@ -150,6 +151,7 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
     assert authenticated.json()["next_path"] == "/manager"
     assert session.json()["portal_role"] == "admin"
     assert board.status_code == 200
+    assert communications_readiness.status_code == 200
     assert manager_session.json()["auth_method"] == "phone"
     assert logout.json() == {"status": "signed_out"}
     assert signed_out.status_code == 401
@@ -193,6 +195,7 @@ def test_phone_authenticated_field_worker_gets_only_the_personal_portal(tmp_path
         session = client.get("/api/v1/portal/session")
         own = client.get("/api/v1/portal/my/overview")
         company_board = client.get("/api/v1/portfolio")
+        communications_readiness = client.get("/api/v1/communications/readiness")
 
     assert requested.json() == {"status": "code_requested"}
     assert provider.requested == ["+15550100222"]
@@ -203,6 +206,7 @@ def test_phone_authenticated_field_worker_gets_only_the_personal_portal(tmp_path
         "work": [], "requests": [],
     }
     assert company_board.status_code == 401
+    assert communications_readiness.status_code == 401
 
 
 def test_phone_and_hostname_input_are_strict():

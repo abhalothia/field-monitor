@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -25,6 +26,7 @@ from ffl.communications.interactions import (
     context_token_digest, context_token_for_run, create_interaction_run,
     record_interaction_dispatch,
 )
+from ffl.communications.reflections import farm_reflection_timeline, review_reflection
 from ffl.communications.ports import SendResult
 from ffl.persistence import repository
 from ffl.persistence.database import translate_sqlite_sql
@@ -141,7 +143,7 @@ def _reply(context, text: str, *, passthrough: str | None = None, endpoint_id: s
     return process_inbound_event(context.conn, context.provider, event, stored)
 
 
-def _linked_draft(context):
+def _linked_draft(context, *, include_audio: bool = False):
     """Create one genuine reflection-bound draft for live-state gates."""
     conn = context.conn
     now = "2026-08-18T14:00:00+00:00"
@@ -213,6 +215,16 @@ def _linked_draft(context):
         (event_id, hashlib.sha256(b"linked-confirmation-reference").hexdigest(), now),
     )
     persistence.link_retained_evidence(conn, "linked-confirmation-attachment", artifact_id)
+    if include_audio:
+        audio = retain_evidence(
+            conn, b"private linked voice", "audio/wav",
+            directory=os.environ["FFL_EVIDENCE_DIR"], created_by_person_id=context.farmer.id,
+        )
+        conn.execute(
+            "INSERT INTO communication_attachments VALUES ('linked-confirmation-audio', ?, ?, 'audio/wav', 'retained', 0, NULL, NULL, ?)",
+            (event_id, hashlib.sha256(b"linked-confirmation-audio-reference").hexdigest(), now),
+        )
+        persistence.link_retained_evidence(conn, "linked-confirmation-audio", audio.id)
     job = persistence.create_interpretation_job(
         conn, event_id, interaction.id, "linked-confirmation-reflection", context.profile["id"],
         context.endpoint["id"], context.job["allocation_id"], context.farmer.id,
@@ -230,6 +242,53 @@ def test_exact_yes_submits_review_candidate_but_not_farm_truth(confirmation_cont
     assert candidate is not None and candidate["status"] == "review"
     assert confirmation_context.conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 0
     assert "private" not in candidate["draft_json"]
+
+
+def test_verified_farmer_multimodal_draft_needs_confirmation_then_reviewed_publication(
+    confirmation_context,
+):
+    job, _interaction = _linked_draft(confirmation_context, include_audio=True)
+    assert confirmation_context.conn.execute(
+        "SELECT COUNT(*) FROM field_signals",
+    ).fetchone()[0] == 0
+    assert dispatch_interpretation_confirmations(
+        confirmation_context.conn, confirmation_context.provider,
+    ) == {"accepted": 1, "failed": 0, "unknown": 0}
+
+    outcome = _reply(
+        confirmation_context, "yes",
+        passthrough=confirmation_context.provider.sent[-1]["passthrough"],
+    )
+    assert outcome.kind == "review_candidate"
+    assert confirmation_context.conn.execute(
+        "SELECT COUNT(*) FROM field_signals",
+    ).fetchone()[0] == 0
+    candidate = persistence.get_candidate_for_event(confirmation_context.conn, job["event_id"])
+    assert candidate is not None and candidate["status"] == "review"
+    metrics = persistence.health(confirmation_context.conn)
+    assert metrics["review_required_count"] == 1
+    assert all(type(value) is int for value in metrics.values())
+    assert "private linked" not in json.dumps(metrics, sort_keys=True)
+    reflection_id = confirmation_context.conn.execute(
+        "SELECT reflection_id FROM communication_farm_reflection_events WHERE candidate_id = ?",
+        (candidate["id"],),
+    ).fetchone()[0]
+
+    reviewed = review_reflection(
+        confirmation_context.conn, reflection_id, reviewer_id=confirmation_context.admin.id,
+        crop_stage="Tillering", condition="watch", support_needed="Review water level",
+        summary="Reported review of retained evidence.",
+    )
+    assert reviewed["reported_health_score"] == 55
+    assert reviewed["evidence_completeness_score"] == 100
+    assert {item["kind"] for item in reviewed["media"]} == {"photo", "voice"}
+    timeline = farm_reflection_timeline(
+        confirmation_context.conn, reviewed["farm_id"],
+    )
+    assert timeline["latest"]["reported_health_score"] == 55
+    assert confirmation_context.conn.execute(
+        "SELECT status FROM communication_candidates WHERE id = ?", (candidate["id"],),
+    ).fetchone()[0] == "accepted"
 
 
 def test_exact_no_closes_without_candidate_or_reflection_link(confirmation_context):

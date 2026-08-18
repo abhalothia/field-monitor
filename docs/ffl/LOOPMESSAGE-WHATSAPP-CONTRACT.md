@@ -70,8 +70,10 @@ role, relationship, allocation, and linked-context checks. `no`, a reaction,
 free text, a wrong token, or an ambiguous open draft creates no candidate.
 
 Neither interpretation nor confirmation creates a signal, reflection event,
-outbound workflow, or canonical farm fact. An authorized admin/owner uses the
-existing reviewed, audited publication path for any canonical result.
+outbound workflow, or canonical farm fact. On a portal host, an active portal
+`owner`/`admin` uses the existing reviewed, audited publication path. The
+private manager/API boundary instead requires its configured named operational
+manager role; portal membership is not a cross-host credential.
 
 ## Ordinary proactive boundary
 

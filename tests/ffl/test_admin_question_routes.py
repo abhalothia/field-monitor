@@ -62,6 +62,7 @@ def test_aakash_owner_and_daksh_admin_can_ask_the_same_grounded_questions(tmp_pa
             assert answer["intent"] == "visit.coverage.read"
             assert answer["write_capability"] is False
             assert answer["source"]
+            assert "reported" in answer["answer"].casefold()
             assert answer["links"] == [{"label": "Open farmer follow-up", "href": "/actions"}]
             membership = app.state.conn.execute(
                 "SELECT portal_role FROM portal_memberships WHERE person_id = ?", (person.id,),
@@ -72,6 +73,7 @@ def test_aakash_owner_and_daksh_admin_can_ask_the_same_grounded_questions(tmp_pa
             "SELECT * FROM manager_question_events ORDER BY created_at, id",
         ).fetchall()]
         assert len(stored) == 2
+        assert app.state.conn.execute("SELECT COUNT(*) FROM field_signals").fetchone()[0] == 0
         rendered = json.dumps(stored, sort_keys=True)
         assert "Which farmers need a visit?" not in rendered
         assert all(len(row["input_fingerprint"]) == 64 for row in stored)
