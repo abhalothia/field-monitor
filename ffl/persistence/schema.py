@@ -864,7 +864,13 @@ def create_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE (portal_id, group_key),
-            CHECK (length(group_key) BETWEEN 2 AND 80),
+            CHECK (
+                group_key = lower(group_key)
+                AND length(group_key) BETWEEN 2 AND 80
+                AND group_key GLOB '[a-z]*'
+                AND group_key NOT GLOB '*[^a-z0-9-]*'
+            ),
+            CHECK (length(trim(name)) BETWEEN 1 AND 120),
             CHECK (
                 (group_type = 'district' AND district_context_key IS NOT NULL)
                 OR (group_type IN ('team', 'farmer_cohort') AND district_context_key IS NULL)
@@ -919,7 +925,14 @@ def create_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE (portal_id, agent_key, agent_version, scheduled_for),
-            CHECK (length(agent_key) BETWEEN 2 AND 80)
+            CHECK (
+                agent_key = lower(agent_key)
+                AND length(agent_key) BETWEEN 2 AND 80
+                AND agent_key GLOB '[a-z]*'
+                AND agent_key NOT GLOB '*[^a-z0-9-]*'
+            ),
+            CHECK (CASE WHEN json_valid(definition_json)
+                   THEN json_type(definition_json) = 'object' ELSE 0 END)
         );
 
         CREATE TABLE IF NOT EXISTS operating_agent_run_recipients (
@@ -936,7 +949,11 @@ def create_schema(conn: sqlite3.Connection) -> None:
             CHECK (
                 (status = 'suppressed' AND suppression_reason IS NOT NULL)
                 OR (status <> 'suppressed' AND suppression_reason IS NULL)
-            )
+            ),
+            CHECK (CASE WHEN json_valid(group_reasons_json)
+                   THEN json_type(group_reasons_json) = 'array'
+                        AND json_array_length(group_reasons_json) > 0
+                   ELSE 0 END)
         );
 
         CREATE INDEX IF NOT EXISTS idx_operating_agent_runs_portal_status

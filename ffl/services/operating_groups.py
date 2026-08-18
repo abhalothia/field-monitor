@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import re
 import uuid
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Union
 
 
 _GROUP_KEY = re.compile(r"[a-z][a-z0-9-]{1,79}")
@@ -218,15 +218,30 @@ def end_member(
     ).fetchone())
 
 
-def groups_for_person(conn, person_id: str) -> tuple[OperatingGroup, ...]:
+def groups_for_person(
+    conn,
+    person_id: str,
+    *,
+    as_of: Optional[Union[date, datetime, str]] = None,
+) -> tuple[OperatingGroup, ...]:
+    """Return only memberships that are authoritative on ``as_of``.
+
+    A row may be reviewed now for a future operating window.  That row must
+    remain visible to the review ledger, but cannot select a person until its
+    start date.  The default is the real current day rather than a planning
+    timestamp so read-only callers also fail closed.
+    """
+    authority_day = _as_of_day(as_of)
     rows = conn.execute(
         """SELECT group_record.*
            FROM operating_group_memberships membership
            JOIN operating_groups group_record ON group_record.id = membership.group_id
            WHERE membership.person_id = ? AND membership.status = 'active'
              AND group_record.status = 'active'
+             AND membership.starts_on <= ?
+             AND (membership.ends_on IS NULL OR membership.ends_on >= ?)
            ORDER BY group_record.group_key, group_record.id""",
-        (_text(person_id, "person_id", 128),),
+        (_text(person_id, "person_id", 128), authority_day, authority_day),
     ).fetchall()
     return tuple(_group(row) for row in rows)
 
@@ -237,8 +252,11 @@ def resolve_audience(
     portal_id: str,
     group_keys: Sequence[str],
     recipient_roles: Sequence[str],
+    as_of: Optional[Union[date, datetime, str]] = None,
 ) -> ResolvedAudience:
+    """Resolve only group authority live on ``as_of`` (default: today)."""
     portal_id = _text(portal_id, "portal_id", 128)
+    authority_day = _as_of_day(as_of)
     roles = tuple(sorted(set(recipient_roles)))
     if not roles or any(role not in _MEMBER_KINDS for role in roles):
         raise ValueError("recipient_roles are invalid")
@@ -261,7 +279,7 @@ def resolve_audience(
                ORDER BY group_key, id""".format(placeholders),
             (portal_id, *keys),
         ).fetchall()
-    groups = tuple(_group_summary(conn, row) for row in group_rows)
+    groups = tuple(_group_summary(conn, row, authority_day) for row in group_rows)
     if not groups:
         return ResolvedAudience((), (), {})
     group_ids = tuple(str(group["id"]) for group in groups)
@@ -279,10 +297,12 @@ def resolve_audience(
            WHERE membership.group_id IN ({0})
              AND membership.status = 'active'
              AND membership.member_kind IN ({1})
+             AND membership.starts_on <= ?
+             AND (membership.ends_on IS NULL OR membership.ends_on >= ?)
            ORDER BY membership.person_id, group_record.group_key""".format(
             group_placeholders, role_placeholders,
         ),
-        (*group_ids, *roles),
+        (*group_ids, *roles, authority_day, authority_day),
     ).fetchall()
     reasons: dict[str, list[str]] = {}
     for row in rows:
@@ -393,13 +413,15 @@ def reconcile_district_group(
     return {"added": added, "ended": ended, "active": len(desired)}
 
 
-def _group_summary(conn, row) -> Mapping[str, object]:
+def _group_summary(conn, row, authority_day: str) -> Mapping[str, object]:
     counts = conn.execute(
         """SELECT member_kind, COUNT(DISTINCT person_id) AS total
            FROM operating_group_memberships
            WHERE group_id = ? AND status = 'active'
+             AND starts_on <= ?
+             AND (ends_on IS NULL OR ends_on >= ?)
            GROUP BY member_kind""",
-        (row["id"],),
+        (row["id"], authority_day, authority_day),
     ).fetchall()
     by_role = {str(count["member_kind"]): int(count["total"]) for count in counts}
     return {
@@ -482,6 +504,18 @@ def _day(value: object, name: str) -> str:
     except ValueError as error:
         raise ValueError(f"{name} must be an ISO date") from error
     return text
+
+
+def _as_of_day(value: Optional[Union[date, datetime, str]]) -> str:
+    if value is None:
+        return date.today().isoformat()
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("as_of must include a timezone")
+        return value.astimezone(timezone.utc).date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return _day(value, "as_of")
 
 
 def _instant(value: Optional[str]) -> str:

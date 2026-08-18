@@ -156,7 +156,7 @@ def _dispatch_interaction(
     entry, _created = persistence.create_outbox_entry(conn, run.id, run.legacy_prompt_id)
     if entry["status"] != "pending":
         return DispatchResult(run.id, entry["status"], entry["provider_message_id"], entry["policy_code"])
-    if not _agent_group_allowed(conn, run.id):
+    if not _agent_group_allowed(conn, run.id, instant):
         persisted = persistence.update_outbox_entry(
             conn, run.id, "suppressed", policy_code="group_membership_inactive",
         )
@@ -210,7 +210,7 @@ def _dispatch_interaction(
         persisted = persistence.update_outbox_entry(conn, run.id, "suppressed", policy_code=policy["code"])
         _sync_legacy_prompt(conn, persisted, "failed")
         return DispatchResult(run.id, "suppressed", reason=policy["code"])
-    if not _agent_group_allowed(conn, run.id):
+    if not _agent_group_allowed(conn, run.id, instant):
         persisted = persistence.update_outbox_entry(
             conn, run.id, "suppressed", policy_code="group_membership_inactive",
         )
@@ -271,7 +271,7 @@ def _dispatch_interaction(
     return DispatchResult(run.id, "dispatched", sent.provider_message_id)
 
 
-def _agent_group_allowed(conn, interaction_run_id: str) -> bool:
+def _agent_group_allowed(conn, interaction_run_id: str, now: datetime) -> bool:
     row = conn.execute(
         """SELECT COALESCE(workflow_run.id, parent_workflow_run.id) AS workflow_run_id
            FROM communication_interaction_runs interaction
@@ -286,7 +286,7 @@ def _agent_group_allowed(conn, interaction_run_id: str) -> bool:
     ).fetchone()
     if row is None or row["workflow_run_id"] is None:
         return True
-    return agent_workflow_send_allowed(conn, str(row["workflow_run_id"]))
+    return agent_workflow_send_allowed(conn, str(row["workflow_run_id"]), now=now)
 
 
 def _dispatch_details(conn, provider: CommunicationsProvider, run_id: str, now: datetime):

@@ -76,7 +76,7 @@ def plan_agent_run(
 
     audience = resolve_audience(
         conn, portal_id=portal_id, group_keys=agent.group_keys,
-        recipient_roles=agent.recipient_roles,
+        recipient_roles=agent.recipient_roles, as_of=created,
     )
     people = _recipient_roles(conn, portal_id, audience.person_ids)
     run_id = str(uuid.uuid4())
@@ -152,9 +152,10 @@ def execute_weekly_reflection_agent(
     if version.audience.get("portal_id") != portal_id or version.purpose != "weekly_farmer_checkin":
         raise ValueError("weekly workflow does not match the agent portal and purpose")
     due = _instant(scheduled_for, "scheduled_for")
+    authority_now = _instant(now, "now") if now is not None else datetime.now(timezone.utc)
     run = plan_agent_run(
         conn, agent_key=agent.key, portal_id=portal_id,
-        scheduled_for=_weekly_run_instant(due), now=now,
+        scheduled_for=_weekly_run_instant(due), now=authority_now,
     )
     recipients = agent_run_recipients(conn, run.id)
     if run.status in {"suppressed", "completed", "cancelled"}:
@@ -162,12 +163,10 @@ def execute_weekly_reflection_agent(
 
     current = resolve_audience(
         conn, portal_id=portal_id, group_keys=agent.group_keys,
-        recipient_roles=agent.recipient_roles,
+        recipient_roles=agent.recipient_roles, as_of=authority_now,
     )
     current_people = set(current.person_ids)
-    timestamp = (
-        _instant(now, "now") if now is not None else datetime.now(timezone.utc)
-    ).isoformat()
+    timestamp = authority_now.isoformat()
     for recipient in recipients:
         if recipient.person_id not in current_people:
             _suppress_recipient(
@@ -226,14 +225,20 @@ def execute_weekly_reflection_agent(
     return _execution(conn, run.id, created_workflow_runs=created_workflow_runs)
 
 
-def agent_workflow_send_allowed(conn, workflow_run_id: str) -> bool:
-    """Recheck code enablement, portal role, and group membership at final send.
+def agent_workflow_send_allowed(
+    conn,
+    workflow_run_id: str,
+    *,
+    now: Optional[Union[datetime, str]] = None,
+) -> bool:
+    """Recheck group authority at the actual pre-send instant.
 
     Legacy workflow runs have no agent link and retain their existing policy
     behavior. A linked run fails closed if its frozen definition or current
     group authority no longer matches.
     """
     workflow_run_id = _identifier(workflow_run_id, "workflow_run_id")
+    authority_now = _instant(now, "now") if now is not None else datetime.now(timezone.utc)
     rows = conn.execute(
         """SELECT run.portal_id, run.agent_key, run.agent_version,
                   run.definition_json, run.status AS run_status,
@@ -265,7 +270,7 @@ def agent_workflow_send_allowed(conn, workflow_run_id: str) -> bool:
             return False
         audience = resolve_audience(
             conn, portal_id=str(row["portal_id"]), group_keys=current.group_keys,
-            recipient_roles=current.recipient_roles,
+            recipient_roles=current.recipient_roles, as_of=authority_now,
         )
     except (TypeError, ValueError):
         return False

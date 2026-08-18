@@ -1,4 +1,5 @@
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -107,6 +108,93 @@ def test_people_can_belong_to_multiple_groups_and_audience_deduplicates(ffl_db):
     assert audience.person_ids == (farmer.id,)
     assert [group["group_key"] for group in audience.groups] == ["basmati-kharif", "meerut"]
     assert audience.membership_reasons[farmer.id] == ("basmati-kharif", "meerut")
+
+
+@pytest.mark.parametrize("authority_state", ("future", "ended"))
+def test_noncurrent_group_membership_is_not_an_audience_authority(ffl_db, authority_state):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    farmer = repository.create_person(ffl_db, "Farmer", "grower")
+    _portal(ffl_db, ((admin, "admin"), (farmer, "farmer")))
+    group = operating_groups.create_group(
+        ffl_db, portal_id="fortune-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=admin.id, now=NOW,
+    )
+    operating_groups.add_member(
+        ffl_db, group.id, farmer.id, "farmer", "manual", admin.id,
+        starts_on="2026-08-20" if authority_state == "future" else "2026-08-17",
+        now=NOW,
+    )
+    membership = ffl_db.execute(
+        "SELECT id FROM operating_group_memberships WHERE group_id = ?", (group.id,),
+    ).fetchone()
+    if authority_state == "ended":
+        operating_groups.end_member(
+            ffl_db, membership["id"], admin.id,
+            ends_on="2026-08-18", now=NOW,
+        )
+
+    assert operating_groups.resolve_audience(
+        ffl_db, portal_id="fortune-portal", group_keys=("pilot-farmers",),
+        recipient_roles=("farmer",), as_of="2026-08-19",
+    ).person_ids == ()
+    assert operating_groups.groups_for_person(
+        ffl_db, farmer.id, as_of="2026-08-19",
+    ) == ()
+    if authority_state == "future":
+        assert operating_groups.resolve_audience(
+            ffl_db, portal_id="fortune-portal", group_keys=("pilot-farmers",),
+            recipient_roles=("farmer",), as_of="2026-08-20",
+        ).person_ids == (farmer.id,)
+
+
+def test_sqlite_group_and_agent_snapshots_match_postgres_shape_constraints(ffl_db):
+    admin = repository.create_person(ffl_db, "Admin", "operations_lead")
+    farmer = repository.create_person(ffl_db, "Farmer", "grower")
+    _portal(ffl_db, ((admin, "admin"), (farmer, "farmer")))
+    timestamp = NOW
+
+    def insert_group(identifier, key, name):
+        ffl_db.execute(
+            """INSERT INTO operating_groups
+               (id, portal_id, group_key, name, group_type, district_context_key,
+                status, created_by_person_id, created_at, updated_at)
+               VALUES (?, 'fortune-portal', ?, ?, 'farmer_cohort', NULL,
+                       'active', ?, ?, ?)""",
+            (identifier, key, name, admin.id, timestamp, timestamp),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_group("bad-uppercase", "Pilot", "Pilot farmers")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_group("bad-character", "pilot_farmers", "Pilot farmers")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_group("bad-name", "pilot-farmers", "   ")
+    insert_group("good-group", "pilot-farmers", "Pilot farmers")
+
+    def insert_run(identifier, key, definition):
+        ffl_db.execute(
+            """INSERT INTO operating_agent_runs
+               (id, portal_id, agent_key, agent_version, definition_json,
+                scheduled_for, status, created_at, updated_at)
+               VALUES (?, 'fortune-portal', ?, 1, ?, ?, 'planned', ?, ?)""",
+            (identifier, key, definition, timestamp, timestamp, timestamp),
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_run("bad-run-key", "Weekly_Reflection", "{}")
+    with pytest.raises(sqlite3.IntegrityError):
+        insert_run("bad-run-definition", "weekly-reflection", "[]")
+    insert_run("good-run", "weekly-reflection", "{}")
+    for identifier, reasons in (("bad-reasons-object", "{}"), ("bad-reasons-empty", "[]")):
+        with pytest.raises(sqlite3.IntegrityError):
+            ffl_db.execute(
+                """INSERT INTO operating_agent_run_recipients
+                   (id, run_id, person_id, recipient_role, group_reasons_json,
+                    status, suppression_reason, created_at, updated_at)
+                   VALUES (?, 'good-run', ?, 'farmer', ?, 'selected', NULL, ?, ?)""",
+                (identifier, farmer.id, reasons, timestamp, timestamp),
+            )
 
 
 def test_group_member_kind_cannot_elevate_portal_authority(ffl_db):

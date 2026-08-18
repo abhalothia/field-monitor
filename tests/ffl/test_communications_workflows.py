@@ -21,6 +21,7 @@ from ffl.communications.campaigns import (
     schedule_due_weekly_workflows,
 )
 from ffl.communications.fake import FakeLoopMessageProvider
+from ffl.communications import outbox as outbox_module
 from ffl.communications.outbox import dispatch_due_workflows
 from ffl.communications.workflows import (
     create_workflow_draft,
@@ -134,6 +135,20 @@ def _group_weekly_agent(monkeypatch, group_keys):
         lambda key: weekly if key == weekly.key else original(key),
     )
     return weekly
+
+
+def _make_group_membership_noncurrent(context, membership, authority_state):
+    if authority_state == "future":
+        context.conn.execute(
+            "UPDATE operating_group_memberships SET starts_on = ? WHERE id = ?",
+            ("2026-08-11", membership.id),
+        )
+        context.conn.commit()
+        return
+    operating_groups.end_member(
+        context.conn, membership.id, context.admin.id,
+        ends_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+    )
 
 
 def test_weekly_farmer_workflow_creates_one_run_per_eligible_allocation(workflow_context):
@@ -322,6 +337,98 @@ def test_group_revocation_between_plan_and_handoff_suppresses_person(
     assert result.status == "suppressed"
     assert result.recipients[0].suppression_reason == "group_membership_inactive"
     assert result.workflow_run_ids == ()
+
+
+@pytest.mark.parametrize("authority_state", ("future", "ended"))
+def test_noncurrent_membership_is_rechecked_before_group_workflow_dispatch(
+    workflow_context, monkeypatch, authority_state,
+):
+    _group_weekly_agent(monkeypatch, ("pilot-farmers",))
+    group = operating_groups.create_group(
+        workflow_context.conn, portal_id="workflow-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=workflow_context.admin.id,
+        now="2026-08-10T04:00:00+00:00",
+    )
+    membership = operating_groups.add_member(
+        workflow_context.conn, group.id, workflow_context.farmer.id,
+        "farmer", "manual", workflow_context.admin.id,
+        starts_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+    )
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    execution = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal", workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
+    )
+    _make_group_membership_noncurrent(workflow_context, membership, authority_state)
+    checked_at = []
+    original = outbox_module.agent_workflow_send_allowed
+
+    def record_gate(conn, workflow_run_id, *, now=None):
+        checked_at.append(now)
+        return original(conn, workflow_run_id, now=now)
+
+    monkeypatch.setattr(outbox_module, "agent_workflow_send_allowed", record_gate)
+    provider = FakeLoopMessageProvider()
+    dispatches = dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+    )
+
+    assert {item.status for item in dispatches} == {"suppressed"}
+    assert len(checked_at) == len(execution.workflow_run_ids)
+    assert all(item == datetime(2026, 8, 10, 4, tzinfo=timezone.utc) for item in checked_at)
+    assert provider.sent == []
+
+
+@pytest.mark.parametrize("authority_state", ("future", "ended"))
+def test_noncurrent_membership_is_rechecked_immediately_before_final_send_reservation(
+    workflow_context, monkeypatch, authority_state,
+):
+    _group_weekly_agent(monkeypatch, ("pilot-farmers",))
+    group = operating_groups.create_group(
+        workflow_context.conn, portal_id="workflow-portal", group_key="pilot-farmers",
+        name="Pilot farmers", group_type="farmer_cohort",
+        created_by_person_id=workflow_context.admin.id,
+        now="2026-08-10T04:00:00+00:00",
+    )
+    membership = operating_groups.add_member(
+        workflow_context.conn, group.id, workflow_context.farmer.id,
+        "farmer", "manual", workflow_context.admin.id,
+        starts_on="2026-08-10", now="2026-08-10T04:00:00+00:00",
+    )
+    version = publish_weekly_farmer_workflow(
+        workflow_context.conn, owner_id=workflow_context.admin.id,
+    )
+    execution = agent_execution.execute_weekly_reflection_agent(
+        workflow_context.conn, portal_id="workflow-portal", workflow_version_id=version.id,
+        scheduled_for="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
+    )
+    checked_at = []
+    original = outbox_module.agent_workflow_send_allowed
+
+    def gate_then_make_membership_future(conn, workflow_run_id, *, now=None):
+        allowed = original(conn, workflow_run_id, now=now)
+        checked_at.append(now)
+        if len(checked_at) == 1:
+            _make_group_membership_noncurrent(workflow_context, membership, authority_state)
+        return allowed
+
+    monkeypatch.setattr(
+        outbox_module, "agent_workflow_send_allowed", gate_then_make_membership_future,
+    )
+    provider = FakeLoopMessageProvider()
+    dispatches = dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+    )
+
+    assert {item.status for item in dispatches} == {"suppressed"}
+    # The first linked workflow reaches both gates; once that second gate
+    # suppresses it, the other workflow is rejected at its own first gate.
+    assert len(checked_at) == len(execution.workflow_run_ids) + 1
+    assert all(item == datetime(2026, 8, 10, 4, tzinfo=timezone.utc) for item in checked_at)
+    assert provider.sent == []
 
 
 def test_weekly_scheduler_is_safe_on_every_worker_tick(workflow_context, monkeypatch):
