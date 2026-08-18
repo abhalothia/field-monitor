@@ -59,6 +59,15 @@ Raw contacts, message text, provider payloads, attachment URLs, credentials,
 and secret values are sealed/private and do not enter normal event records,
 metrics, readiness, manager routes, or this repository.
 
+The published inbound webhook examples do not establish a direct-reply
+correlation field for WhatsApp. The production adapter deliberately discards
+an inbound `reply_to_message_id`; only reaction `message_id` is projected, and
+that is review-only context. A future sandbox proof must capture the exact
+WhatsApp wire location, sender echo, and one-to-one semantics before Fortune
+maps a direct reply to an outbound interaction. Until then media can be
+retained under verified endpoint/scope or held for human review, but it cannot
+be linked to a daily reflection or treated as a farm-timeline canary.
+
 ## Governed interpretation and confirmation
 
 Only retained image/audio evidence may reach the optional Gemini boundary.

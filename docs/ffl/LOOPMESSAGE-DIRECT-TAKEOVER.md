@@ -107,6 +107,14 @@ by setting `FFL_COMMUNICATION_INTERPRETER_ENABLED=false`; never resend a prior
 ambiguous confirmation. Text/transcripts never enter the AI boundary. Groups,
 campaigns, automatic writes, and broad enrollment remain off.
 
+The public LoopMessage inbound schema does not yet provide a sandbox-proven
+direct-reply correlation field for Fortune's outbound interaction. Production
+therefore ignores an inbound `reply_to_message_id` rather than guessing its
+meaning. Until a non-production sandbox records the exact field, sender echo,
+and one-to-one matching semantics in a reviewed proof reference, a direct
+photo/audio update may be retained and placed in human review but cannot be
+claimed as a daily-reflection link or a farm-timeline canary.
+
 ## Rollback
 
 Pause Fortune outbound first if any accepted sends await callbacks. Disable the

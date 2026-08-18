@@ -220,8 +220,11 @@ The original provider event remains attributable and append-only. Corrections ar
    reviewed admin; keep all outbound, groups, campaigns, and automation off.
 6. Run one direct-text inbound canary. Confirm unknown contacts resolve only to
    identity review and the approved endpoint resolves only under current scope.
-7. Test one image, one voice memo, and one reaction independently. A draft
-   needs exact sender confirmation and audited admin publication before truth.
+7. Test one image, one voice memo, and one reaction independently. Until the
+   direct-reply wire field and semantics have a reviewed WhatsApp sandbox
+   proof, media is retained/human-review evidence only and cannot be claimed
+   as a daily-reflection link. A later draft needs exact sender confirmation
+   and audited admin publication before truth.
 8. Add a second approved admin only through the normal identity/membership
    flows; a phone number never grants a role or endpoint verification.
 9. Do not enable the weekly group agent or ordinary proactive sends until their

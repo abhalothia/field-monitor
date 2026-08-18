@@ -11,7 +11,8 @@ from ffl.communications.communication_interpreter import (
 from ffl.communications.fake import FakeLoopMessageProvider
 from ffl.communications.inbound import process_inbound_event
 from ffl.communications.interactions import record_interaction_dispatch
-from ffl.communications.ports import AttachmentContent
+from ffl.communications.loopmessage import LoopMessageProvider
+from ffl.communications.ports import SenderDetails, SendResult
 from ffl.communications.reflections import (
     farm_reflection_timeline,
     publish_daily_reflection_workflow,
@@ -33,7 +34,47 @@ class _JourneyPhoneProvider:
 
     def verify_code(self, phone_e164, code):
         assert code == "123456"
-        return VerifiedPhone(auth_subject="daily-admin", phone_e164=phone_e164)
+        subject = {
+            "+15550100001": "daily-admin",
+            "+15550100003": "daily-field-worker",
+        }[phone_e164]
+        return VerifiedPhone(auth_subject=subject, phone_e164=phone_e164)
+
+
+class _JourneyLoopMessageClient:
+    """In-process HTTP boundary for the production provider, never a provider substitute."""
+
+    def __init__(self):
+        self.sent = []
+
+    def send_message(self, request):
+        self.sent.append(request)
+        return SendResult("journey-confirmation-message", "accepted")
+
+    def get_sender_details(self, sender_id):
+        return SenderDetails(sender_id, "active")
+
+    def get_message_status(self, provider_message_id):
+        del provider_message_id
+        return None
+
+
+class _JourneyAttachmentResponse:
+    def __init__(self, content, media_type):
+        self._content = content
+        self.headers = {"content-type": media_type}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        return False
+
+    def raise_for_status(self):
+        return None
+
+    def iter_bytes(self):
+        yield self._content
 
 
 class _MediaOnlyJourneyInterpreter:
@@ -48,6 +89,9 @@ class _MediaOnlyJourneyInterpreter:
 
     def interpret(self, request: InterpretationRequest):
         self.requests.append(request)
+        assert request.source_text == ""
+        assert request.transcript is None
+        assert {item.media_type for item in request.evidence} == {"image/jpeg", "audio/wav"}
         evidence_id = request.evidence[0].evidence_id
         payload = {
             "condition": "watch",
@@ -162,16 +206,34 @@ def test_worker_never_uses_legacy_portal_wide_daily_scheduler(ffl_db, crop_alloc
     assert provider.sent == []
 
 
-def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publication(
+def test_production_webhook_media_stays_unresolved_without_sandbox_reply_correlation(
     tmp_path: Path, monkeypatch,
 ):
-    """Prove the dark journey without seeding receipts, media, drafts, or review writes."""
+    """Direct media can be retained, but cannot become a linked reflection by guesswork."""
     receipt_key = "journey-receipt-key"
     context_key = "journey-context-key-is-at-least-thirty-two-bytes"
     evidence_dir = tmp_path / "journey-evidence"
     monkeypatch.setenv("FFL_EVIDENCE_DIR", str(evidence_dir))
     monkeypatch.setenv("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY", context_key)
-    provider = FakeLoopMessageProvider(webhook_authorization="journey-webhook-secret")
+    client = _JourneyLoopMessageClient()
+    provider = LoopMessageProvider(
+        organization_api_key="journey-organization-key", webhook_authorization="journey-webhook-secret",
+        sender_id="journey-whatsapp-sender", whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="journey-sandbox-proof",
+        api_client=client,
+    )
+    attachments = {
+        "https://media.example.invalid/journey-photo": (b"\xff\xd8journey-photo", "image/jpeg"),
+        "https://media.example.invalid/journey-audio": (b"RIFFjourney-audio", "audio/wav"),
+    }
+
+    def attachment_stream(method, url, **kwargs):
+        assert method == "GET"
+        assert kwargs["follow_redirects"] is False
+        return _JourneyAttachmentResponse(*attachments[url])
+
+    monkeypatch.setattr("ffl.communications.loopmessage._require_public_host", lambda hostname: None)
+    monkeypatch.setattr("ffl.communications.loopmessage.httpx.stream", attachment_stream)
     phone_provider = _JourneyPhoneProvider()
     interpreter = _MediaOnlyJourneyInterpreter()
     app = create_app(
@@ -190,8 +252,28 @@ def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publi
         allocation = repository.create_crop_allocation(
             app.state.conn, unit.id, block.id, season.id, "Rice", "Journey", 5.0,
         )
-        admin, farmer, farm, _profile, endpoint, _workflow = _context(
+        admin, _farmer, farm, _profile, _endpoint, _workflow = _context(
             app.state.conn, allocation,
+        )
+        field_worker = repository.create_person(app.state.conn, "Daily Reflection Field Worker", "field_operator")
+        app.state.conn.execute(
+            """INSERT INTO portal_identities
+               (id, person_id, phone_e164, auth_subject, identity_status, invited_at,
+                verified_at, last_authenticated_at, created_at)
+               VALUES ('daily-field-worker-identity', ?, '+15550100003', 'daily-field-worker',
+                       'active', '2026-08-11T00:00:00+00:00', '2026-08-11T00:00:00+00:00',
+                       NULL, '2026-08-11T00:00:00+00:00')""",
+            (field_worker.id,),
+        )
+        app.state.conn.execute(
+            """INSERT INTO portal_memberships
+               (id, portal_id, person_id, identity_id, portal_role, membership_status,
+                invited_at, activated_at, created_at)
+               VALUES ('daily-field-worker-membership', 'daily-portal', ?,
+                       'daily-field-worker-identity', 'field_worker', 'active',
+                       '2026-08-11T00:00:00+00:00', '2026-08-11T00:00:00+00:00',
+                       '2026-08-11T00:00:00+00:00')""",
+            (field_worker.id,),
         )
         app.state.conn.execute(
             "UPDATE customer_portals SET hostname = 'fortune.agroceo.com' WHERE id = 'daily-portal'",
@@ -200,23 +282,25 @@ def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publi
         run = schedule_due_daily_reflections(
             app.state.conn, "2098-08-11T13:00:00+00:00",
         )[0]
-        record_interaction_dispatch(app.state.conn, run.interaction_run_id, "journey-prompt")
         reflection_id = app.state.conn.execute(
             "SELECT id FROM communication_farm_reflections WHERE workflow_run_id = ?", (run.id,),
         ).fetchone()["id"]
-        provider.attachments = {
-            "https://media.example.invalid/journey-photo": AttachmentContent(b"\xff\xd8journey-photo", "image/jpeg"),
-            "https://media.example.invalid/journey-audio": AttachmentContent(b"RIFFjourney-audio", "audio/wav"),
-        }
+
+        unproven_reply = provider.normalize_webhook({
+            "event": "message_inbound", "channel": "whatsapp", "contact": "+15550100002",
+            "sender": "journey-whatsapp-sender", "text": "", "message_type": "attachments",
+            "attachments": list(attachments), "message_id": "unproven-reply-message",
+            "webhook_id": "unproven-reply-webhook", "reply_to_message_id": "not-proven",
+        })
+        assert unproven_reply["reply_to_message_id"] is None
 
         accepted = portal_client.post(
             "/api/v1/communications/loopmessage/webhook",
             json={
                 "event": "message_inbound", "channel": "whatsapp", "contact": "+15550100002",
-                "sender": "fake-whatsapp-sender", "text": "", "message_type": "attachments",
-                "attachments": list(provider.attachments), "message_id": "journey-media-message",
+                "sender": "journey-whatsapp-sender", "text": "sealed test text", "message_type": "attachments",
+                "attachments": list(attachments), "message_id": "journey-media-message",
                 "webhook_id": "journey-media-webhook", "api_version": "1.0",
-                "reply_to_message_id": "journey-prompt",
             }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
         )
         assert accepted.status_code == 200
@@ -249,47 +333,29 @@ def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publi
                WHERE status = 'awaiting_confirmation' AND input_digest IS NOT NULL
                  AND output_digest IS NOT NULL""",
         ).fetchone()[0] == 1
+        unresolved = app.state.conn.execute(
+            """SELECT interaction_run_id, reflection_id FROM communication_interpretations
+               WHERE status = 'awaiting_confirmation'""",
+        ).fetchone()
+        assert tuple(unresolved) == (None, None)
+        review = app.state.conn.execute(
+            "SELECT state, reason FROM communication_inbound_reviews",
+        ).fetchone()
+        assert tuple(review) == ("context_review", "interpretation_pending")
         assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
         assert app.state.conn.execute("SELECT COUNT(*) FROM field_signals").fetchone()[0] == 0
-
-        confirmed = portal_client.post(
-            "/api/v1/communications/loopmessage/webhook",
-            json={
-                "event": "message_inbound", "channel": "whatsapp", "contact": "+15550100002",
-                "sender": "fake-whatsapp-sender", "text": "yes", "message_type": "text",
-                "message_id": "journey-confirm-message", "webhook_id": "journey-confirm-webhook",
-                "api_version": "1.0", "passthrough": "ffl:" + provider.sent[-1]["passthrough"],
-            }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
-        )
-        assert confirmed.status_code == 200
-        confirmed_worker = run_once(
-            app.state.conn, provider, receipt_key,
-            now=datetime(2098, 8, 11, 14, 1, tzinfo=timezone.utc), interpreter=interpreter,
-        )
-        assert confirmed_worker["receipts_processed"] == 1
-        assert confirmed_worker["daily_reflections_scheduled"] == 0
-        assert confirmed_worker["workflows_scheduled"] == 0
-        assert len(provider.sent) == 1
+        assert len(client.sent) == 1
         assert app.state.conn.execute(
             "SELECT COUNT(*) FROM communication_farm_reflection_events WHERE reflection_id = ?",
             (reflection_id,),
-        ).fetchone()[0] == 1
-        assert app.state.conn.execute(
-            """SELECT COUNT(*) FROM communication_evidence_links link
-               JOIN communication_attachments attachment ON attachment.id = link.attachment_id
-               JOIN communication_farm_reflection_events reflection_event
-                 ON reflection_event.event_id = attachment.event_id
-               WHERE reflection_event.reflection_id = ?""",
-            (reflection_id,),
-        ).fetchone()[0] == 2
-        assert farm_reflection_timeline(app.state.conn, farm.id)["latest"] is None
+        ).fetchone()[0] == 0
 
         lifecycle = portal_client.post(
             "/api/v1/communications/loopmessage/webhook",
             json={
                 "event": "message_delivered", "channel": "whatsapp", "contact": "+15550100002",
-                "sender": "fake-whatsapp-sender", "text": "", "message_type": "text",
-                "message_id": "journey-confirmation-delivery", "webhook_id": "journey-delivery-webhook",
+                "sender": "journey-whatsapp-sender", "text": "", "message_type": "text",
+                "message_id": "journey-confirmation-message", "webhook_id": "journey-delivery-webhook",
                 "api_version": "1.0",
             }, headers={"Authorization": "journey-webhook-secret", "Host": "private.test"},
         )
@@ -301,17 +367,24 @@ def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publi
         assert lifecycle_worker["receipts_processed"] == 1
         assert lifecycle_worker["daily_reflections_scheduled"] == 0
         assert lifecycle_worker["workflows_scheduled"] == 0
-        assert len(provider.sent) == 1
+        assert len(client.sent) == 1
 
-        app.state.manager_person_id = farmer.id
+        field_worker_requested = portal_client.post(
+            "/api/v1/portal/auth/request-code", json={"phone": "+15550100003"},
+        )
+        field_worker_signed_in = portal_client.post(
+            "/api/v1/portal/auth/verify-code", json={"phone": "+15550100003", "code": "123456"},
+        )
         denied = portal_client.post(
             "/api/v1/communications/reflections/" + reflection_id + "/review",
             json={
                 "crop_stage": "Tillering", "condition": "watch",
                 "support_needed": "Check water", "summary": "Reviewed farmer report.",
-            }, headers={"X-FFL-Manager-Token": "journey-manager-token", "Host": "private.test"},
+            },
         )
-        assert denied.status_code == 403
+        assert field_worker_requested.status_code == 200
+        assert field_worker_signed_in.status_code == 200
+        assert denied.status_code == 401
 
         # The configured private operational manager crosses the same
         # publication route, but this deliberately invalid review must not
@@ -345,11 +418,11 @@ def test_signed_multimodal_webhook_requires_confirmation_and_authenticated_publi
         assert signed_in.status_code == 200
         assert published.status_code == 200
         assert published.json()["reported_health_score"] == 55
-        assert published.json()["evidence_completeness_score"] == 100
+        assert published.json()["evidence_completeness_score"] == 60
         timeline = farm_reflection_timeline(app.state.conn, farm.id)
         assert timeline["latest"] == {
-            "reported_health_score": 55, "condition": "watch", "evidence_completeness_score": 100,
-            "reflection_on": "2098-08-11", "photo_count": 1, "voice_count": 1,
+            "reported_health_score": 55, "condition": "watch", "evidence_completeness_score": 60,
+            "reflection_on": "2098-08-11", "photo_count": 0, "voice_count": 0,
         }
 
 
