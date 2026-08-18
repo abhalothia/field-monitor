@@ -1,6 +1,7 @@
 """Manager API coverage for the bounded weekly WhatsApp campaign controls."""
 
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 
 from fastapi.testclient import TestClient
@@ -120,8 +121,14 @@ def test_manager_can_publish_observe_resolve_and_pause_weekly_workflow(tmp_path,
             app.state.conn, "2026-08-10T04:00:00+00:00",
         )
         assert len(scheduled) == 1
-        dispatch_due_workflows(app.state.conn, provider, "2026-08-10T04:00:00+00:00")
-        process_due_workflow_steps(app.state.conn, provider, "2026-08-13T04:00:00+00:00")
+        dispatch_due_workflows(
+            app.state.conn, provider, "2026-08-10T04:00:00+00:00",
+            clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
+        )
+        process_due_workflow_steps(
+            app.state.conn, provider, "2026-08-13T04:00:00+00:00",
+            clock=lambda: datetime(2026, 8, 13, 4, tzinfo=timezone.utc),
+        )
 
         overview = client.get(
             "/api/v1/communications/workflow-runs?portal_id=route-portal", headers=headers,

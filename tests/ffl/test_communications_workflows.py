@@ -511,13 +511,16 @@ def test_due_reminders_use_the_same_exactly_once_outbox(workflow_context):
     provider = FakeLoopMessageProvider()
     initial = dispatch_due_workflows(
         workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
     )
 
     reminders = process_due_workflow_steps(
         workflow_context.conn, provider, "2026-08-11T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 11, 4, tzinfo=timezone.utc),
     )
     duplicate = process_due_workflow_steps(
         workflow_context.conn, provider, "2026-08-11T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 11, 4, tzinfo=timezone.utc),
     )
 
     assert len(runs) == len(initial) == 2
@@ -539,8 +542,14 @@ def test_correlated_response_cancels_unsent_reminders_and_escalation(workflow_co
         due_at="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
     )
     provider = FakeLoopMessageProvider()
-    dispatch_due_workflows(workflow_context.conn, provider, "2026-08-10T04:00:00+00:00")
-    process_due_workflow_steps(workflow_context.conn, provider, "2026-08-11T04:00:00+00:00")
+    dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
+    )
+    process_due_workflow_steps(
+        workflow_context.conn, provider, "2026-08-11T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 11, 4, tzinfo=timezone.utc),
+    )
     reminder = workflow_context.conn.execute(
         """SELECT interaction_run_id FROM communication_workflow_run_steps
            WHERE kind = 'reminder' AND status = 'dispatched'
@@ -579,10 +588,14 @@ def test_unanswered_run_opens_internal_escalation_at_deadline(workflow_context):
         due_at="2026-08-10T04:00:00+00:00", now="2026-08-10T04:00:00+00:00",
     )
     provider = FakeLoopMessageProvider()
-    dispatch_due_workflows(workflow_context.conn, provider, "2026-08-10T04:00:00+00:00")
+    dispatch_due_workflows(
+        workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
+    )
 
     results = process_due_workflow_steps(
         workflow_context.conn, provider, "2026-08-13T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 13, 4, tzinfo=timezone.utc),
     )
 
     assert sum(step.kind == "escalation" and step.status == "open" for step in results) == 2

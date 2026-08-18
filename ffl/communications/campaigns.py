@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import sqlite3
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
 from ffl.communications import persistence
 from ffl.communications.interactions import create_interaction_run
@@ -61,6 +61,8 @@ def process_due_workflow_steps(
     conn,
     provider,
     now: Union[datetime, str],
+    *,
+    clock: Optional[Callable[[], datetime]] = None,
 ) -> Tuple[CampaignStepResult, ...]:
     """Advance due reminders and internal escalations once.
 
@@ -86,7 +88,7 @@ def process_due_workflow_steps(
                 results.append(_result(current))
             continue
         dispatch = dispatch_ready_interaction(
-            conn, provider, prepared["interaction_run_id"], instant,
+            conn, provider, prepared["interaction_run_id"], instant, clock=clock,
         )
         current = _record_reminder_dispatch(conn, prepared["id"], dispatch, instant)
         results.append(_result(current))
