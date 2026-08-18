@@ -19,7 +19,6 @@ from ffl.communications.interactions import (
     mark_interaction_responded,
 )
 from ffl.communications.reflections import (
-    capture_reflection_candidate,
     is_daily_reflection_interaction,
 )
 
@@ -139,39 +138,30 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         )
 
     intent = _intent(event)
-    # A daily reflection is intentionally multimodal and may arrive as several
-    # exact replies (photo, voice note, then text).  Each message becomes a
-    # review candidate on the already-bound allocation; raw prose remains only
-    # in the sealed receipt and no answer is promoted automatically.
+    # A daily reflection is intentionally multimodal.  Its exact interaction
+    # establishes scope, but it now queues a private interpretation job rather
+    # than manufacturing a review candidate.  The worker waits for retained
+    # media and Task 8 will require the sender's exact confirmation before a
+    # normal candidate can exist.
     if is_daily_reflection_interaction(conn, interaction.id) and intent != "opt_out":
-        candidate = persistence.create_candidate(
-            conn,
-            event_id,
-            interaction.legacy_prompt_id,
-            interaction.allocation_id,
-            interaction.work_item_id,
-            endpoint["id"],
-            "signal",
-            {
-                "intent": "submit_evidence",
-                "redacted_summary": "daily_farm_reflection_received",
-                "message_type": event["message_type"],
-                "attachment_ids": [attachment["id"] for attachment in attachments],
-                "context_resolved": True,
-                "interaction_run_id": interaction.id,
-                "observed_at": event.get("raw", {}).get("observed_at"),
-            },
-        )
-        capture_reflection_candidate(
-            conn,
-            interaction_run_id=interaction.id,
-            event_id=event_id,
-            candidate_id=candidate["id"],
+        if interaction.profile_id is None or interaction.allocation_id is None:
+            return _review(conn, event_id, "context_review", "interpretation_context_incomplete")
+        reflection = conn.execute(
+            """SELECT reflection.id FROM communication_farm_reflections reflection
+               JOIN communication_workflow_runs run ON run.id = reflection.workflow_run_id
+               WHERE run.interaction_run_id = ?""",
+            (interaction.id,),
+        ).fetchone()
+        if reflection is None:
+            return _review(conn, event_id, "context_review", "interpretation_reflection_unresolved")
+        persistence.create_interpretation_job(
+            conn, event_id, interaction.id, reflection["id"], interaction.profile_id,
+            endpoint["id"], interaction.allocation_id, endpoint["person_id"],
         )
         _mark_responded(conn, interaction.id)
-        return _persist_outcome(
-            conn, event_id, "review_candidate", interaction_run_id=interaction.id,
-            candidate_id=candidate["id"],
+        return _review(
+            conn, event_id, "context_review", "interpretation_pending",
+            interaction_run_id=interaction.id,
         )
     if intent is None:
         return _review(conn, event_id, "context_review", "intent_unrecognized")

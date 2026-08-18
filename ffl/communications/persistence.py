@@ -375,6 +375,50 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             evidence_artifact_id TEXT NOT NULL REFERENCES evidence_artifacts(id),
             retained_at TEXT NOT NULL
         );
+        -- One private interpretation record per inbound event.  It contains
+        -- only opaque evidence identifiers/digests and a validated typed
+        -- draft; the sealed receipt remains the sole home for raw text.
+        CREATE TABLE IF NOT EXISTS communication_interpretations (
+            id TEXT PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE REFERENCES communication_events(id),
+            interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
+            reflection_id TEXT REFERENCES communication_farm_reflections(id),
+            profile_id TEXT NOT NULL REFERENCES communication_profiles(id),
+            endpoint_id TEXT NOT NULL REFERENCES communication_endpoints(id),
+            allocation_id TEXT NOT NULL REFERENCES crop_allocations(id),
+            actor_person_id TEXT NOT NULL REFERENCES people(id),
+            interpreter_version TEXT,
+            model TEXT,
+            evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+            evidence_digest TEXT,
+            input_digest TEXT,
+            output_digest TEXT,
+            draft_json TEXT,
+            status TEXT NOT NULL CHECK (status IN (
+                'pending', 'waiting_for_evidence', 'awaiting_confirmation',
+                'review_required', 'confirmed', 'declined', 'submitted'
+            )),
+            claim_token TEXT,
+            claim_expires_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK ((status = 'awaiting_confirmation' AND draft_json IS NOT NULL)
+                OR status <> 'awaiting_confirmation')
+        );
+        CREATE INDEX IF NOT EXISTS idx_communication_interpretations_pending
+            ON communication_interpretations(status, created_at);
+        CREATE TRIGGER IF NOT EXISTS communication_interpretations_capture_immutable
+        BEFORE UPDATE OF id, event_id, interaction_run_id, reflection_id, profile_id,
+                         endpoint_id, allocation_id, actor_person_id, created_at
+        ON communication_interpretations
+        BEGIN
+            SELECT RAISE(ABORT, 'communication interpretation capture is immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS communication_interpretations_no_delete
+        BEFORE DELETE ON communication_interpretations
+        BEGIN
+            SELECT RAISE(ABORT, 'communication interpretations are append-only');
+        END;
         CREATE TABLE IF NOT EXISTS communication_candidates (
             id TEXT PRIMARY KEY,
             event_id TEXT NOT NULL UNIQUE REFERENCES communication_events(id),
@@ -1688,6 +1732,139 @@ def evidence_is_linked_to_event(conn: sqlite3.Connection, event_id: str, evidenc
         "WHERE attachment.event_id = ? AND link.evidence_artifact_id = ? AND attachment.status = 'retained'",
         (event_id, evidence_artifact_id),
     ).fetchone() is not None
+
+
+def create_interpretation_job(
+    conn: sqlite3.Connection, event_id: str, interaction_run_id: Optional[str],
+    reflection_id: Optional[str], profile_id: str, endpoint_id: str,
+    allocation_id: str, actor_person_id: str,
+) -> Dict[str, Any]:
+    """Create one replay-safe, review-first interpretation job for an event.
+
+    The caller must supply established relational context.  This helper does
+    not derive person or farm scope from contact data and never creates a
+    candidate, signal, exception, or reflection event.
+    """
+    existing = interpretation_for_event(conn, event_id)
+    if existing is not None:
+        return existing
+    required = (
+        ("communication_events", event_id), ("communication_profiles", profile_id),
+        ("communication_endpoints", endpoint_id), ("crop_allocations", allocation_id),
+        ("people", actor_person_id),
+    )
+    if any(conn.execute(f"SELECT 1 FROM {table} WHERE id = ?", (identifier,)).fetchone() is None
+           for table, identifier in required):
+        raise ValueError("interpretation job requires established communication context")
+    if interaction_run_id is not None and conn.execute(
+        "SELECT 1 FROM communication_interaction_runs WHERE id = ?", (interaction_run_id,),
+    ).fetchone() is None:
+        raise ValueError("interpretation interaction does not exist")
+    if reflection_id is not None and conn.execute(
+        "SELECT 1 FROM communication_farm_reflections WHERE id = ?", (reflection_id,),
+    ).fetchone() is None:
+        raise ValueError("interpretation reflection does not exist")
+    identifier, now = _identity()
+    try:
+        conn.execute(
+            """INSERT INTO communication_interpretations
+               (id, event_id, interaction_run_id, reflection_id, profile_id, endpoint_id,
+                allocation_id, actor_person_id, interpreter_version, model, evidence_refs_json,
+                evidence_digest, input_digest, output_digest, draft_json, status,
+                claim_token, claim_expires_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', NULL, NULL, NULL,
+                       NULL, 'pending', NULL, NULL, ?, ?)""",
+            (identifier, event_id, interaction_run_id, reflection_id, profile_id,
+             endpoint_id, allocation_id, actor_person_id, now, now),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        existing = interpretation_for_event(conn, event_id)
+        if existing is None:
+            raise
+        return existing
+    return interpretation_for_event(conn, event_id)  # type: ignore[return-value]
+
+
+def interpretation_for_event(conn: sqlite3.Connection, event_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM communication_interpretations WHERE event_id = ?", (event_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def pending_interpretation_jobs(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT interpretation.*, event.provider, event.received_at, endpoint.address,
+                  profile.portal_id
+           FROM communication_interpretations interpretation
+           JOIN communication_events event ON event.id = interpretation.event_id
+           JOIN communication_endpoints endpoint ON endpoint.id = interpretation.endpoint_id
+           JOIN communication_profiles profile ON profile.id = interpretation.profile_id
+           WHERE interpretation.status IN ('pending', 'waiting_for_evidence')
+             AND (interpretation.claim_token IS NULL OR interpretation.claim_expires_at <= ?)
+           ORDER BY interpretation.created_at, interpretation.id""",
+        (datetime.now(timezone.utc).isoformat(),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_interpretation_job(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
+    """Lease a pending job without adding a mutable processing status.
+
+    The finite public lifecycle stays intact; the private lease merely prevents
+    a second worker from crossing the model boundary for the same job.
+    """
+    token = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    expires = now.timestamp() + 120
+    expiry = datetime.fromtimestamp(expires, timezone.utc).isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        changed = conn.execute(
+            """UPDATE communication_interpretations
+               SET claim_token = ?, claim_expires_at = ?, updated_at = ?
+               WHERE id = ? AND status IN ('pending', 'waiting_for_evidence')
+                 AND (claim_token IS NULL OR claim_expires_at <= ?)""",
+            (token, expiry, now.isoformat(), job_id, now.isoformat()),
+        ).rowcount
+        if changed != 1:
+            conn.commit()
+            return None
+        row = conn.execute(
+            "SELECT * FROM communication_interpretations WHERE id = ? AND claim_token = ?",
+            (job_id, token),
+        ).fetchone()
+        conn.commit()
+        return dict(row) if row is not None else None
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def finish_interpretation_job(
+    conn: sqlite3.Connection, job_id: str, claim_token: str, *, status: str,
+    evidence_refs: List[Dict[str, str]], evidence_digest: Optional[str] = None,
+    input_digest: Optional[str] = None, output_digest: Optional[str] = None,
+    draft_json: Optional[Dict[str, Any]] = None, interpreter_version: Optional[str] = None,
+    model: Optional[str] = None,
+) -> bool:
+    if status not in {'waiting_for_evidence', 'awaiting_confirmation', 'review_required'}:
+        raise ValueError('invalid interpretation completion state')
+    now = datetime.now(timezone.utc).isoformat()
+    changed = conn.execute(
+        """UPDATE communication_interpretations
+           SET status = ?, evidence_refs_json = ?, evidence_digest = ?, input_digest = ?,
+               output_digest = ?, draft_json = ?, interpreter_version = ?, model = ?,
+               claim_token = NULL, claim_expires_at = NULL, updated_at = ?
+           WHERE id = ? AND claim_token = ? AND status IN ('pending', 'waiting_for_evidence')""",
+        (status, _json(evidence_refs), evidence_digest, input_digest, output_digest,
+         _json(draft_json) if draft_json is not None else None, interpreter_version,
+         model, now, job_id, claim_token),
+    ).rowcount
+    conn.commit()
+    return changed == 1
 
 
 def create_candidate(conn: sqlite3.Connection, event_id: str, prompt_id: Optional[str], allocation_id: Optional[str], work_item_id: Optional[str], endpoint_id: Optional[str], kind: str, draft: Dict[str, Any]) -> Dict[str, Any]:

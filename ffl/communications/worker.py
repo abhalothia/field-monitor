@@ -19,6 +19,7 @@ from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.service import (
     dispatch_admin_query_replies,
     process_pending_communication_media,
+    process_pending_interpretations,
     process_pending_communications,
     reconcile_outbound_messages,
     refresh_provider_health,
@@ -31,6 +32,7 @@ from ffl.communications.campaigns import (
 from ffl.communications.reflections import schedule_due_daily_reflections
 from ffl.config import FFL_DATABASE_PATH
 from ffl.communications import persistence
+from ffl.communications.gemini_communication_interpreter import GeminiCommunicationInterpreter
 from ffl.persistence.database import database_target, open_connection
 from ffl.persistence.schema import create_schema
 
@@ -44,6 +46,7 @@ def run_once(
     receipt_key: str,
     alert_sender: Optional[AlertSender] = None,
     now: Optional[datetime] = None,
+    interpreter: Optional[Any] = None,
 ) -> Dict[str, int]:
     if not receipt_key:
         raise ValueError("FFL_COMMUNICATION_RECEIPT_KEY is required for the communications worker")
@@ -58,6 +61,10 @@ def run_once(
     receipts = process_pending_communications(conn, provider, receipt_key)
     admin_query_replies = dispatch_admin_query_replies(conn, provider)
     media = process_pending_communication_media(conn, provider, receipt_key)
+    interpretation = process_pending_interpretations(
+        conn, provider, receipt_key,
+        GeminiCommunicationInterpreter() if interpreter is None else interpreter,
+    )
     daily_reflections = schedule_due_daily_reflections(conn, instant)
     scheduled = schedule_due_weekly_workflows(conn, instant)
     dispatches = dispatch_due_workflows(conn, provider, instant)
@@ -72,6 +79,9 @@ def run_once(
         "media_retained": media["retained"],
         "media_retryable": media["retryable"],
         "media_failed": media["failed"],
+        "interpretations_drafted": interpretation["drafted"],
+        "interpretations_review_required": interpretation["review_required"],
+        "interpretations_waiting_for_evidence": interpretation["waiting_for_evidence"],
         "provider_health_refreshed": int(provider_health_refreshed),
         "workflows_scheduled": len(scheduled),
         "daily_reflections_scheduled": len(daily_reflections),

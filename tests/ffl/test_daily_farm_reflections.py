@@ -182,7 +182,7 @@ def test_reviewed_multimodal_reflection_drives_farm_timeline(
     assert {row["accepted_record_id"] for row in candidate_states} == {reflection_id}
 
 
-def test_daily_reflection_accepts_an_exact_unstructured_photo_for_review(ffl_db, crop_allocation):
+def test_daily_reflection_queues_an_exact_unstructured_photo_for_sender_confirmation(ffl_db, crop_allocation):
     _admin, _farmer, _farm, _profile, endpoint, _workflow = _context(ffl_db, crop_allocation)
     run = schedule_due_daily_reflections(ffl_db, "2098-08-11T13:00:00+00:00")[0]
     record_interaction_dispatch(
@@ -208,12 +208,15 @@ def test_daily_reflection_accepts_an_exact_unstructured_photo_for_review(ffl_db,
         stored,
     )
 
-    assert outcome.kind == "review_candidate"
+    assert outcome.kind == "context_review"
     assert outcome.interaction_run_id == run.interaction_run_id
     assert ffl_db.execute(
         "SELECT COUNT(*) AS count FROM communication_farm_reflection_events",
-    ).fetchone()["count"] == 1
-    candidate = ffl_db.execute(
-        "SELECT draft_json FROM communication_candidates WHERE id = ?", (outcome.candidate_id,),
+    ).fetchone()["count"] == 0
+    assert ffl_db.execute("SELECT COUNT(*) FROM communication_candidates").fetchone()[0] == 0
+    job = ffl_db.execute(
+        "SELECT interaction_run_id, status FROM communication_interpretations WHERE event_id = ?",
+        (stored["id"],),
     ).fetchone()
-    assert "daily_farm_reflection_received" in candidate["draft_json"]
+    assert job["interaction_run_id"] == run.interaction_run_id
+    assert job["status"] == "pending"

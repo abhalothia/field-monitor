@@ -123,3 +123,11 @@ content-free sender-health snapshot. It holds only the provider name, sender
 presence/activity booleans, finite WhatsApp state, and check time. It does not
 store a sender ID, contact, URL, credential, raw provider response, consent, or
 traffic-enablement state; keep the table outside the Data API.
+
+`0038_agro_communication_interpretations.sql` adds the private, one-job-per-
+event ledger for retained image/audio interpretation. It stores opaque evidence
+references/digests and validated typed drafts only; sealed receipts remain the
+only raw-message store. A job cannot create a candidate, signal, exception, or
+farm-reflection event until later sender-confirmation and manager-review paths.
+Apply it after `0033`; it remains outside the Data API and does not enable the
+interpreter or WhatsApp traffic.

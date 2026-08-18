@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -5,6 +6,10 @@ from typing import Any, Dict, Optional, Tuple
 
 from ffl.communications import persistence
 from ffl.communications import private
+from ffl.communications.communication_interpreter import (
+    InterpretationEvidence, InterpretationRequest, InterpretationResult,
+)
+from ffl.communications.identity import resolve_communication_endpoint
 from ffl.communications.inbound import process_inbound_event
 from ffl.communications.outbox import (
     dispatch_ready_interaction,
@@ -25,6 +30,7 @@ from ffl.communications.interactions import (
 from ffl.communications.ports import CommunicationsProvider, ProviderAmbiguousError, ProviderRejectedError
 from ffl.persistence import repository
 from ffl.services import evidence, operations, season
+from ffl.services.evidence_store import evidence_store_from_environment
 
 
 WORK_PROMPT_PURPOSE = "work_prompt"
@@ -348,6 +354,179 @@ def process_pending_communication_media(
     return {"retained": retained, "retryable": retryable, "failed": failed}
 
 
+def process_pending_interpretations(
+    conn: sqlite3.Connection,
+    provider: Optional[CommunicationsProvider],
+    receipt_key: str,
+    interpreter: Any,
+) -> Dict[str, int]:
+    """Produce only sender-confirmable drafts from retained image/audio evidence.
+
+    This is intentionally downstream of media retention and upstream of every
+    candidate/canonical write.  Text and transcripts are never sent to the
+    interpreter: a no-media job is a human-review item, not a degraded model
+    request.  ``provider`` is reserved for the worker's consistent injected
+    seam; this function makes no provider I/O.
+    """
+    del provider
+    counts = {"drafted": 0, "review_required": 0, "waiting_for_evidence": 0}
+    if not getattr(interpreter, "enabled", False):
+        return counts
+    for queued in persistence.pending_interpretation_jobs(conn):
+        job = persistence.claim_interpretation_job(conn, queued["id"])
+        if job is None:
+            continue
+        # Claim returns the authoritative mutable row; retain the private
+        # joined context selected before the claim for revalidation below.
+        job = {**queued, **job}
+        outcome = _interpret_claimed_job(conn, receipt_key, interpreter, job)
+        counts[outcome] += 1
+    return counts
+
+
+def _interpret_claimed_job(conn: sqlite3.Connection, receipt_key: str, interpreter: Any, job: Dict[str, Any]) -> str:
+    """Evaluate one leased job, converting every insufficiency to review.
+
+    No exception path can create a candidate or retry a model result.  A lease
+    is cleared with a terminal review state so a malformed/failed model cannot
+    be replayed into a different draft under the same input version.
+    """
+    token = job.get("claim_token")
+    if not isinstance(token, str):
+        return "review_required"
+    refs: list[Dict[str, str]] = []
+    try:
+        if not _interpretation_authority_is_current(conn, job):
+            return _finish_review(conn, job, token, refs)
+        # A production event always has a sealed receipt.  Verify its
+        # integrity inside this private worker but deliberately discard raw
+        # text/transcript/payload before the model boundary.
+        receipt = conn.execute(
+            "SELECT ciphertext FROM communication_receipts WHERE event_id = ?", (job["event_id"],),
+        ).fetchone()
+        if receipt is not None:
+            if not receipt_key:
+                return _finish_review(conn, job, token, refs)
+            private.open_receipt(receipt_key, receipt["ciphertext"])
+        attachments = conn.execute(
+            """SELECT attachment.id, attachment.media_type, attachment.status,
+                      artifact.id AS evidence_id, artifact.content_hash, artifact.storage_reference
+               FROM communication_attachments attachment
+               LEFT JOIN communication_evidence_links link ON link.attachment_id = attachment.id
+               LEFT JOIN evidence_artifacts artifact ON artifact.id = link.evidence_artifact_id
+               WHERE attachment.event_id = ? ORDER BY attachment.created_at, attachment.id""",
+            (job["event_id"],),
+        ).fetchall()
+        if not attachments:
+            return _finish_review(conn, job, token, refs)
+        if any(row["status"] == "unavailable" for row in attachments):
+            persistence.finish_interpretation_job(
+                conn, job["id"], token, status="waiting_for_evidence", evidence_refs=refs,
+            )
+            return "waiting_for_evidence"
+        if any(row["status"] != "retained" or not row["evidence_id"] for row in attachments):
+            return _finish_review(conn, job, token, refs)
+        store = evidence_store_from_environment()
+        media: list[InterpretationEvidence] = []
+        for attachment in attachments:
+            # ``InterpretationEvidence`` is the canonical allow-list and
+            # byte-size guard; unsupported retained media remains human-only.
+            content = store.get_content_addressed(
+                attachment["storage_reference"], attachment["content_hash"],
+            )
+            item = InterpretationEvidence(attachment["evidence_id"], attachment["media_type"], content)
+            media.append(item)
+            refs.append({
+                "evidence_id": item.evidence_id, "media_type": item.media_type,
+                "sha256": item.sha256,
+            })
+        request = InterpretationRequest(
+            event_id=job["event_id"], allocation_id=job["allocation_id"],
+            actor_role=_actor_role(conn, job), evidence=tuple(media),
+        )
+        result = interpreter.interpret(request)
+        if type(result) is not InterpretationResult:
+            return _finish_review(conn, job, token, refs)
+        projection = _draft_projection(result)
+        evidence_digest = hashlib.sha256(
+            json.dumps(refs, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        input_digest = hashlib.sha256(
+            json.dumps({"event_id": job["event_id"], "allocation_id": job["allocation_id"],
+                        "actor_role": request.actor_role, "evidence_digest": evidence_digest},
+                       sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        output_digest = hashlib.sha256(
+            json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        persistence.finish_interpretation_job(
+            conn, job["id"], token, status="awaiting_confirmation", evidence_refs=refs,
+            evidence_digest=evidence_digest, input_digest=input_digest, output_digest=output_digest,
+            draft_json=projection, interpreter_version=result.adapter_version, model=result.model,
+        )
+        return "drafted"
+    except Exception:
+        return _finish_review(conn, job, token, refs)
+
+
+def _finish_review(conn: sqlite3.Connection, job: Dict[str, Any], token: str, refs: list[Dict[str, str]]) -> str:
+    persistence.finish_interpretation_job(
+        conn, job["id"], token, status="review_required", evidence_refs=refs,
+    )
+    return "review_required"
+
+
+def _interpretation_authority_is_current(conn: sqlite3.Connection, job: Dict[str, Any]) -> bool:
+    """Re-resolve profile, endpoint, role, and allocation just before AI I/O."""
+    resolution = resolve_communication_endpoint(
+        conn, job["provider"], job["address"], job["portal_id"], job["allocation_id"],
+        received_at=job["received_at"],
+    )
+    allowed = {"eligible_farmer", "eligible_field_worker"}
+    return (
+        resolution.state in allowed
+        and resolution.person_id == job["actor_person_id"]
+        and resolution.endpoint_id == job["endpoint_id"]
+        and resolution.allocation_ids == (job["allocation_id"],)
+    )
+
+
+def _actor_role(conn: sqlite3.Connection, job: Dict[str, Any]) -> str:
+    row = conn.execute(
+        """SELECT membership.portal_role FROM portal_memberships membership
+           JOIN communication_profiles profile ON profile.portal_id = membership.portal_id
+             AND profile.person_id = membership.person_id
+           WHERE profile.id = ? AND membership.person_id = ? AND membership.membership_status = 'active'""",
+        (job["profile_id"], job["actor_person_id"]),
+    ).fetchone()
+    if row is None or row["portal_role"] not in {"farmer", "field_worker"}:
+        raise ValueError("interpretation actor is no longer eligible")
+    return str(row["portal_role"])
+
+
+def _draft_projection(result: InterpretationResult) -> Dict[str, Any]:
+    """Serialize only the already validated, code-rendered typed draft."""
+    draft = result.draft
+    preference = draft.communication_preference
+    return {
+        "summary": draft.summary,
+        "crop_stage": draft.crop_stage,
+        "work_change": draft.work_change,
+        "condition": draft.condition,
+        "problem_type": draft.problem_type,
+        "work_status": draft.work_status,
+        "support_requested": draft.support_requested,
+        "citations": {key: list(value) for key, value in draft.citations.items()},
+        "uncertainties": [{"code": item.code, "citations": list(item.citations)} for item in draft.uncertainties],
+        "confidence": draft.confidence,
+        "communication_preference": None if preference is None else {
+            "kind": preference.kind, "value": preference.value,
+        },
+        "requires_sender_confirmation": draft.requires_sender_confirmation,
+        "requires_admin_publication": draft.requires_admin_publication,
+    }
+
+
 def reconcile_outbound_messages(conn: sqlite3.Connection, provider: CommunicationsProvider) -> int:
     """Resolve ambiguous sends without ever re-sending a logical work prompt."""
     reconciled = reconcile_outbox_messages(conn, provider)
@@ -546,6 +725,13 @@ def retain_inbound_attachment(
     artifact = evidence.retain_evidence(
         conn, content, media_type, original_filename=None, source_uri=None,
         created_by_person_id=row["person_id"], directory=directory,
+    )
+    # Provider envelopes use coarse labels (for example ``attachments``).
+    # Once bytes are retained, the evidence artifact's validated MIME type is
+    # the only media classification permitted at the interpretation boundary.
+    conn.execute(
+        "UPDATE communication_attachments SET media_type = ? WHERE id = ?",
+        (artifact.media_type, attachment_id),
     )
     persistence.link_retained_evidence(conn, attachment_id, artifact.id)
     return artifact.id
