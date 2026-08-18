@@ -16,6 +16,7 @@ from ffl.communications.fake import FakeLoopMessageProvider
 from ffl.communications.interactions import context_token_for_run, find_interaction_for_dispatch_callback, interaction_run
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.loopmessage_client import LoopMessageApiClient
+from ffl.communications.provider_health import sender_fingerprint
 from ffl.communications.outbox import (
     _valid_parameters,
     dispatch_due_workflows,
@@ -37,6 +38,11 @@ from ffl.communications.workflows import (
     publish_workflow_version,
 )
 from ffl.persistence import repository
+
+
+@pytest.fixture(autouse=True)
+def _provider_health_fingerprint_key(monkeypatch):
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "t" * 32)
 
 
 @pytest.fixture
@@ -185,11 +191,12 @@ def test_proven_real_provider_dispatches_only_ordinary_internal_copy(dispatch_co
     persistence.record_provider_health(
         dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
         whatsapp_state="active", checked_at=now.isoformat(),
+        sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
     )
 
     result = dispatch_ready_interaction(
         dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
-        now, context_token=dispatch_context.run.context_token,
+        now, context_token=dispatch_context.run.context_token, clock=lambda: now,
     )
 
     assert result.status == "dispatched"
@@ -227,11 +234,12 @@ def test_proven_workflow_never_calls_a_campaign_or_provider_template_url(dispatc
     persistence.record_provider_health(
         dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
         whatsapp_state="active", checked_at=now.isoformat(),
+        sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
     )
 
     result = dispatch_ready_interaction(
         dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
-        now, context_token=dispatch_context.run.context_token,
+        now, context_token=dispatch_context.run.context_token, clock=lambda: now,
     )
 
     assert result.status == "dispatched"
@@ -300,6 +308,7 @@ def test_final_reservation_rechecks_real_provider_health_before_ordinary_io(
     persistence.record_provider_health(
         dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
         whatsapp_state="active", checked_at=now.isoformat(),
+        sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
     )
     real_final_gate = persistence.claim_outbox_final_send
 
@@ -307,13 +316,14 @@ def test_final_reservation_rechecks_real_provider_health_before_ordinary_io(
         persistence.record_provider_health(
             conn, provider.name, sender_found=True, sender_active=False,
             whatsapp_state="outage", checked_at=now.isoformat(),
+            sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
         )
         return real_final_gate(conn, interaction_run_id)
 
     monkeypatch.setattr(persistence, "claim_outbox_final_send", downgrade_health_during_final_reservation)
     result = dispatch_ready_interaction(
         dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
-        now, context_token=dispatch_context.run.context_token,
+        now, context_token=dispatch_context.run.context_token, clock=lambda: now,
     )
 
     assert result.status == "unknown"
@@ -602,6 +612,148 @@ def test_provider_returned_unknown_with_message_id_is_reconcilable(dispatch_cont
     assert reconcile_outbox_messages(dispatch_context.conn, provider) == 1
     assert dispatch_context.conn.execute("SELECT status FROM communication_outbox").fetchone()["status"] == "dispatched"
     assert len(provider.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    (
+        object(),
+        {"provider_message_id": "not-a-result", "status": "accepted"},
+        SendResult("", "accepted"),
+        SendResult("fake-message-1", "not-a-provider-status"),
+    ),
+)
+def test_malformed_post_reservation_provider_result_is_terminal_unknown(dispatch_context, malformed):
+    class MalformedResultProvider(FakeLoopMessageProvider):
+        def send_message(self, *args, **kwargs):
+            super().send_message(*args, **kwargs)
+            return malformed
+
+    provider = MalformedResultProvider()
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        datetime(2026, 8, 10, 4, 0, tzinfo=timezone.utc),
+        context_token=dispatch_context.run.context_token,
+    )
+
+    assert result.status == "unknown"
+    assert len(provider.sent) == 1
+    assert dispatch_context.conn.execute(
+        "SELECT status FROM communication_outbox WHERE interaction_run_id = ?",
+        (dispatch_context.run.interaction_run_id,),
+    ).fetchone()["status"] == "unknown"
+
+
+def test_real_send_samples_live_clock_instead_of_worker_schedule_time(dispatch_context, monkeypatch):
+    class CapturingApiClient:
+        def __init__(self):
+            self.requests = []
+
+        def send_message(self, request):
+            self.requests.append(request)
+            return SendResult("ordinary-message-live-clock", "accepted")
+
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "k" * 32)
+    provider = LoopMessageProvider(
+        organization_api_key="configured-loopmessage-key",
+        sender_id="configured-whatsapp-sender",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="verified-contract-evidence",
+        ordinary_proactive_proof="conversation-window-proven",
+        ordinary_proactive_proof_ref="reviewed-proof-1",
+        api_client=CapturingApiClient(),
+    )
+    live = datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc)
+    persistence.record_provider_health(
+        dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
+        whatsapp_state="active", checked_at=live.isoformat(),
+        sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
+    )
+
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        datetime(2026, 8, 10, 11, 30, tzinfo=timezone.utc),
+        context_token=dispatch_context.run.context_token,
+        clock=lambda: live,
+    )
+
+    assert result.status == "dispatched"
+
+
+def test_real_send_resamples_clock_after_final_reservation(dispatch_context, monkeypatch):
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "k" * 32)
+    provider = LoopMessageProvider(
+        organization_api_key="configured-loopmessage-key",
+        sender_id="configured-whatsapp-sender",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="verified-contract-evidence",
+        ordinary_proactive_proof="conversation-window-proven",
+        ordinary_proactive_proof_ref="reviewed-proof-1",
+    )
+    checked = datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc)
+    persistence.record_provider_health(
+        dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
+        whatsapp_state="active", checked_at=checked.isoformat(),
+        sender_fingerprint=sender_fingerprint(provider.name, provider.sender_id),
+    )
+    samples = iter((checked, checked, checked, checked + timedelta(minutes=11)))
+
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        checked, context_token=dispatch_context.run.context_token, clock=lambda: next(samples),
+    )
+
+    assert result.status == "unknown"
+
+
+def test_real_send_rejects_health_bound_to_a_different_sender(dispatch_context, monkeypatch):
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "k" * 32)
+    provider = LoopMessageProvider(
+        organization_api_key="configured-loopmessage-key",
+        sender_id="configured-whatsapp-sender",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="verified-contract-evidence",
+        ordinary_proactive_proof="conversation-window-proven",
+        ordinary_proactive_proof_ref="reviewed-proof-1",
+    )
+    now = datetime(2026, 8, 10, 4, 0, tzinfo=timezone.utc)
+    persistence.record_provider_health(
+        dispatch_context.conn, provider.name, sender_found=True, sender_active=True,
+        whatsapp_state="active", checked_at=now.isoformat(), sender_fingerprint="0" * 64,
+    )
+
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        now, context_token=dispatch_context.run.context_token, clock=lambda: now,
+    )
+
+    assert result.status == "suppressed"
+    assert result.reason == "provider_health_not_current"
+
+
+@pytest.mark.parametrize("proof_ref", ("", "   ", "\t"))
+def test_real_provider_rejects_blank_or_whitespace_only_proof_reference(dispatch_context, proof_ref):
+    provider = LoopMessageProvider(
+        organization_api_key="configured-loopmessage-key",
+        sender_id="configured-whatsapp-sender",
+        whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified",
+        whatsapp_capability_proof_ref="reviewed-sandbox-proof",
+        ordinary_proactive_proof="conversation-window-proven",
+        ordinary_proactive_proof_ref=proof_ref,
+    )
+
+    result = dispatch_ready_interaction(
+        dispatch_context.conn, provider, dispatch_context.run.interaction_run_id,
+        datetime(2026, 8, 10, 4, 0, tzinfo=timezone.utc),
+        context_token=dispatch_context.run.context_token,
+    )
+
+    assert result.status == "suppressed"
+    assert result.reason == "ordinary_workflow_transport_not_enabled"
 
 
 def test_atomic_claim_allows_only_one_connection_to_dispatch(dispatch_context, tmp_path):

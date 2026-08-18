@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hmac
 import json
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 import unicodedata
 
 from ffl.communications import persistence
@@ -24,10 +24,12 @@ from ffl.communications.interactions import (
     update_interaction_dispatch_status,
 )
 from ffl.communications.policy import may_dispatch
+from ffl.communications.provider_health import sender_fingerprint
 from ffl.communications.ports import (
     CommunicationsProvider,
     ProviderAmbiguousError,
     ProviderRejectedError,
+    SendResult,
 )
 from ffl.services.agent_execution import agent_workflow_send_allowed
 
@@ -47,15 +49,18 @@ def dispatch_ready_interaction(
     now: Union[datetime, str],
     *,
     context_token: Optional[str] = None,
+    clock: Optional[Callable[[], datetime]] = None,
 ) -> DispatchResult:
     """Dispatch one ready interaction, never blindly repeating a provider call."""
-    return _dispatch_interaction(conn, provider, run_id, now, context_token=context_token)
+    return _dispatch_interaction(conn, provider, run_id, now, context_token=context_token, clock=clock)
 
 
 def dispatch_due_workflows(
     conn,
     provider: CommunicationsProvider,
     now: Union[datetime, str],
+    *,
+    clock: Optional[Callable[[], datetime]] = None,
 ) -> Tuple[DispatchResult, ...]:
     """Attempt each already-created weekly workflow interaction exactly once.
 
@@ -72,7 +77,9 @@ def dispatch_due_workflows(
            ORDER BY workflow_run.created_at, workflow_run.id""",
     ).fetchall()
     return tuple(
-        _dispatch_interaction(conn, provider, row["interaction_run_id"], now, context_token=None)
+        _dispatch_interaction(
+            conn, provider, row["interaction_run_id"], now, context_token=None, clock=clock,
+        )
         for row in rows
     )
 
@@ -151,8 +158,14 @@ def _dispatch_interaction(
     now: Union[datetime, str],
     *,
     context_token: Optional[str],
+    clock: Optional[Callable[[], datetime]],
 ) -> DispatchResult:
-    instant = _instant(now)
+    # ``now`` is the scheduler's capture and intentionally never authorizes a
+    # provider call.  Every mutable authority decision below samples the live
+    # production clock instead.
+    del now
+    authority_clock = _clock(clock)
+    instant = _current_instant(authority_clock)
     run = interaction_run(conn, run_id)
     entry, _created = persistence.create_outbox_entry(conn, run.id, run.legacy_prompt_id)
     if entry["status"] != "pending":
@@ -201,6 +214,7 @@ def _dispatch_interaction(
     # immediately before the irreversible provider call.  A suppressing
     # opt-out wins and no provider request is made.
     current = persistence.outbox_entry(conn, run.id)
+    instant = _current_instant(authority_clock)
     details = _dispatch_details(conn, provider, run.id, instant)
     if current is None or current["status"] != "dispatching" or details is None:
         if current is not None and current["status"] == "dispatching":
@@ -241,6 +255,33 @@ def _dispatch_interaction(
     # send gate. An exact scoped opt-out can suppress only while unreserved;
     # once this commits the single provider attempt is auditable and cannot be
     # truthfully reported as suppressed.
+    # Take a fresh sample immediately before the final reservation: this must
+    # not inherit a worker scheduling timestamp or an earlier policy read.
+    instant = _current_instant(authority_clock)
+    if not _agent_group_allowed(conn, run.id, instant):
+        persisted = persistence.update_outbox_entry(
+            conn, run.id, "suppressed", policy_code="group_membership_inactive",
+        )
+        _sync_legacy_prompt(conn, persisted, "failed")
+        return DispatchResult(run.id, "suppressed", reason=persisted["policy_code"])
+    details = _dispatch_details(conn, provider, run.id, instant)
+    if details is None:
+        persisted = persistence.update_outbox_entry(conn, run.id, "suppressed", policy_code="dispatch_not_allowed")
+        _sync_legacy_prompt(conn, persisted, "failed")
+        return DispatchResult(run.id, "suppressed", reason=persisted["policy_code"])
+    policy, template, endpoint, parameters = details
+    rendered = _render_template_body(template["body"], parameters)
+    if (
+        not policy["allowed"]
+        or rendered is None
+        or not _current_provider_health_allows_ordinary_send(conn, provider, instant)
+    ):
+        code = policy["code"] if not policy["allowed"] else (
+            "template_body_invalid" if rendered is None else "provider_health_not_current"
+        )
+        persisted = persistence.update_outbox_entry(conn, run.id, "suppressed", policy_code=code)
+        _sync_legacy_prompt(conn, persisted, "failed")
+        return DispatchResult(run.id, "suppressed", reason=persisted["policy_code"])
     if not persistence.claim_outbox_final_send(conn, run.id):
         current = persistence.outbox_entry(conn, run.id)
         if current is None:
@@ -251,17 +292,21 @@ def _dispatch_interaction(
     # authority just before I/O. A failure after reservation is unknown rather
     # than suppressed: a future worker must never reinterpret this durable
     # attempt as permission to resend.
-    details = _dispatch_details(conn, provider, run.id, instant)
-    if details is None:
-        return _reserved_dispatch_is_unknown(conn, run.id)
-    policy, template, endpoint, parameters = details
-    rendered = _render_template_body(template["body"], parameters)
-    if (
-        not policy["allowed"]
-        or rendered is None
-        or not _agent_group_allowed(conn, run.id, instant)
-        or not _current_provider_health_allows_ordinary_send(conn, provider, instant)
-    ):
+    try:
+        instant = _current_instant(authority_clock)
+        details = _dispatch_details(conn, provider, run.id, instant)
+        if details is None:
+            return _reserved_dispatch_is_unknown(conn, run.id)
+        policy, template, endpoint, parameters = details
+        rendered = _render_template_body(template["body"], parameters)
+        if (
+            not policy["allowed"]
+            or rendered is None
+            or not _agent_group_allowed(conn, run.id, instant)
+            or not _current_provider_health_allows_ordinary_send(conn, provider, instant)
+        ):
+            return _reserved_dispatch_is_unknown(conn, run.id)
+    except Exception:
         return _reserved_dispatch_is_unknown(conn, run.id)
     try:
         sent = provider.send_message(
@@ -287,25 +332,31 @@ def _dispatch_interaction(
         _sync_legacy_prompt(conn, persisted, "unknown")
         return DispatchResult(run.id, "unknown")
 
-    dispatch_status = sent.status if sent.status in {"accepted", "scheduled", "delivered", "failed", "unknown"} else "accepted"
-    record_interaction_dispatch(conn, run.id, sent.provider_message_id, status=dispatch_status)
-    if dispatch_status == "unknown":
+    # A network call has happened.  Every result-access/validation error is
+    # therefore ambiguous, including an adapter bug that returns the wrong
+    # type or a provider status FFL does not explicitly recognize.
+    try:
+        provider_message_id, dispatch_status = _validated_provider_send_result(sent)
+        record_interaction_dispatch(conn, run.id, provider_message_id, status=dispatch_status)
+        if dispatch_status == "unknown":
+            persisted = persistence.update_outbox_entry(
+                conn, run.id, "unknown", provider_message_id=provider_message_id,
+            )
+            _sync_legacy_prompt(conn, persisted, "unknown")
+            return DispatchResult(run.id, "unknown", provider_message_id)
+        if dispatch_status == "failed":
+            persisted = persistence.update_outbox_entry(
+                conn, run.id, "failed", provider_message_id=provider_message_id,
+            )
+            _sync_legacy_prompt(conn, persisted, "failed")
+            return DispatchResult(run.id, "failed", provider_message_id)
         persisted = persistence.update_outbox_entry(
-            conn, run.id, "unknown", provider_message_id=sent.provider_message_id,
+            conn, run.id, "dispatched", provider_message_id=provider_message_id,
         )
-        _sync_legacy_prompt(conn, persisted, "unknown")
-        return DispatchResult(run.id, "unknown", sent.provider_message_id)
-    if dispatch_status == "failed":
-        persisted = persistence.update_outbox_entry(
-            conn, run.id, "failed", provider_message_id=sent.provider_message_id,
-        )
-        _sync_legacy_prompt(conn, persisted, "failed")
-        return DispatchResult(run.id, "failed", sent.provider_message_id)
-    persisted = persistence.update_outbox_entry(
-        conn, run.id, "dispatched", provider_message_id=sent.provider_message_id,
-    )
-    _sync_legacy_prompt(conn, persisted, dispatch_status)
-    return DispatchResult(run.id, "dispatched", sent.provider_message_id)
+        _sync_legacy_prompt(conn, persisted, dispatch_status)
+        return DispatchResult(run.id, "dispatched", provider_message_id)
+    except Exception:
+        return _reserved_dispatch_is_unknown(conn, run.id)
 
 
 def _agent_group_allowed(conn, interaction_run_id: str, now: datetime) -> bool:
@@ -458,12 +509,50 @@ def _current_provider_health_allows_ordinary_send(
         return False
     if health["whatsapp_state"] != "active":
         return False
+    expected_fingerprint = sender_fingerprint(provider.name, getattr(provider, "sender_id", None))
+    actual_fingerprint = health.get("sender_fingerprint")
+    if (
+        expected_fingerprint is None
+        or not isinstance(actual_fingerprint, str)
+        or not hmac.compare_digest(actual_fingerprint, expected_fingerprint)
+    ):
+        return False
     try:
         checked_at = _instant(health["checked_at"])
     except (KeyError, TypeError, ValueError):
         return False
     age = now - checked_at
     return timedelta(0) <= age <= timedelta(minutes=10)
+
+
+def _validated_provider_send_result(sent: object) -> Tuple[str, str]:
+    """Accept only the finite post-reservation provider result contract."""
+    if type(sent) is not SendResult:
+        raise ValueError("provider result type is invalid")
+    provider_message_id = getattr(sent, "provider_message_id")
+    status = getattr(sent, "status")
+    if (
+        not isinstance(provider_message_id, str)
+        or not provider_message_id
+        or len(provider_message_id) > 200
+        or any(ord(character) < 32 for character in provider_message_id)
+    ):
+        raise ValueError("provider result message id is invalid")
+    if status not in {"accepted", "scheduled", "delivered", "failed", "unknown"}:
+        raise ValueError("provider result status is invalid")
+    return provider_message_id, status
+
+
+def _clock(clock: Optional[Callable[[], datetime]]) -> Callable[[], datetime]:
+    return _utc_now if clock is None else clock
+
+
+def _current_instant(clock: Callable[[], datetime]) -> datetime:
+    return _instant(clock())
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def _context_token_for_dispatch(

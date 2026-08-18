@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -6,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from ffl.communications import persistence
+from ffl.communications.provider_health import sender_fingerprint
 from ffl.communications import private
 from ffl.communications.communication_interpreter import (
     InterpretationEvidence, InterpretationRequest, InterpretationResult,
@@ -190,10 +192,11 @@ def receive_webhook(
 def refresh_provider_health(conn: sqlite3.Connection, provider: CommunicationsProvider) -> bool:
     """Reduce a private sender lookup to a content-free operational snapshot."""
     sender_id = getattr(provider, "sender_id", None)
+    binding = sender_fingerprint(provider.name, sender_id)
     if not isinstance(sender_id, str) or not sender_id:
         persistence.record_provider_health(
             conn, provider.name, sender_found=False, sender_active=False,
-            whatsapp_state="unknown",
+            whatsapp_state="unknown", sender_fingerprint=binding,
         )
         return False
     try:
@@ -201,16 +204,18 @@ def refresh_provider_health(conn: sqlite3.Connection, provider: CommunicationsPr
     except Exception:
         persistence.record_provider_health(
             conn, provider.name, sender_found=False, sender_active=False,
-            whatsapp_state="unknown",
+            whatsapp_state="unknown", sender_fingerprint=binding,
         )
         return False
     status = getattr(details, "status", "unknown")
     channel = getattr(details, "channel", None)
-    sender_active = status == "active" and channel == "whatsapp"
+    returned_sender_id = getattr(details, "sender_id", None)
+    sender_matches = isinstance(returned_sender_id, str) and hmac.compare_digest(returned_sender_id, sender_id)
+    sender_active = sender_matches and status == "active" and channel == "whatsapp"
     whatsapp_state = "active" if sender_active else "outage" if status == "inactive" else "unknown"
     persistence.record_provider_health(
         conn, provider.name, sender_found=True, sender_active=sender_active,
-        whatsapp_state=whatsapp_state,
+        whatsapp_state=whatsapp_state, sender_fingerprint=binding,
     )
     return sender_active
 

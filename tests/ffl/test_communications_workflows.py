@@ -374,6 +374,7 @@ def test_noncurrent_membership_is_rechecked_before_group_workflow_dispatch(
     provider = FakeLoopMessageProvider()
     dispatches = dispatch_due_workflows(
         workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
     )
 
     assert {item.status for item in dispatches} == {"suppressed"}
@@ -421,6 +422,7 @@ def test_noncurrent_membership_is_rechecked_immediately_before_final_send_reserv
     provider = FakeLoopMessageProvider()
     dispatches = dispatch_due_workflows(
         workflow_context.conn, provider, "2026-08-10T04:00:00+00:00",
+        clock=lambda: datetime(2026, 8, 10, 4, tzinfo=timezone.utc),
     )
 
     assert {item.status for item in dispatches} == {"suppressed"}

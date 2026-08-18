@@ -84,9 +84,7 @@ def test_readiness_route_exposes_only_redacted_persisted_provider_health(tmp_pat
         ).json()
 
         assert report["provider"] == {
-            "sender_found": True,
-            "sender_active": False,
-            "whatsapp_state": "degradation",
+            "health_current": False,
         }
         rendered = json.dumps(report)
         for protected in (

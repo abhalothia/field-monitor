@@ -22,6 +22,7 @@ FFL_DATABASE_PATH=/srv/ffl/data/ffl.db
 FFL_EVIDENCE_DIR=/srv/ffl/evidence
 FFL_COMMUNICATION_RECEIPT_KEY=<private receipt key>
 FFL_COMMUNICATION_CONTEXT_TOKEN_KEY=<32+ byte private deterministic context-token key>
+FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY=<independent 32+ byte sender-health HMAC key>
 FFL_LOOPMESSAGE_ORGANIZATION_API_KEY=<organization API key>
 FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION=<dedicated provider webhook authorization value>
 FFL_LOOPMESSAGE_SENDER_ID=<exact WhatsApp-capable Fortune sender-name id>
@@ -48,7 +49,10 @@ immutable validation reference. A true flag by itself does nothing.
 
 The organization key, sender ID, enabled flag, proof literal, proof reference,
 direct webhook authorization, receipt key, context-token key, and private
-worker must be present. An absent or failed fact fails closed.
+worker must be present. The sender-health HMAC key must be an independent 32+
+byte deployment secret; it binds a fresh active worker snapshot to the exact
+configured sender without persisting or exposing that sender. An absent or
+failed fact fails closed.
 
 ## Direct provider ingress
 

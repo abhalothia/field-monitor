@@ -168,3 +168,10 @@ interpretation draft. It is independently applicable after the existing
 inbound-outcome table, follows the coordinated group migration `0040`, and
 does not create a review item, candidate, reflection event, or farm-truth
 write.
+
+`0042_agro_communication_sender_bound_provider_health.sql` adds an opaque,
+deployment-keyed HMAC binding to the private sender-health snapshot. Existing
+unbound snapshots deliberately fail closed until the private worker refreshes
+them. The migration stores neither sender, provider response, timestamp
+exposure, credential, nor traffic-enablement state; it remains outside the
+Data API.

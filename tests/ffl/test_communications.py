@@ -368,6 +368,19 @@ def test_private_worker_records_only_redacted_sender_health(tmp_path):
             assert protected not in rendered
 
 
+def test_health_refresh_uses_a_domain_separated_sender_binding(tmp_path, monkeypatch):
+    from ffl.communications.provider_health import sender_fingerprint
+
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "s" * 32)
+    for _client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
+        assert refresh_provider_health(conn, provider) is True
+        snapshot = persistence.provider_health(conn, provider.name)
+
+        assert snapshot is not None
+        assert snapshot["sender_fingerprint"] == sender_fingerprint(provider.name, provider.sender_id)
+        assert snapshot["sender_fingerprint"] != sender_fingerprint("other-provider", provider.sender_id)
+
+
 def test_legacy_work_prompt_rechecks_scoped_policy_before_provider_call(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         conn.execute(

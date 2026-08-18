@@ -66,7 +66,7 @@ class LoopMessageProvider:
             and self.whatsapp_channel_enabled
             and self.sender_id
             and self.whatsapp_capability_proof == "sandbox-verified"
-            and self.whatsapp_capability_proof_ref
+            and _nonblank(self.whatsapp_capability_proof_ref)
         )
 
     @property
@@ -91,7 +91,7 @@ class LoopMessageProvider:
         return bool(
             self.whatsapp_transport_enabled
             and self.ordinary_proactive_proof == "conversation-window-proven"
-            and self.ordinary_proactive_proof_ref
+            and _nonblank(self.ordinary_proactive_proof_ref)
         )
 
     @property
@@ -270,6 +270,10 @@ class LoopMessageProvider:
 
 def _sender_fingerprint(sender: str) -> str:
     return hashlib.sha256(("loopmessage:sender:" + sender).encode("utf-8")).hexdigest()
+
+
+def _nonblank(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _is_e164_phone(value: str) -> bool:

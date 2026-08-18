@@ -367,6 +367,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             whatsapp_state TEXT NOT NULL CHECK (
                 whatsapp_state IN ('active', 'degradation', 'outage', 'unknown')
             ),
+            sender_fingerprint TEXT,
             checked_at TEXT NOT NULL,
             CHECK (sender_active = 0 OR sender_found = 1)
         );
@@ -741,6 +742,10 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "communication_receipts", "lease_expires_at TEXT")
     _add_column(conn, "communication_interpretations", "attempt_started_at TEXT")
     _add_column(conn, "communication_outbox", "final_send_reserved_at TEXT")
+    # Legacy snapshots cannot prove which configured sender was checked. They
+    # stay readable for operator diagnosis, but all production send/readiness
+    # gates fail closed until the worker refreshes the HMAC binding.
+    _add_column(conn, "communication_provider_health", "sender_fingerprint TEXT")
     _migrate_inbound_outcome_declines(conn)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_prompts_logical_action ON communication_prompts(logical_action_key) WHERE logical_action_key IS NOT NULL")
     # Repair previews created before reflection review atomically closed its
@@ -1730,6 +1735,7 @@ def record_provider_health(
     sender_active: bool,
     whatsapp_state: str,
     checked_at: Optional[str] = None,
+    sender_fingerprint: Optional[str] = None,
 ) -> None:
     """Store the worker's content-free sender evidence, replacing only its snapshot."""
     if not isinstance(provider, str) or not provider or len(provider) > 100:
@@ -1740,17 +1746,23 @@ def record_provider_health(
         raise ValueError("active provider sender must be found")
     if whatsapp_state not in {"active", "degradation", "outage", "unknown"}:
         raise ValueError("provider health WhatsApp state is invalid")
+    if sender_fingerprint is not None and (
+        not isinstance(sender_fingerprint, str)
+        or re.fullmatch(r"[0-9a-f]{64}", sender_fingerprint) is None
+    ):
+        raise ValueError("provider health sender fingerprint is invalid")
     observed_at = checked_at or datetime.now(timezone.utc).isoformat()
     conn.execute(
         """INSERT INTO communication_provider_health
-           (provider, sender_found, sender_active, whatsapp_state, checked_at)
-           VALUES (?, ?, ?, ?, ?)
+           (provider, sender_found, sender_active, whatsapp_state, sender_fingerprint, checked_at)
+           VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(provider) DO UPDATE SET
              sender_found = excluded.sender_found,
              sender_active = excluded.sender_active,
              whatsapp_state = excluded.whatsapp_state,
+             sender_fingerprint = excluded.sender_fingerprint,
              checked_at = excluded.checked_at""",
-        (provider, int(sender_found), int(sender_active), whatsapp_state, observed_at),
+        (provider, int(sender_found), int(sender_active), whatsapp_state, sender_fingerprint, observed_at),
     )
     conn.commit()
 
@@ -1758,7 +1770,7 @@ def record_provider_health(
 def provider_health(conn: sqlite3.Connection, provider: str) -> Optional[Dict[str, Any]]:
     """Return only content-free provider evidence suitable for readiness reduction."""
     row = conn.execute(
-        """SELECT provider, sender_found, sender_active, whatsapp_state, checked_at
+        """SELECT provider, sender_found, sender_active, whatsapp_state, sender_fingerprint, checked_at
            FROM communication_provider_health WHERE provider = ?""",
         (provider,),
     ).fetchone()
@@ -1769,6 +1781,7 @@ def provider_health(conn: sqlite3.Connection, provider: str) -> Optional[Dict[st
         "sender_found": bool(row["sender_found"]),
         "sender_active": bool(row["sender_active"]),
         "whatsapp_state": row["whatsapp_state"],
+        "sender_fingerprint": row["sender_fingerprint"],
         "checked_at": row["checked_at"],
     }
 

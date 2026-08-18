@@ -9,7 +9,11 @@ addresses, receipt material, provider IDs, or message content.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import hmac
 from typing import Any, Dict, List, Mapping, Optional
+
+from ffl.communications.provider_health import sender_fingerprint
 
 
 _SANDBOX_PROOF = "sandbox-verified"
@@ -36,9 +40,8 @@ class WhatsAppReadinessConfig:
     whatsapp_capability_proof_reference_configured: bool
     private_worker_attested: bool
     ordinary_workflow_transport_supported: bool = False
-    sender_found: bool = False
-    sender_active: bool = False
-    whatsapp_state: str = "unknown"
+    ordinary_workflow_health_required: bool = False
+    provider_health_sender_fingerprint: Optional[str] = None
 
     @classmethod
     def from_loopmessage_provider(
@@ -76,12 +79,20 @@ class WhatsAppReadinessConfig:
             ordinary_workflow_transport_supported=bool(
                 getattr(provider, "ordinary_workflow_transport_enabled", False)
             ),
+            ordinary_workflow_health_required=bool(
+                getattr(provider, "ordinary_workflow_health_required", False)
+            ),
+            provider_health_sender_fingerprint=sender_fingerprint(
+                getattr(provider, "name", "loopmessage"), getattr(provider, "sender_id", None),
+            ),
         )
 
 
 def whatsapp_readiness(
     config: WhatsAppReadinessConfig,
     provider_health: Optional[Mapping[str, Any]] = None,
+    *,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Return the manager-safe status for real inbound and outbound traffic.
 
@@ -107,15 +118,21 @@ def whatsapp_readiness(
     outbound_gaps = list(inbound_gaps)
     if inbound_eligible and not config.ordinary_workflow_transport_supported:
         outbound_gaps.append("ordinary_workflow_transport_not_enabled")
+    health_current = _provider_health_current(
+        provider_health,
+        expected_fingerprint=config.provider_health_sender_fingerprint,
+        now=now,
+    )
+    if (
+        inbound_eligible
+        and config.ordinary_workflow_transport_supported
+        and config.ordinary_workflow_health_required
+        and not health_current
+    ):
+        outbound_gaps.append("provider_health_not_current")
     outbound_eligible = not outbound_gaps
     return {
-        "provider": _provider_evidence(
-            provider_health if provider_health is not None else {
-                "sender_found": config.sender_found,
-                "sender_active": config.sender_active,
-                "whatsapp_state": config.whatsapp_state,
-            }
-        ),
+        "provider": {"health_current": health_current},
         "transport": "whatsapp_only",
         "status": "ready" if outbound_eligible else (
             "inbound_ready" if inbound_eligible else "blocked"
@@ -150,22 +167,32 @@ def _is_configured(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _provider_evidence(provider_health: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Reduce persisted worker evidence to the only readiness-safe facts."""
-    if not isinstance(provider_health, Mapping):
-        return {"sender_found": False, "sender_active": False, "whatsapp_state": "unknown"}
-    sender_found = provider_health.get("sender_found")
-    sender_active = provider_health.get("sender_active")
-    whatsapp_state = provider_health.get("whatsapp_state")
+def _provider_health_current(
+    provider_health: Optional[Mapping[str, Any]], *, expected_fingerprint: Optional[str], now: Optional[datetime],
+) -> bool:
+    """Privately verify the exact configured sender's fresh active snapshot."""
+    if not isinstance(provider_health, Mapping) or not isinstance(expected_fingerprint, str):
+        return False
     if (
-        not isinstance(sender_found, bool)
-        or not isinstance(sender_active, bool)
-        or whatsapp_state not in {"active", "degradation", "outage", "unknown"}
-        or (sender_active and not sender_found)
+        provider_health.get("sender_found") is not True
+        or provider_health.get("sender_active") is not True
+        or provider_health.get("whatsapp_state") != "active"
     ):
-        return {"sender_found": False, "sender_active": False, "whatsapp_state": "unknown"}
-    return {
-        "sender_found": sender_found,
-        "sender_active": sender_active,
-        "whatsapp_state": whatsapp_state,
-    }
+        return False
+    actual_fingerprint = provider_health.get("sender_fingerprint")
+    if not isinstance(actual_fingerprint, str) or not hmac.compare_digest(actual_fingerprint, expected_fingerprint):
+        return False
+    checked_at = provider_health.get("checked_at")
+    if not isinstance(checked_at, str):
+        return False
+    try:
+        observed = datetime.fromisoformat(checked_at[:-1] + "+00:00" if checked_at.endswith("Z") else checked_at)
+    except ValueError:
+        return False
+    if observed.tzinfo is None or observed.utcoffset() is None:
+        return False
+    instant = datetime.now(timezone.utc) if now is None else now
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        return False
+    age = instant.astimezone(timezone.utc) - observed.astimezone(timezone.utc)
+    return timedelta(0) <= age <= timedelta(minutes=10)
