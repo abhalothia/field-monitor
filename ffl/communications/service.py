@@ -18,6 +18,7 @@ from ffl.communications.outbox import (
 )
 from ffl.communications.interactions import (
     context_token_digest,
+    context_token_for_run,
     create_interaction_run,
     find_interaction_for_dispatch_callback,
     find_interaction_for_inbound,
@@ -310,6 +311,59 @@ def dispatch_admin_query_replies(conn: sqlite3.Connection, provider: Communicati
                 conn, query["id"], "accepted", response.provider_message_id,
             )
             result["accepted"] += 1
+    return result
+
+
+def dispatch_interpretation_confirmations(
+    conn: sqlite3.Connection, provider: CommunicationsProvider,
+) -> Dict[str, int]:
+    """Dispatch exactly one bounded confirmation for each governed draft.
+
+    This is its own private outbox, deliberately not a workflow/campaign path.
+    It uses the ordinary provider-message method, stores only opaque
+    correlation material, and never retries a final-send reservation.
+    """
+    result = {"accepted": 0, "failed": 0, "unknown": 0}
+    # A process can die after the durable reservation and before a provider
+    # result.  Preserve the uncertain state; do not transform it into a retry.
+    persistence.expire_interpretation_confirmation_dispatches(conn)
+    for queued in persistence.awaiting_interpretation_confirmations(conn):
+        token = "confirmation:" + context_token_for_run(queued["id"])
+        token_hash = context_token_digest(token)
+        confirmation = persistence.create_interpretation_confirmation(conn, queued["id"], token_hash)
+        if confirmation is None or confirmation["status"] != "pending":
+            continue
+        claimed = persistence.claim_interpretation_confirmation(conn, queued["id"])
+        if claimed is None:
+            continue
+        try:
+            draft = persistence.validated_interpretation_confirmation_draft(conn, claimed)
+            message = persistence.render_interpretation_confirmation(draft)
+            response = provider.send_message(
+                claimed["address"], message, getattr(provider, "sender_id", None), token,
+            )
+        except ProviderRejectedError:
+            persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "failed")
+            result["failed"] += 1
+        except Exception:
+            persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "unknown")
+            result["unknown"] += 1
+        else:
+            if response.status == "failed":
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "failed", response.provider_message_id,
+                )
+                result["failed"] += 1
+            elif response.status == "unknown":
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "unknown", response.provider_message_id,
+                )
+                result["unknown"] += 1
+            else:
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "accepted", response.provider_message_id,
+                )
+                result["accepted"] += 1
     return result
 
 

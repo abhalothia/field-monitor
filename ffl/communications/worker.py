@@ -18,6 +18,7 @@ import httpx
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.service import (
     dispatch_admin_query_replies,
+    dispatch_interpretation_confirmations,
     process_pending_communication_media,
     process_pending_interpretations,
     process_pending_communications,
@@ -65,6 +66,7 @@ def run_once(
         conn, provider, receipt_key,
         GeminiCommunicationInterpreter() if interpreter is None else interpreter,
     )
+    confirmations = dispatch_interpretation_confirmations(conn, provider)
     daily_reflections = schedule_due_daily_reflections(conn, instant)
     scheduled = schedule_due_weekly_workflows(conn, instant)
     dispatches = dispatch_due_workflows(conn, provider, instant)
@@ -82,6 +84,9 @@ def run_once(
         "interpretations_drafted": interpretation["drafted"],
         "interpretations_review_required": interpretation["review_required"],
         "interpretations_waiting_for_evidence": interpretation["waiting_for_evidence"],
+        "interpretation_confirmations_sent": confirmations["accepted"],
+        "interpretation_confirmations_failed": confirmations["failed"],
+        "interpretation_confirmations_unknown": confirmations["unknown"],
         "provider_health_refreshed": int(provider_health_refreshed),
         "workflows_scheduled": len(scheduled),
         "daily_reflections_scheduled": len(daily_reflections),

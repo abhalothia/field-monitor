@@ -136,3 +136,13 @@ queue an unprompted direct-media observation; admins and ambiguous scopes stay
 in human review.
 Apply it after `0033`; it remains outside the Data API and does not enable the
 interpreter or WhatsApp traffic.
+
+`0039_agro_communication_interpretation_confirmations.sql` adds a private,
+single-attempt confirmation outbox for already validated interpretation drafts.
+It stores only an opaque token digest, finite delivery state, and a provider
+message identifier when available. Exact sender confirmation can create a
+normal manager-review candidate only after live endpoint, membership, role,
+relationship, and allocation revalidation. A provider-ambiguous confirmation
+send is terminal `unknown` and is never automatically retried. This migration
+does not enable traffic, confirm reactions, publish farm truth, or grant
+browser/Data API access. Apply it after `0038`.

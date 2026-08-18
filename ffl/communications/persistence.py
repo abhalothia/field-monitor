@@ -440,6 +440,31 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         BEGIN
             SELECT RAISE(ABORT, 'communication interpretations are append-only');
         END;
+        -- A confirmation token is never retained in raw form.  The digest is
+        -- an exact correlation proof, not an endpoint-history heuristic.
+        CREATE TABLE IF NOT EXISTS communication_interpretation_confirmations (
+            interpretation_id TEXT PRIMARY KEY
+                REFERENCES communication_interpretations(id),
+            context_token_hash TEXT NOT NULL UNIQUE
+                CHECK (length(context_token_hash) = 64 AND context_token_hash = lower(context_token_hash)),
+            provider_message_id TEXT UNIQUE,
+            status TEXT NOT NULL CHECK (status IN (
+                'pending', 'dispatching', 'accepted', 'failed', 'unknown', 'confirmed', 'declined'
+            )),
+            final_send_reserved_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            CHECK ((status = 'dispatching' AND final_send_reserved_at IS NOT NULL)
+                OR status <> 'dispatching')
+        );
+        CREATE INDEX IF NOT EXISTS idx_interpretation_confirmations_open
+            ON communication_interpretation_confirmations(status, interpretation_id)
+            WHERE status = 'accepted';
+        CREATE TRIGGER IF NOT EXISTS communication_interpretation_confirmations_no_delete
+        BEFORE DELETE ON communication_interpretation_confirmations
+        BEGIN
+            SELECT RAISE(ABORT, 'communication interpretation confirmations are append-only');
+        END;
         CREATE TABLE IF NOT EXISTS communication_candidates (
             id TEXT PRIMARY KEY,
             event_id TEXT NOT NULL UNIQUE REFERENCES communication_events(id),
@@ -2030,6 +2055,358 @@ def finish_interpretation_job(
     ).rowcount
     conn.commit()
     return changed == 1
+
+
+def create_interpretation_confirmation(
+    conn: sqlite3.Connection, interpretation_id: str, context_token_hash: str,
+) -> Optional[Dict[str, Any]]:
+    """Create the one durable outbound confirmation for a valid draft.
+
+    The raw outbound token is intentionally never stored.  A caller must have
+    already regenerated it from the private context key and supplied only its
+    SHA-256 digest here.
+    """
+    if not isinstance(context_token_hash, str) or re.fullmatch(r"[0-9a-f]{64}", context_token_hash) is None:
+        raise ValueError("interpretation confirmation context digest is invalid")
+    existing = interpretation_confirmation(conn, interpretation_id)
+    if existing is not None:
+        return existing
+    interpretation = conn.execute(
+        "SELECT status FROM communication_interpretations WHERE id = ?", (interpretation_id,),
+    ).fetchone()
+    if interpretation is None or interpretation["status"] != "awaiting_confirmation":
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        conn.execute(
+            """INSERT INTO communication_interpretation_confirmations
+               (interpretation_id, context_token_hash, provider_message_id, status,
+                final_send_reserved_at, created_at, updated_at)
+               VALUES (?, ?, NULL, 'pending', NULL, ?, ?)""",
+            (interpretation_id, context_token_hash, now, now),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+    return interpretation_confirmation(conn, interpretation_id)
+
+
+def interpretation_confirmation(conn: sqlite3.Connection, interpretation_id: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM communication_interpretation_confirmations WHERE interpretation_id = ?",
+        (interpretation_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def awaiting_interpretation_confirmations(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """Return only drafts that may receive their one outbound confirmation."""
+    rows = conn.execute(
+        """SELECT interpretation.*, endpoint.address, endpoint.provider,
+                  confirmation.status AS confirmation_status,
+                  confirmation.context_token_hash, confirmation.provider_message_id
+           FROM communication_interpretations interpretation
+           JOIN communication_endpoints endpoint ON endpoint.id = interpretation.endpoint_id
+           LEFT JOIN communication_interpretation_confirmations confirmation
+             ON confirmation.interpretation_id = interpretation.id
+           WHERE interpretation.status = 'awaiting_confirmation'
+             AND endpoint.status = 'active'
+             AND (confirmation.interpretation_id IS NULL OR confirmation.status = 'pending')
+           ORDER BY interpretation.created_at, interpretation.id""",
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def claim_interpretation_confirmation(
+    conn: sqlite3.Connection, interpretation_id: str,
+) -> Optional[Dict[str, Any]]:
+    """Atomically reserve the irreversible confirmation send exactly once."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        changed = conn.execute(
+            """UPDATE communication_interpretation_confirmations
+               SET status = 'dispatching', final_send_reserved_at = ?, updated_at = ?
+               WHERE interpretation_id = ? AND status = 'pending'
+                 AND EXISTS (
+                   SELECT 1 FROM communication_interpretations
+                   WHERE id = communication_interpretation_confirmations.interpretation_id
+                     AND status = 'awaiting_confirmation'
+                 )""",
+            (now, now, interpretation_id),
+        ).rowcount
+        if changed != 1:
+            conn.commit()
+            return None
+        row = conn.execute(
+            """SELECT confirmation.*, interpretation.*, endpoint.address
+               FROM communication_interpretation_confirmations confirmation
+               JOIN communication_interpretations interpretation
+                 ON interpretation.id = confirmation.interpretation_id
+               JOIN communication_endpoints endpoint ON endpoint.id = interpretation.endpoint_id
+               WHERE confirmation.interpretation_id = ? AND confirmation.status = 'dispatching'""",
+            (interpretation_id,),
+        ).fetchone()
+        conn.commit()
+        return dict(row) if row is not None else None
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def finish_interpretation_confirmation(
+    conn: sqlite3.Connection, interpretation_id: str, status: str,
+    provider_message_id: Optional[str] = None,
+) -> bool:
+    if status not in {"accepted", "failed", "unknown"}:
+        raise ValueError("invalid interpretation confirmation completion state")
+    changed = conn.execute(
+        """UPDATE communication_interpretation_confirmations
+           SET status = ?, provider_message_id = ?, updated_at = ?
+           WHERE interpretation_id = ? AND status = 'dispatching'""",
+        (status, provider_message_id, datetime.now(timezone.utc).isoformat(), interpretation_id),
+    ).rowcount
+    conn.commit()
+    return changed == 1
+
+
+def expire_interpretation_confirmation_dispatches(conn: sqlite3.Connection) -> int:
+    """Fail closed after a process dies after final-send reservation.
+
+    There is deliberately no time-based resend path.  A later worker only
+    records that the reserved send is indeterminate.
+    """
+    # A live worker can still be waiting on provider I/O.  Only a stale final
+    # reservation is abandoned, and abandonment records uncertainty rather
+    # than reopening the send.
+    cutoff = datetime.now(timezone.utc).timestamp() - 300
+    cutoff_at = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
+    changed = conn.execute(
+        """UPDATE communication_interpretation_confirmations
+           SET status = 'unknown', updated_at = ?
+           WHERE status = 'dispatching' AND final_send_reserved_at <= ?""",
+        (datetime.now(timezone.utc).isoformat(), cutoff_at),
+    ).rowcount
+    conn.commit()
+    return changed
+
+
+def single_open_interpretation_confirmation(
+    conn: sqlite3.Connection, endpoint_id: str, context_token_hash: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Find one accepted confirmation without treating contact history as proof.
+
+    A supplied token digest must match exactly.  Endpoint-only correlation is
+    allowed solely when no token was supplied and exactly one accepted draft is
+    open for the endpoint; it never guesses among multiple drafts.
+    """
+    if context_token_hash is not None and re.fullmatch(r"[0-9a-f]{64}", context_token_hash) is None:
+        return None
+    query = """SELECT interpretation.*, confirmation.status AS confirmation_status,
+                      confirmation.context_token_hash, confirmation.provider_message_id
+               FROM communication_interpretation_confirmations confirmation
+               JOIN communication_interpretations interpretation
+                 ON interpretation.id = confirmation.interpretation_id
+               JOIN communication_endpoints endpoint ON endpoint.id = interpretation.endpoint_id
+               WHERE interpretation.endpoint_id = ? AND endpoint.status = 'active'
+                 AND interpretation.status = 'awaiting_confirmation'
+                 AND confirmation.status = 'accepted'"""
+    arguments: list[Any] = [endpoint_id]
+    if context_token_hash is not None:
+        query += " AND confirmation.context_token_hash = ?"
+        arguments.append(context_token_hash)
+    rows = conn.execute(query, tuple(arguments)).fetchall()
+    return dict(rows[0]) if len(rows) == 1 else None
+
+
+def resolve_interpretation_confirmation(
+    conn: sqlite3.Connection, endpoint_id: str, context_token_hash: Optional[str], intent: str,
+) -> Optional[Dict[str, Any]]:
+    """Resolve exact sender intent only after repeating all mutable authority.
+
+    A confirmed draft becomes a normal ``communication_candidates`` review
+    row.  This function intentionally has no canonical-record write path.
+    """
+    if intent not in {"confirm", "decline"}:
+        return None
+    confirmation = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
+    if confirmation is None or not interpretation_context_is_current(conn, confirmation):
+        return None
+    try:
+        draft = validated_interpretation_confirmation_draft(conn, confirmation)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Re-read the confirmation and mutable interpretation authority under
+        # the write lock so duplicate inbound webhooks cannot both submit.
+        current = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
+        if current is None or current["id"] != confirmation["id"] or not interpretation_context_is_current(conn, current):
+            conn.commit()
+            return None
+        if intent == "decline":
+            updated = conn.execute(
+                """UPDATE communication_interpretation_confirmations
+                   SET status = 'declined', updated_at = ?
+                   WHERE interpretation_id = ? AND status = 'accepted'""",
+                (now, current["id"]),
+            ).rowcount
+            if updated != 1:
+                conn.commit()
+                return None
+            conn.execute(
+                """UPDATE communication_interpretations SET status = 'declined', updated_at = ?
+                   WHERE id = ? AND status = 'awaiting_confirmation'""",
+                (now, current["id"]),
+            )
+            conn.commit()
+            return {"outcome": "declined", "interpretation_id": current["id"]}
+
+        candidate = get_candidate_for_event(conn, current["event_id"])
+        if candidate is None:
+            candidate_id, created_at = _identity()
+            conn.execute(
+                """INSERT INTO communication_candidates
+                   (id, event_id, prompt_id, allocation_id, work_item_id, endpoint_id,
+                    kind, status, draft_json, accepted_record_type, accepted_record_id,
+                    reviewed_by_person_id, reviewed_at, created_at)
+                   VALUES (?, ?, NULL, ?, NULL, ?, 'signal', 'review', ?, NULL, NULL, NULL, NULL, ?)""",
+                (
+                    candidate_id, current["event_id"], current["allocation_id"], endpoint_id,
+                    _json(_candidate_draft_from_interpretation(conn, current, draft, now)), created_at,
+                ),
+            )
+            candidate = get_candidate(conn, candidate_id)
+        else:
+            # An older/manual candidate for the same source event cannot be
+            # silently blessed by a later AI confirmation.
+            try:
+                existing_draft = json.loads(candidate["draft_json"])
+            except (TypeError, ValueError):
+                conn.commit()
+                return None
+            if existing_draft.get("interpretation_id") != current["id"] or candidate["status"] != "review":
+                conn.commit()
+                return None
+        updated = conn.execute(
+            """UPDATE communication_interpretation_confirmations
+               SET status = 'confirmed', updated_at = ?
+               WHERE interpretation_id = ? AND status = 'accepted'""",
+            (now, current["id"]),
+        ).rowcount
+        if updated != 1 or candidate is None:
+            conn.rollback()
+            return None
+        conn.execute(
+            """UPDATE communication_interpretations SET status = 'submitted', updated_at = ?
+               WHERE id = ? AND status = 'awaiting_confirmation'""",
+            (now, current["id"]),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    # This record is intentionally created only after the normal review
+    # candidate is durable.  It remains outside the transaction because the
+    # helper owns legacy/reflection bookkeeping and commits its append-only row.
+    if current.get("interaction_run_id"):
+        from ffl.communications.reflections import capture_reflection_candidate
+        capture_reflection_candidate(
+            conn, interaction_run_id=current["interaction_run_id"],
+            event_id=current["event_id"], candidate_id=candidate["id"],
+        )
+    return {"outcome": "submitted", "interpretation_id": current["id"], "candidate_id": candidate["id"]}
+
+
+def validated_interpretation_confirmation_draft(
+    conn: sqlite3.Connection, interpretation: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Admit only the finite Task 5 projection, never stored free-form text."""
+    decoded = json.loads(interpretation["draft_json"])
+    if not isinstance(decoded, dict):
+        raise ValueError("interpretation draft is invalid")
+    from ffl.communications.communication_interpreter import (
+        CONDITIONS, CROP_STAGES, PROBLEM_TYPES, UNCERTAINTY_CODES, WORK_CHANGES, WORK_STATUSES,
+    )
+    if decoded.get("condition") not in CONDITIONS:
+        raise ValueError("interpretation condition is invalid")
+    for name, permitted in (("crop_stage", CROP_STAGES), ("work_change", WORK_CHANGES), ("problem_type", PROBLEM_TYPES)):
+        value = decoded.get(name)
+        if value is not None and value not in permitted:
+            raise ValueError("interpretation finite field is invalid")
+    if decoded.get("work_status") not in WORK_STATUSES or type(decoded.get("support_requested")) is not bool:
+        raise ValueError("interpretation status is invalid")
+    if decoded.get("requires_sender_confirmation") is not True:
+        raise ValueError("interpretation is not sender confirmable")
+    if type(decoded.get("requires_admin_publication")) is not bool:
+        raise ValueError("interpretation publication authority is invalid")
+    confidence = decoded.get("confidence")
+    if confidence is not None and (type(confidence) is not float or not 0.0 <= confidence <= 1.0):
+        raise ValueError("interpretation confidence is invalid")
+    refs = json.loads(interpretation["evidence_refs_json"])
+    if not isinstance(refs, list) or not all(isinstance(item, dict) and isinstance(item.get("evidence_id"), str) for item in refs):
+        raise ValueError("interpretation evidence references are invalid")
+    allowed_refs = {item["evidence_id"] for item in refs}
+    citations = decoded.get("citations")
+    uncertainties = decoded.get("uncertainties")
+    if not isinstance(citations, dict) or not isinstance(uncertainties, list):
+        raise ValueError("interpretation citations are invalid")
+    def valid_refs(values: Any) -> bool:
+        return isinstance(values, list) and all(isinstance(value, str) and value in allowed_refs for value in values)
+    allowed_citation_names = {
+        "summary", "condition", "crop_stage", "work_change", "problem_type",
+        "work_status", "support_requested", "communication_preference",
+    }
+    if not citations or not all(name in allowed_citation_names and valid_refs(values) for name, values in citations.items()):
+        raise ValueError("interpretation citations are invalid")
+    if not all(isinstance(item, dict) and item.get("code") in UNCERTAINTY_CODES and valid_refs(item.get("citations")) for item in uncertainties):
+        raise ValueError("interpretation uncertainties are invalid")
+    return {
+        "condition": decoded["condition"], "crop_stage": decoded.get("crop_stage"),
+        "work_change": decoded.get("work_change"), "problem_type": decoded.get("problem_type"),
+        "work_status": decoded["work_status"], "support_requested": decoded["support_requested"],
+        "confidence": confidence, "citations": citations, "uncertainties": uncertainties,
+        "requires_admin_publication": decoded["requires_admin_publication"],
+    }
+
+
+def _candidate_draft_from_interpretation(
+    conn: sqlite3.Connection, interpretation: Dict[str, Any], draft: Dict[str, Any], confirmed_at: str,
+) -> Dict[str, Any]:
+    """Keep a review candidate structured, citation-bound, and content-free."""
+    attachments = [row["id"] for row in conn.execute(
+        "SELECT id FROM communication_attachments WHERE event_id = ? ORDER BY id",
+        (interpretation["event_id"],),
+    ).fetchall()]
+    return {
+        "intent": "sender_confirmed_interpretation",
+        "redacted_summary": render_interpretation_confirmation(draft),
+        "message_type": "interpreted_media",
+        "attachment_ids": attachments,
+        "context_resolved": True,
+        "interpretation_id": interpretation["id"],
+        "interpreter_version": interpretation.get("interpreter_version"),
+        "model": interpretation.get("model"),
+        "sender_confirmed_at": confirmed_at,
+        **draft,
+    }
+
+
+def render_interpretation_confirmation(draft: Dict[str, Any]) -> str:
+    """Code-render a bounded confirmation from finite validated fields only."""
+    parts = ["condition: " + draft["condition"]]
+    for label, key in (("crop stage", "crop_stage"), ("work change", "work_change"), ("problem", "problem_type")):
+        if draft.get(key) is not None:
+            parts.append(label + ": " + draft[key])
+    if draft["work_status"] != "not_reported":
+        parts.append("work status: " + draft["work_status"])
+    if draft["support_requested"]:
+        parts.append("support requested")
+    rendered = "Please confirm this field-update draft: " + "; ".join(parts) + ". Reply YES to submit for admin review or NO to discard."
+    if len(rendered) > 800:
+        raise ValueError("interpretation confirmation is too long")
+    return rendered
 
 
 def create_candidate(conn: sqlite3.Connection, event_id: str, prompt_id: Optional[str], allocation_id: Optional[str], work_item_id: Optional[str], endpoint_id: Optional[str], kind: str, draft: Dict[str, Any]) -> Dict[str, Any]:

@@ -121,6 +121,23 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         persistence.update_event_status(conn, event_id, "processed")
         return InboundOutcome(event_id=event_id, kind="admin_query", admin_query_id=stored_query["id"])
 
+    # A confirmation is intentionally narrower than the ordinary command
+    # grammar: only literal yes/no text can act, it must prove the outbound
+    # opaque passthrough (or be the sole accepted draft for this verified
+    # endpoint), and a reaction can never enter this branch.
+    confirmation_intent = _confirmation_intent(event)
+    if confirmation_intent is not None:
+        resolution = persistence.resolve_interpretation_confirmation(
+            conn, endpoint["id"], event.get("_ffl_context_token_hash"), confirmation_intent,
+        )
+        if resolution is not None:
+            if resolution["outcome"] == "submitted":
+                return _persist_outcome(
+                    conn, event_id, "review_candidate",
+                    candidate_id=resolution["candidate_id"],
+                )
+            return _review(conn, event_id, "context_review", "sender_declined_interpretation")
+
     interaction = find_interaction_for_inbound(
         conn,
         provider.name,
@@ -298,6 +315,17 @@ def _intent(event: Dict[str, Any]) -> Optional[str]:
     if not isinstance(text, str):
         return None
     return _EXACT_TEXT_INTENTS.get(text.strip().casefold())
+
+
+def _confirmation_intent(event: Dict[str, Any]) -> Optional[str]:
+    """Return only exact sender confirmation text, never a reaction/intention hint."""
+    if event.get("event_type") != "message_inbound" or event.get("message_type") != "text":
+        return None
+    text = event.get("text")
+    if not isinstance(text, str):
+        return None
+    token = text.strip().casefold()
+    return {"yes": "confirm", "no": "decline"}.get(token)
 
 
 def _review(conn, event_id: str, state: str, reason: str, **references: Optional[str]) -> InboundOutcome:
