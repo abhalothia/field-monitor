@@ -132,10 +132,22 @@ def test_adapter_version_uses_configured_model_without_exposing_credentials():
     "token=source-secret",
     "api_key=source-secret",
     "password: source-secret",
+    "authorization is Basic source-secret",
+    "Basic source-secret",
+    "Bearer source-secret",
+    "access key source-secret",
+    "private_key=source-secret",
+    "client secret: source-secret",
     "उपयोगकर्ता@उदाहरण.भारत",
     "user@xn--e1afmkfd.xn--p1ai",
     "x://private.example",
     "urn:private:opaque-value",
+    "sip:farmer@example.invalid",
+    "sips:farmer@example.invalid",
+    "ssh:operator@example.invalid",
+    "magnet:?xt=urn:btih:opaque",
+    "tel:+15550000000",
+    "data:text/plain,private",
     "field.unknown/path",
     "例子.测试/path",
     "xn--e1afmkfd.xn--p1ai/path",
@@ -156,8 +168,14 @@ def test_adapter_rejects_private_source_material_before_the_boundary(monkeypatch
 
 @pytest.mark.parametrize("source", [
     "+1234567 kg",
+    "Batch +12345678 kg",
+    "Batch +1234567890 kg",
     "Batch 2026-08-17 yielded 1250 kg from plot 12.",
     "Lot 1234, moisture 12.5%, pH:7.2, irrigation 24/7.",
+    "12.5kg and 1.25cm were measured.",
+    "Cultivar IR64.2026 remains on track.",
+    "Ratio was 12345/67890.",
+    "Recorded at 2026-08-17 10:30.",
 ])
 def test_adapter_preserves_nonprivate_numeric_agronomy_evidence(monkeypatch, source):
     captured = {}
@@ -170,6 +188,25 @@ def test_adapter_preserves_nonprivate_numeric_agronomy_evidence(monkeypatch, sou
 
     assert interpreter.interpret(request_fixture(source_text=source)) is not None
     assert f"Source text:\n{source}" in captured["prompt"]
+
+
+@pytest.mark.parametrize("source", [
+    "9876543210",
+    "call 1111111111",
+    "call +11111111111",
+    "Call (987) 654-3210",
+])
+def test_adapter_rejects_compact_or_separated_plausible_phone_numbers(monkeypatch, source):
+    calls = []
+    monkeypatch.setattr(gemini_structured, "structured_multimodal_output", lambda **kwargs: (
+        calls.append(kwargs) or valid_model_payload(), "gemini-test",
+    ))
+    interpreter = GeminiCommunicationInterpreter(environment={
+        "FFL_COMMUNICATION_INTERPRETER_ENABLED": "true", "GEMINI_API_KEY": "test",
+    })
+
+    assert interpreter.interpret(request_fixture(source_text=source)) is None
+    assert calls == []
 
 
 def test_adapter_checks_transcript_privacy_without_changing_ordinary_agronomy_evidence(monkeypatch):

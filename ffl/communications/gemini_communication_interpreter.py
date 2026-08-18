@@ -20,17 +20,18 @@ from ffl.services import gemini_structured
 _ADAPTER_VERSION = "communication-v1"
 _EMAIL = re.compile(r"(?<![\w@])[^\s@]+@(?:[^\s@./]+\.)+[^\s@./]+", re.UNICODE)
 _URI = re.compile(
-    r"(?<![\w.+-])(?:[A-Z][A-Z0-9+.-]{0,63}://|URN:|MAILTO:|TEL:|SMS:|DATA:|FILE:|FTP:|GEO:|WHATSAPP:)\S+",
+    r"(?<![\w.+-])(?:[A-Z][A-Z0-9+.-]{0,63}://|(?:URN|SIP|SIPS|SSH|MAILTO|TEL|DATA):\S+|MAGNET:\?\S*)",
     re.IGNORECASE,
 )
 _DOMAIN = re.compile(
-    r"(?<![\w@.-])(?=[^\s/]*[^\W\d_])(?:[^\s./@,:;!?]+\.)+[^\s./@,:;!?]+(?:/\S*)?",
+    r"(?<![\w@.-])(?:[^\s./@,:;!?]*[^\W\d_][^\s./@,:;!?]*\.)+[^\s./@,:;!?]*[^\W\d_][^\s./@,:;!?]*(?:/\S*)?",
     re.UNICODE,
 )
-_PHONE_CANDIDATE = re.compile(r"(?<![\w+])(?:\+|00)?\d(?:[\d .()/\-]*\d)?(?!\w)")
+_PHONE_CANDIDATE = re.compile(r"(?<![\w.+-])\+?\d(?:[\d .()/:\-]*\d)?(?!\w)")
 _IP_CANDIDATE = re.compile(r"(?<![\w:.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|(?<![\w:])(?:[0-9A-F]{0,4}:){2,}[0-9A-F:]+(?![\w:])", re.IGNORECASE)
 _CREDENTIAL = re.compile(
-    r"\b(?:PASSWORD|API[ _-]?KEY|SECRET|X[ _-]?GOOG[ _-]?API[ _-]?KEY|BEARER|TOKEN)\b"
+    r"\b(?:AUTHORIZATION|BASIC|BEARER|ACCESS[ _-]?KEY|API[ _-]?KEY|PRIVATE[ _-]?KEY|CLIENT[ _-]?SECRET|"
+    r"PASSWORD|SECRET|TOKEN|X[ _-]?GOOG[ _-]?API[ _-]?KEY)\b"
     r"(?:\s*[:=]\s*|\s+(?:IS\s+)?)(?=\S)\S+",
     re.IGNORECASE,
 )
@@ -136,26 +137,40 @@ def _contains_ip_address(value: str) -> bool:
 
 
 def _contains_plausible_phone(value: str) -> bool:
-    for candidate in _PHONE_CANDIDATE.findall(value):
+    for match in _PHONE_CANDIDATE.finditer(value):
+        candidate = match.group()
         digits = "".join(character for character in candidate if character.isdecimal())
         compact = candidate.strip()
-        if len(set(digits)) <= 1:
+        if not 10 <= len(digits) <= 15:
             continue
-        if compact.startswith("+"):
-            if 8 <= len(digits) <= 15:
-                return True
+        if _looks_like_date_or_time(compact) or _is_explicit_ratio(value, match.start(), compact):
             continue
-        if not 10 <= len(digits) <= 15 or not (
-            compact.startswith("00") or any(mark in candidate for mark in " ()/-")
-        ):
-            continue
-        groups = re.findall(r"\d+", candidate)
-        if (
-            len(groups) == 3
-            and len(groups[0]) == 4
-            and 1 <= int(groups[1]) <= 12
-            and 1 <= int(groups[2]) <= 31
-        ):
+        if _is_signed_agronomy_measurement(value, match.start(), match.end(), compact):
             continue
         return True
     return False
+
+
+def _looks_like_date_or_time(candidate: str) -> bool:
+    return re.fullmatch(
+        r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2})?",
+        candidate,
+    ) is not None or re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?", candidate) is not None
+
+
+def _is_explicit_ratio(value: str, start: int, candidate: str) -> bool:
+    return "/" in candidate and re.search(
+        r"\b(?:ratio|fraction)\s*(?:was|is|:)?\s*$", value[max(0, start - 40):start], re.IGNORECASE,
+    ) is not None
+
+
+def _is_signed_agronomy_measurement(value: str, start: int, end: int, candidate: str) -> bool:
+    if not candidate.startswith("+"):
+        return False
+    if re.match(r"\s*(?:kg|g|mg|l|ml|ha|acre|acres|cm|mm|m|%)\b", value[end:], re.IGNORECASE) is None:
+        return False
+    return re.search(
+        r"\b(?:batch|yield|weight|moisture|quantity|amount|input|harvest|plot|area|length|height|depth|volume|dose)\s*$",
+        value[max(0, start - 40):start],
+        re.IGNORECASE,
+    ) is not None
