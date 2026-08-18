@@ -38,6 +38,17 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _future_timestamp(value: Any) -> bool:
+    """Accept only a timezone-aware expiry that is still in the future."""
+    if not isinstance(value, str):
+        return False
+    try:
+        instant = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return instant.tzinfo is not None and instant.utcoffset() is not None and instant > datetime.now(timezone.utc)
+
+
 def create_communications_schema(conn: sqlite3.Connection) -> None:
     _migrate_legacy_events(conn)
     _migrate_admin_query_reply_columns(conn)
@@ -531,7 +542,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS communication_inbound_outcomes (
             event_id TEXT PRIMARY KEY REFERENCES communication_events(id),
             kind TEXT NOT NULL CHECK (kind IN (
-                'review_candidate', 'identity_review', 'context_review', 'opt_out'
+                'review_candidate', 'identity_review', 'context_review', 'opt_out', 'declined'
             )),
             interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
             candidate_id TEXT REFERENCES communication_candidates(id),
@@ -725,6 +736,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     _add_column(conn, "communication_receipts", "lease_expires_at TEXT")
     _add_column(conn, "communication_interpretations", "attempt_started_at TEXT")
     _add_column(conn, "communication_outbox", "final_send_reserved_at TEXT")
+    _migrate_inbound_outcome_declines(conn)
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_communication_prompts_logical_action ON communication_prompts(logical_action_key) WHERE logical_action_key IS NOT NULL")
     # Repair previews created before reflection review atomically closed its
     # correlated evidence candidates.  The reflection's named reviewer and
@@ -758,6 +770,45 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
     conn.commit()
+
+
+def _migrate_inbound_outcome_declines(conn: sqlite3.Connection) -> None:
+    """Bring existing SQLite previews forward to the private declined outcome.
+
+    SQLite cannot alter a CHECK constraint in place.  This small, additive
+    local mirror deliberately retains every existing outcome and creates no
+    public relation or grant; production PostgreSQL uses migration 0041.
+    """
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
+    ).fetchone()
+    if row is None or "'declined'" in (row["sql"] or ""):
+        return
+    conn.execute("ALTER TABLE communication_inbound_outcomes RENAME TO communication_inbound_outcomes_legacy")
+    conn.execute(
+        """CREATE TABLE communication_inbound_outcomes (
+            event_id TEXT PRIMARY KEY REFERENCES communication_events(id),
+            kind TEXT NOT NULL CHECK (kind IN (
+                'review_candidate', 'identity_review', 'context_review', 'opt_out', 'declined'
+            )),
+            interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
+            candidate_id TEXT REFERENCES communication_candidates(id),
+            created_at TEXT NOT NULL
+        )""",
+    )
+    conn.execute(
+        """INSERT INTO communication_inbound_outcomes
+           (event_id, kind, interaction_run_id, candidate_id, created_at)
+           SELECT event_id, kind, interaction_run_id, candidate_id, created_at
+           FROM communication_inbound_outcomes_legacy""",
+    )
+    conn.execute("DROP TABLE communication_inbound_outcomes_legacy")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inbound_outcomes_interaction ON communication_inbound_outcomes(interaction_run_id)",
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_inbound_outcomes_candidate ON communication_inbound_outcomes(candidate_id)",
+    )
 
 
 def _migrate_admin_query_reply_columns(conn: sqlite3.Connection) -> None:
@@ -1856,7 +1907,9 @@ def _validate_interpretation_job_context(
     if interaction_run_id is not None:
         bound = conn.execute(
             """SELECT interaction.profile_id, interaction.endpoint_id, interaction.allocation_id,
-                      reflection.workflow_run_id, workflow.interaction_run_id,
+                      interaction.status AS interaction_status, interaction.expires_at,
+                      reflection.workflow_run_id, reflection.status AS reflection_status,
+                      workflow.interaction_run_id,
                       reflection.profile_id AS reflection_profile_id,
                       reflection.allocation_id AS reflection_allocation_id
                FROM communication_interaction_runs interaction
@@ -1872,6 +1925,9 @@ def _validate_interpretation_job_context(
             bound["interaction_run_id"] != interaction_run_id,
             bound["reflection_profile_id"] != profile_id,
             bound["reflection_allocation_id"] != allocation_id,
+            bound["interaction_status"] not in {"dispatched", "responded"},
+            not _future_timestamp(bound["expires_at"]),
+            bound["reflection_status"] != "collecting",
         )):
             raise ValueError("interpretation interaction and reflection context is cross-wired")
 
@@ -2232,6 +2288,12 @@ def resolve_interpretation_confirmation(
     confirmation = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
     if confirmation is None or not interpretation_context_is_current(conn, confirmation):
         return None
+    # A candidate must be created only by this exact, first confirmation.  A
+    # manual or prior candidate for the source event is not evidence that the
+    # AI draft was confirmed, and a decline must never silently retain or bless
+    # a pre-confirmation candidate.
+    if get_candidate_for_event(conn, confirmation["event_id"]) is not None:
+        return None
     try:
         draft = validated_interpretation_confirmation_draft(conn, confirmation)
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -2243,6 +2305,9 @@ def resolve_interpretation_confirmation(
         # the write lock so duplicate inbound webhooks cannot both submit.
         current = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
         if current is None or current["id"] != confirmation["id"] or not interpretation_context_is_current(conn, current):
+            conn.commit()
+            return None
+        if get_candidate_for_event(conn, current["event_id"]) is not None:
             conn.commit()
             return None
         if intent == "decline":
@@ -2263,32 +2328,19 @@ def resolve_interpretation_confirmation(
             conn.commit()
             return {"outcome": "declined", "interpretation_id": current["id"]}
 
-        candidate = get_candidate_for_event(conn, current["event_id"])
-        if candidate is None:
-            candidate_id, created_at = _identity()
-            conn.execute(
-                """INSERT INTO communication_candidates
-                   (id, event_id, prompt_id, allocation_id, work_item_id, endpoint_id,
-                    kind, status, draft_json, accepted_record_type, accepted_record_id,
-                    reviewed_by_person_id, reviewed_at, created_at)
-                   VALUES (?, ?, NULL, ?, NULL, ?, 'signal', 'review', ?, NULL, NULL, NULL, NULL, ?)""",
-                (
-                    candidate_id, current["event_id"], current["allocation_id"], endpoint_id,
-                    _json(_candidate_draft_from_interpretation(conn, current, draft, now)), created_at,
-                ),
-            )
-            candidate = get_candidate(conn, candidate_id)
-        else:
-            # An older/manual candidate for the same source event cannot be
-            # silently blessed by a later AI confirmation.
-            try:
-                existing_draft = json.loads(candidate["draft_json"])
-            except (TypeError, ValueError):
-                conn.commit()
-                return None
-            if existing_draft.get("interpretation_id") != current["id"] or candidate["status"] != "review":
-                conn.commit()
-                return None
+        candidate_id, created_at = _identity()
+        conn.execute(
+            """INSERT INTO communication_candidates
+               (id, event_id, prompt_id, allocation_id, work_item_id, endpoint_id,
+                kind, status, draft_json, accepted_record_type, accepted_record_id,
+                reviewed_by_person_id, reviewed_at, created_at)
+               VALUES (?, ?, NULL, ?, NULL, ?, 'signal', 'review', ?, NULL, NULL, NULL, NULL, ?)""",
+            (
+                candidate_id, current["event_id"], current["allocation_id"], endpoint_id,
+                _json(_candidate_draft_from_interpretation(conn, current, draft, now)), created_at,
+            ),
+        )
+        candidate = get_candidate(conn, candidate_id)
         updated = conn.execute(
             """UPDATE communication_interpretation_confirmations
                SET status = 'confirmed', updated_at = ?
@@ -2459,7 +2511,7 @@ def create_inbound_outcome(
     candidate_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Store an idempotency marker for a private inbound routing decision."""
-    if kind not in {"review_candidate", "identity_review", "context_review", "opt_out"}:
+    if kind not in {"review_candidate", "identity_review", "context_review", "opt_out", "declined"}:
         raise ValueError("invalid inbound outcome kind")
     conn.execute(
         """INSERT OR IGNORE INTO communication_inbound_outcomes

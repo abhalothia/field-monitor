@@ -136,7 +136,7 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
                     conn, event_id, "review_candidate",
                     candidate_id=resolution["candidate_id"],
                 )
-            return _review(conn, event_id, "context_review", "sender_declined_interpretation")
+            return _persist_outcome(conn, event_id, "declined")
 
     interaction = find_interaction_for_inbound(
         conn,
@@ -335,7 +335,9 @@ def _review(conn, event_id: str, state: str, reason: str, **references: Optional
 
 def _persist_outcome(conn, event_id: str, kind: str, **references: Optional[str]) -> InboundOutcome:
     stored = persistence.create_inbound_outcome(conn, event_id, kind, **references)
-    persistence.update_event_status(conn, event_id, "review_required" if kind != "opt_out" else "processed")
+    persistence.update_event_status(
+        conn, event_id, "processed" if kind in {"opt_out", "declined"} else "review_required",
+    )
     return _outcome(stored)
 
 

@@ -146,3 +146,10 @@ relationship, and allocation revalidation. A provider-ambiguous confirmation
 send is terminal `unknown` and is never automatically retried. This migration
 does not enable traffic, confirm reactions, publish farm truth, or grant
 browser/Data API access. Apply it after `0038`.
+
+`0041_agro_communication_interpretation_declines.sql` adds the terminal,
+content-free `declined` inbound outcome used when a sender rejects a governed
+interpretation draft. It is independently applicable after the existing
+inbound-outcome table, follows the coordinated group migration `0040`, and
+does not create a review item, candidate, reflection event, or farm-truth
+write.

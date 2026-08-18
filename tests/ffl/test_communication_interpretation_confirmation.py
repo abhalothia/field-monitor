@@ -16,11 +16,16 @@ from ffl.communications.service import (
     dispatch_interpretation_confirmations,
     process_pending_interpretations,
 )
+import ffl.communications.service as communication_service
 from ffl.communications.communication_interpreter import (
     InterpretationResult,
     validate_interpretation,
 )
-from ffl.communications.interactions import context_token_digest, context_token_for_run
+from ffl.communications.interactions import (
+    context_token_digest, context_token_for_run, create_interaction_run,
+    record_interaction_dispatch,
+)
+from ffl.communications.ports import SendResult
 from ffl.persistence import repository
 from ffl.persistence.database import translate_sqlite_sql
 from ffl.persistence.schema import create_schema
@@ -136,6 +141,86 @@ def _reply(context, text: str, *, passthrough: str | None = None, endpoint_id: s
     return process_inbound_event(context.conn, context.provider, event, stored)
 
 
+def _linked_draft(context):
+    """Create one genuine reflection-bound draft for live-state gates."""
+    conn = context.conn
+    now = "2026-08-18T14:00:00+00:00"
+    # Keep the fixture's unrelated unprompted job out of this focused worker
+    # claim so this helper proves only the linked context boundary below.
+    conn.execute(
+        "UPDATE communication_interpretations SET status = 'review_required' WHERE id = ?",
+        (context.job["id"],),
+    )
+    conn.commit()
+    allocation = conn.execute(
+        "SELECT operating_unit_id FROM crop_allocations WHERE id = ?", (context.job["allocation_id"],),
+    ).fetchone()
+    farm = repository.create_farm(conn, allocation["operating_unit_id"], "Linked Confirmation Farm", context.admin.id)
+    template = persistence.create_template(
+        conn, "linked-confirmation", 1, "en-US", "operational_campaign",
+        "linked confirmation fixture", context.admin.id,
+    )
+    conn.execute(
+        "INSERT INTO communication_workflows (id, workflow_key, owner_id, created_at) VALUES ('linked-confirmation-workflow', 'linked-confirmation-workflow', ?, ?)",
+        (context.admin.id, now),
+    )
+    conn.execute(
+        """INSERT INTO communication_workflow_versions
+           (id, workflow_id, version, purpose, owner_id, status, trigger_json, audience_json,
+            template_id, expected_intents_json, response_deadline_hours, quiet_hours_json,
+            frequency_cap, escalation_owner_id, created_at, published_at)
+           VALUES ('linked-confirmation-version', 'linked-confirmation-workflow', 1, 'operational_campaign', ?, 'published',
+                   '{"kind":"daily_farm_reflection"}', '{}', ?, '[]', 24, '[]', NULL, ?, ?, ?)""",
+        (context.admin.id, template["id"], context.admin.id, now, now),
+    )
+    interaction = create_interaction_run(
+        conn, context.profile["id"], context.endpoint["id"], allocation_id=context.job["allocation_id"],
+        workflow_version_id="linked-confirmation-version", expected_intents=("submit_evidence",),
+        created_at=now, expires_at="2099-08-19T14:00:00+00:00",
+    )
+    record_interaction_dispatch(conn, interaction.id, "linked-confirmation-dispatch", status="accepted")
+    conn.execute(
+        """INSERT INTO communication_workflow_runs
+           (id, profile_id, endpoint_id, allocation_id, workflow_version_id, interaction_run_id, weekly_window, created_at)
+           VALUES ('linked-confirmation-run', ?, ?, ?, 'linked-confirmation-version', ?, '2099-08-18', ?)""",
+        (context.profile["id"], context.endpoint["id"], context.job["allocation_id"], interaction.id, now),
+    )
+    conn.execute(
+        """INSERT INTO communication_farm_reflections
+           (id, workflow_run_id, farm_id, allocation_id, profile_id, reflection_on, status,
+            evidence_completeness_score, created_at, updated_at)
+           VALUES ('linked-confirmation-reflection', 'linked-confirmation-run', ?, ?, ?, '2099-08-18', 'collecting', 0, ?, ?)""",
+        (farm.id, context.job["allocation_id"], context.profile["id"], now, now),
+    )
+    event_id = "linked-confirmation-event"
+    conn.execute(
+        """INSERT INTO communication_events
+           VALUES (?, 'loopmessage', 'linked-confirmation-webhook', 'linked-confirmation-message',
+                   'message_inbound', ?, ?, '{}', 'processed', ?)""",
+        (event_id, hashlib.sha256(b"linked-confirmation-contact").hexdigest(), context.endpoint["id"], now),
+    )
+    conn.execute(
+        """INSERT INTO communication_receipts
+           (event_id, ciphertext, status, attempts, last_error, claim_token, lease_expires_at, updated_at)
+           VALUES (?, ?, 'processed', 1, NULL, NULL, NULL, ?)""",
+        (event_id, private.seal("test-receipt-key", {"sealed": True}), now),
+    )
+    artifact_id = conn.execute(
+        "SELECT evidence_artifact_id FROM communication_evidence_links LIMIT 1",
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO communication_attachments VALUES ('linked-confirmation-attachment', ?, ?, 'image/jpeg', 'retained', 0, NULL, NULL, ?)",
+        (event_id, hashlib.sha256(b"linked-confirmation-reference").hexdigest(), now),
+    )
+    persistence.link_retained_evidence(conn, "linked-confirmation-attachment", artifact_id)
+    job = persistence.create_interpretation_job(
+        conn, event_id, interaction.id, "linked-confirmation-reflection", context.profile["id"],
+        context.endpoint["id"], context.job["allocation_id"], context.farmer.id,
+    )
+    assert process_pending_interpretations(conn, None, "test-receipt-key", _Interpreter())["drafted"] == 1
+    return job, interaction
+
+
 def test_exact_yes_submits_review_candidate_but_not_farm_truth(confirmation_context):
     token = _draft_and_send(confirmation_context)
     outcome = _reply(confirmation_context, " yes ", passthrough=token)
@@ -149,10 +234,16 @@ def test_exact_yes_submits_review_candidate_but_not_farm_truth(confirmation_cont
 
 def test_exact_no_closes_without_candidate_or_reflection_link(confirmation_context):
     token = _draft_and_send(confirmation_context)
-    assert _reply(confirmation_context, "no", passthrough=token).kind == "context_review"
+    outcome = _reply(confirmation_context, "no", passthrough=token)
+    assert outcome.kind == "declined"
     assert confirmation_context.conn.execute("SELECT status FROM communication_interpretations WHERE id = ?", (confirmation_context.job["id"],)).fetchone()[0] == "declined"
     assert persistence.get_candidate_for_event(confirmation_context.conn, confirmation_context.job["event_id"]) is None
     assert confirmation_context.conn.execute("SELECT count(*) FROM communication_farm_reflection_events").fetchone()[0] == 0
+    assert persistence.get_inbound_review_for_event(confirmation_context.conn, outcome.event_id) is None
+    assert persistence.get_inbound_outcome_for_event(confirmation_context.conn, outcome.event_id)["kind"] == "declined"
+    assert confirmation_context.conn.execute(
+        "SELECT status FROM communication_events WHERE id = ?", (outcome.event_id,),
+    ).fetchone()[0] == "processed"
 
 
 def test_reaction_nonexact_wrong_or_ambiguous_reply_cannot_confirm(confirmation_context):
@@ -266,6 +357,141 @@ def test_definite_provider_failure_is_terminal_and_never_retried(confirmation_co
     assert not confirmation_context.provider.sent
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "UPDATE communication_endpoints SET status = 'disabled' WHERE id = 'REPLACE_ENDPOINT'",
+        "UPDATE communication_endpoint_verifications SET status = 'revoked', revoked_at = '2026-08-18T14:02:00+00:00' WHERE endpoint_id = 'REPLACE_ENDPOINT'",
+        "UPDATE communication_profiles SET status = 'disabled' WHERE id = 'REPLACE_PROFILE'",
+        "UPDATE portal_memberships SET membership_status = 'suspended' WHERE person_id = 'REPLACE_PERSON'",
+        "UPDATE portal_memberships SET portal_role = 'admin' WHERE person_id = 'REPLACE_PERSON'",
+        """UPDATE person_operating_relationships
+           SET status = 'ended', ends_on = '2026-08-18', ended_by_person_id = 'REPLACE_ADMIN', ended_at = '2026-08-18T14:02:00+00:00'
+           WHERE person_id = 'REPLACE_PERSON'""",
+        "UPDATE crop_allocations SET status = 'inactive' WHERE id = 'REPLACE_ALLOCATION'",
+    ],
+)
+def test_pre_send_mutable_authority_revocation_suppresses_reserved_confirmation(
+    confirmation_context, mutation, monkeypatch,
+):
+    assert process_pending_interpretations(
+        confirmation_context.conn, None, "test-receipt-key", _Interpreter(),
+    )["drafted"] == 1
+    original_claim = persistence.claim_interpretation_confirmation
+
+    def claim_then_revoke(conn, interpretation_id):
+        claimed = original_claim(conn, interpretation_id)
+        if claimed is not None:
+            statement = mutation.replace("REPLACE_ENDPOINT", confirmation_context.endpoint["id"]).replace(
+                "REPLACE_PROFILE", confirmation_context.profile["id"],
+            ).replace("REPLACE_PERSON", confirmation_context.farmer.id).replace(
+                "REPLACE_ADMIN", confirmation_context.admin.id,
+            ).replace("REPLACE_ALLOCATION", confirmation_context.job["allocation_id"])
+            conn.execute(statement)
+            conn.commit()
+        return claimed
+
+    monkeypatch.setattr(communication_service.persistence, "claim_interpretation_confirmation", claim_then_revoke)
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 0, "failed": 1, "unknown": 0,
+    }
+    assert confirmation_context.provider.sent == []
+    assert persistence.interpretation_confirmation(
+        confirmation_context.conn, confirmation_context.job["id"],
+    )["status"] == "failed"
+
+
+@pytest.mark.parametrize("status", ["scheduled", "delivered", "processing", "anything_else"])
+def test_unrecognized_provider_confirmation_status_is_terminal_unknown(
+    confirmation_context, status, monkeypatch,
+):
+    assert process_pending_interpretations(
+        confirmation_context.conn, None, "test-receipt-key", _Interpreter(),
+    )["drafted"] == 1
+
+    def unrecognized(*_args, **_kwargs):
+        return SendResult("unrecognized-status", status)
+
+    monkeypatch.setattr(confirmation_context.provider, "send_message", unrecognized)
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 0, "failed": 0, "unknown": 1,
+    }
+    assert persistence.interpretation_confirmation(
+        confirmation_context.conn, confirmation_context.job["id"],
+    )["status"] == "unknown"
+
+
+@pytest.mark.parametrize("intent", ["confirm", "decline"])
+def test_preconfirmation_candidate_blocks_both_confirmation_decisions(confirmation_context, intent):
+    token = _draft_and_send(confirmation_context)
+    existing = persistence.create_candidate(
+        confirmation_context.conn, confirmation_context.job["event_id"], None,
+        confirmation_context.job["allocation_id"], None, confirmation_context.endpoint["id"],
+        "signal", {"intent": "manual_review"},
+    )
+    assert persistence.resolve_interpretation_confirmation(
+        confirmation_context.conn, confirmation_context.endpoint["id"],
+        context_token_digest(token), intent,
+    ) is None
+    assert persistence.get_candidate_for_event(
+        confirmation_context.conn, confirmation_context.job["event_id"],
+    )["id"] == existing["id"]
+    assert persistence.interpretation_confirmation(
+        confirmation_context.conn, confirmation_context.job["id"],
+    )["status"] == "accepted"
+
+
+@pytest.mark.parametrize("state", ["expired", "cancelled", "reviewed", "rejected"])
+def test_linked_draft_requires_live_interaction_and_collecting_reflection_before_dispatch(
+    confirmation_context, state,
+):
+    job, interaction = _linked_draft(confirmation_context)
+    if state in {"expired", "cancelled"}:
+        confirmation_context.conn.execute(
+            "UPDATE communication_interaction_runs SET status = ? WHERE id = ?", (state, interaction.id),
+        )
+    elif state == "reviewed":
+        confirmation_context.conn.execute(
+            """UPDATE communication_farm_reflections
+               SET status = 'reviewed', crop_stage_answer = 'reported', condition_answer = 'watch',
+                   support_answer = 'reported', reviewed_summary = 'reported', reported_health_score = 55,
+                   reviewed_by_person_id = ?, reviewed_at = '2026-08-18T14:03:00+00:00'
+               WHERE id = 'linked-confirmation-reflection'""",
+            (confirmation_context.admin.id,),
+        )
+    else:
+        confirmation_context.conn.execute(
+            "UPDATE communication_farm_reflections SET status = 'rejected' WHERE id = 'linked-confirmation-reflection'",
+        )
+    confirmation_context.conn.commit()
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 0, "failed": 1, "unknown": 0,
+    }
+    assert confirmation_context.provider.sent == []
+    assert persistence.interpretation_confirmation(confirmation_context.conn, job["id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize("state", ["cancelled", "rejected"])
+def test_linked_draft_rechecks_live_context_when_sender_confirms(confirmation_context, state):
+    job, interaction = _linked_draft(confirmation_context)
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 1, "failed": 0, "unknown": 0,
+    }
+    token = confirmation_context.provider.sent[-1]["passthrough"]
+    if state == "cancelled":
+        confirmation_context.conn.execute(
+            "UPDATE communication_interaction_runs SET status = 'cancelled' WHERE id = ?", (interaction.id,),
+        )
+    else:
+        confirmation_context.conn.execute(
+            "UPDATE communication_farm_reflections SET status = 'rejected' WHERE id = 'linked-confirmation-reflection'",
+        )
+    confirmation_context.conn.commit()
+    assert _reply(confirmation_context, "yes", passthrough=token).kind == "context_review"
+    assert persistence.get_candidate_for_event(confirmation_context.conn, job["event_id"]) is None
+    assert persistence.interpretation_confirmation(confirmation_context.conn, job["id"])["status"] == "accepted"
+
+
 def test_postgres_confirmation_migration_has_executable_private_sqlite_mirror():
     migration = Path("db/postgres/0039_agro_communication_interpretation_confirmations.sql").read_text(encoding="utf-8")
     assert "CREATE TABLE IF NOT EXISTS agro_communication_interpretation_confirmations" in migration
@@ -283,5 +509,39 @@ def test_postgres_confirmation_migration_has_executable_private_sqlite_mirror():
         foreign_keys = {row[3] for row in conn.execute("PRAGMA foreign_key_list(communication_interpretation_confirmations)")}
         assert {"interpretation_id", "context_token_hash", "status", "final_send_reserved_at"} <= columns
         assert foreign_keys == {"interpretation_id"}
+    finally:
+        conn.close()
+
+
+def test_terminal_decline_has_postgres_and_sqlite_private_schema_parity():
+    migration = Path("db/postgres/0041_agro_communication_interpretation_declines.sql").read_text(encoding="utf-8")
+    assert "DROP CONSTRAINT IF EXISTS agro_communication_inbound_outcomes_kind_check" in migration
+    assert "'declined'" in migration
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        create_schema(conn)
+        persistence.create_communications_schema(conn)
+        assert "declined" in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
+        ).fetchone()[0]
+        # Existing local previews need the same forward-only status change;
+        # SQLite rebuilds the private CHECK while PostgreSQL runs 0041.
+        conn.execute("DROP TABLE communication_inbound_outcomes")
+        conn.execute(
+            """CREATE TABLE communication_inbound_outcomes (
+                event_id TEXT PRIMARY KEY REFERENCES communication_events(id),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'review_candidate', 'identity_review', 'context_review', 'opt_out'
+                )),
+                interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
+                candidate_id TEXT REFERENCES communication_candidates(id), created_at TEXT NOT NULL
+            )""",
+        )
+        persistence.create_communications_schema(conn)
+        assert "declined" in conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
+        ).fetchone()[0]
     finally:
         conn.close()

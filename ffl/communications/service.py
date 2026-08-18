@@ -337,6 +337,15 @@ def dispatch_interpretation_confirmations(
         if claimed is None:
             continue
         try:
+            # The durable reservation prevents duplicates; it is not an
+            # authorization snapshot.  Every mutable authority must still be
+            # true at the last possible point before provider I/O.
+            if not persistence.interpretation_context_is_current(conn, claimed):
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "failed",
+                )
+                result["failed"] += 1
+                continue
             draft = persistence.validated_interpretation_confirmation_draft(conn, claimed)
             message = persistence.render_interpretation_confirmation(draft)
             response = provider.send_message(
@@ -349,7 +358,12 @@ def dispatch_interpretation_confirmations(
             persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "unknown")
             result["unknown"] += 1
         else:
-            if response.status == "failed":
+            if response.status == "accepted":
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "accepted", response.provider_message_id,
+                )
+                result["accepted"] += 1
+            elif response.status == "failed":
                 persistence.finish_interpretation_confirmation(
                     conn, claimed["interpretation_id"], "failed", response.provider_message_id,
                 )
@@ -361,9 +375,9 @@ def dispatch_interpretation_confirmations(
                 result["unknown"] += 1
             else:
                 persistence.finish_interpretation_confirmation(
-                    conn, claimed["interpretation_id"], "accepted", response.provider_message_id,
+                    conn, claimed["interpretation_id"], "unknown", response.provider_message_id,
                 )
-                result["accepted"] += 1
+                result["unknown"] += 1
     return result
 
 
