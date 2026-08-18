@@ -546,7 +546,12 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             )),
             interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
             candidate_id TEXT REFERENCES communication_candidates(id),
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            CHECK (
+                (kind = 'review_candidate' AND candidate_id IS NOT NULL)
+                OR (kind = 'opt_out' AND interaction_run_id IS NOT NULL)
+                OR kind IN ('identity_review', 'context_review', 'declined')
+            )
         );
         CREATE TABLE IF NOT EXISTS communication_admin_queries (
             id TEXT PRIMARY KEY,
@@ -782,7 +787,13 @@ def _migrate_inbound_outcome_declines(conn: sqlite3.Connection) -> None:
     row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
     ).fetchone()
-    if row is None or "'declined'" in (row["sql"] or ""):
+    schema = row["sql"] or "" if row is not None else ""
+    required_fragments = (
+        "'declined'",
+        "kind = 'review_candidate' AND candidate_id IS NOT NULL",
+        "kind = 'opt_out' AND interaction_run_id IS NOT NULL",
+    )
+    if row is None or all(fragment in schema for fragment in required_fragments):
         return
     conn.execute("ALTER TABLE communication_inbound_outcomes RENAME TO communication_inbound_outcomes_legacy")
     conn.execute(
@@ -793,7 +804,12 @@ def _migrate_inbound_outcome_declines(conn: sqlite3.Connection) -> None:
             )),
             interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
             candidate_id TEXT REFERENCES communication_candidates(id),
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            CHECK (
+                (kind = 'review_candidate' AND candidate_id IS NOT NULL)
+                OR (kind = 'opt_out' AND interaction_run_id IS NOT NULL)
+                OR kind IN ('identity_review', 'context_review', 'declined')
+            )
         )""",
     )
     conn.execute(
@@ -2276,7 +2292,8 @@ def single_open_interpretation_confirmation(
 
 
 def resolve_interpretation_confirmation(
-    conn: sqlite3.Connection, endpoint_id: str, context_token_hash: Optional[str], intent: str,
+    conn: sqlite3.Connection, reply_event_id: str, endpoint_id: str,
+    context_token_hash: Optional[str], intent: str,
 ) -> Optional[Dict[str, Any]]:
     """Resolve exact sender intent only after repeating all mutable authority.
 
@@ -2285,31 +2302,35 @@ def resolve_interpretation_confirmation(
     """
     if intent not in {"confirm", "decline"}:
         return None
-    confirmation = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
-    if confirmation is None or not interpretation_context_is_current(conn, confirmation):
-        return None
-    # A candidate must be created only by this exact, first confirmation.  A
-    # manual or prior candidate for the source event is not evidence that the
-    # AI draft was confirmed, and a decline must never silently retain or bless
-    # a pre-confirmation candidate.
-    if get_candidate_for_event(conn, confirmation["event_id"]) is not None:
-        return None
-    try:
-        draft = validated_interpretation_confirmation_draft(conn, confirmation)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    now = datetime.now(timezone.utc).isoformat()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        # Re-read the confirmation and mutable interpretation authority under
-        # the write lock so duplicate inbound webhooks cannot both submit.
+        # Recovery and concurrent replays observe the reply-event outcome
+        # created by this very transaction; they cannot manufacture another
+        # candidate or confirmation transition.
+        existing = get_inbound_outcome_for_event(conn, reply_event_id)
+        if existing is not None:
+            conn.rollback()
+            if existing["kind"] == "review_candidate":
+                return {"outcome": "submitted", "candidate_id": existing["candidate_id"]}
+            if existing["kind"] == "declined":
+                return {"outcome": "declined"}
+            return None
+        # Re-read every mutable authority under the write lock so duplicate
+        # replies cannot both submit.  A candidate from before this exact
+        # transaction is a hard block, never a reusable confirmation result.
         current = single_open_interpretation_confirmation(conn, endpoint_id, context_token_hash)
-        if current is None or current["id"] != confirmation["id"] or not interpretation_context_is_current(conn, current):
-            conn.commit()
+        if current is None or not interpretation_context_is_current(conn, current):
+            conn.rollback()
             return None
         if get_candidate_for_event(conn, current["event_id"]) is not None:
-            conn.commit()
+            conn.rollback()
             return None
+        try:
+            draft = validated_interpretation_confirmation_draft(conn, current)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            conn.rollback()
+            return None
+        now = datetime.now(timezone.utc).isoformat()
         if intent == "decline":
             updated = conn.execute(
                 """UPDATE communication_interpretation_confirmations
@@ -2318,13 +2339,23 @@ def resolve_interpretation_confirmation(
                 (now, current["id"]),
             ).rowcount
             if updated != 1:
-                conn.commit()
+                conn.rollback()
                 return None
-            conn.execute(
+            interpretation_updated = conn.execute(
                 """UPDATE communication_interpretations SET status = 'declined', updated_at = ?
                    WHERE id = ? AND status = 'awaiting_confirmation'""",
                 (now, current["id"]),
+            ).rowcount
+            if interpretation_updated != 1:
+                conn.rollback()
+                return None
+            conn.execute(
+                """INSERT INTO communication_inbound_outcomes
+                   (event_id, kind, interaction_run_id, candidate_id, created_at)
+                   VALUES (?, 'declined', NULL, NULL, ?)""",
+                (reply_event_id, now),
             )
+            conn.execute("UPDATE communication_events SET status = 'processed' WHERE id = ?", (reply_event_id,))
             conn.commit()
             return {"outcome": "declined", "interpretation_id": current["id"]}
 
@@ -2340,35 +2371,53 @@ def resolve_interpretation_confirmation(
                 _json(_candidate_draft_from_interpretation(conn, current, draft, now)), created_at,
             ),
         )
-        candidate = get_candidate(conn, candidate_id)
         updated = conn.execute(
             """UPDATE communication_interpretation_confirmations
                SET status = 'confirmed', updated_at = ?
                WHERE interpretation_id = ? AND status = 'accepted'""",
             (now, current["id"]),
         ).rowcount
-        if updated != 1 or candidate is None:
+        if updated != 1:
             conn.rollback()
             return None
-        conn.execute(
+        interpretation_updated = conn.execute(
             """UPDATE communication_interpretations SET status = 'submitted', updated_at = ?
                WHERE id = ? AND status = 'awaiting_confirmation'""",
             (now, current["id"]),
+        ).rowcount
+        if interpretation_updated != 1:
+            conn.rollback()
+            return None
+        if current.get("interaction_run_id"):
+            reflection = conn.execute(
+                """SELECT reflection.id FROM communication_farm_reflections reflection
+                   JOIN communication_workflow_runs run ON run.id = reflection.workflow_run_id
+                   WHERE run.interaction_run_id = ? AND reflection.status = 'collecting'""",
+                (current["interaction_run_id"],),
+            ).fetchone()
+            if reflection is not None:
+                conn.execute(
+                    """INSERT INTO communication_farm_reflection_events
+                       (id, reflection_id, event_id, candidate_id, captured_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), reflection["id"], current["event_id"], candidate_id, now),
+                )
+                conn.execute(
+                    "UPDATE communication_farm_reflections SET updated_at = ? WHERE id = ? AND status = 'collecting'",
+                    (now, reflection["id"]),
+                )
+        conn.execute(
+            """INSERT INTO communication_inbound_outcomes
+               (event_id, kind, interaction_run_id, candidate_id, created_at)
+               VALUES (?, 'review_candidate', NULL, ?, ?)""",
+            (reply_event_id, candidate_id, now),
         )
+        conn.execute("UPDATE communication_events SET status = 'review_required' WHERE id = ?", (reply_event_id,))
         conn.commit()
     except Exception:
         conn.rollback()
         raise
-    # This record is intentionally created only after the normal review
-    # candidate is durable.  It remains outside the transaction because the
-    # helper owns legacy/reflection bookkeeping and commits its append-only row.
-    if current.get("interaction_run_id"):
-        from ffl.communications.reflections import capture_reflection_candidate
-        capture_reflection_candidate(
-            conn, interaction_run_id=current["interaction_run_id"],
-            event_id=current["event_id"], candidate_id=candidate["id"],
-        )
-    return {"outcome": "submitted", "interpretation_id": current["id"], "candidate_id": candidate["id"]}
+    return {"outcome": "submitted", "interpretation_id": current["id"], "candidate_id": candidate_id}
 
 
 def validated_interpretation_confirmation_draft(

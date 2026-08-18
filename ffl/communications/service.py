@@ -28,7 +28,7 @@ from ffl.communications.interactions import (
     transition_interaction_run,
     update_interaction_dispatch_status,
 )
-from ffl.communications.ports import CommunicationsProvider, ProviderAmbiguousError, ProviderRejectedError
+from ffl.communications.ports import CommunicationsProvider, ProviderAmbiguousError, ProviderRejectedError, SendResult
 from ffl.persistence import repository
 from ffl.services import evidence, operations, season
 from ffl.services.evidence_store import evidence_store_from_environment
@@ -351,6 +351,7 @@ def dispatch_interpretation_confirmations(
             response = provider.send_message(
                 claimed["address"], message, getattr(provider, "sender_id", None), token,
             )
+            status, provider_message_id = _interpretation_confirmation_send_result(response)
         except ProviderRejectedError:
             persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "failed")
             result["failed"] += 1
@@ -358,27 +359,45 @@ def dispatch_interpretation_confirmations(
             persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "unknown")
             result["unknown"] += 1
         else:
-            if response.status == "accepted":
+            if status == "accepted":
                 persistence.finish_interpretation_confirmation(
-                    conn, claimed["interpretation_id"], "accepted", response.provider_message_id,
+                    conn, claimed["interpretation_id"], "accepted", provider_message_id,
                 )
                 result["accepted"] += 1
-            elif response.status == "failed":
+            elif status == "failed":
                 persistence.finish_interpretation_confirmation(
-                    conn, claimed["interpretation_id"], "failed", response.provider_message_id,
+                    conn, claimed["interpretation_id"], "failed", provider_message_id,
                 )
                 result["failed"] += 1
-            elif response.status == "unknown":
-                persistence.finish_interpretation_confirmation(
-                    conn, claimed["interpretation_id"], "unknown", response.provider_message_id,
-                )
-                result["unknown"] += 1
             else:
                 persistence.finish_interpretation_confirmation(
-                    conn, claimed["interpretation_id"], "unknown", response.provider_message_id,
+                    conn, claimed["interpretation_id"], "unknown", provider_message_id,
                 )
                 result["unknown"] += 1
     return result
+
+
+def _interpretation_confirmation_send_result(response: object) -> tuple[str, Optional[str]]:
+    """Classify only the exact typed provider completion contract.
+
+    The final-send reservation is already durable when this runs.  Anything
+    other than a bounded typed accepted/failed result is therefore terminally
+    unknown; callers must never re-open it for a resend.
+    """
+    if not isinstance(response, SendResult):
+        return "unknown", None
+    provider_message_id = response.provider_message_id
+    if (
+        not isinstance(provider_message_id, str)
+        or not provider_message_id
+        or len(provider_message_id) > 512
+    ):
+        return "unknown", None
+    if response.status == "accepted":
+        return "accepted", provider_message_id
+    if response.status == "failed":
+        return "failed", provider_message_id
+    return "unknown", provider_message_id
 
 
 def process_pending_communication_media(

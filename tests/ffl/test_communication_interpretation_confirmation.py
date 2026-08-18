@@ -267,6 +267,77 @@ def test_high_confidence_still_requires_confirmation_and_ambiguous_send_never_re
     assert persistence.get_candidate_for_event(confirmation_context.conn, confirmation_context.job["event_id"]) is None
 
 
+@pytest.mark.parametrize("malformed", [None, object(), SendResult("", "accepted"), SendResult("message", "ACCEPTED")])
+def test_malformed_provider_confirmation_result_is_terminal_unknown_without_retry(
+    confirmation_context, malformed, monkeypatch,
+):
+    assert process_pending_interpretations(
+        confirmation_context.conn, None, "test-receipt-key", _Interpreter(),
+    )["drafted"] == 1
+    sends = 0
+
+    def malformed_result(*_args, **_kwargs):
+        nonlocal sends
+        sends += 1
+        return malformed
+
+    monkeypatch.setattr(confirmation_context.provider, "send_message", malformed_result)
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 0, "failed": 0, "unknown": 1,
+    }
+    assert dispatch_interpretation_confirmations(confirmation_context.conn, confirmation_context.provider) == {
+        "accepted": 0, "failed": 0, "unknown": 0,
+    }
+    assert sends == 1
+
+
+def test_confirmation_resolution_atomically_commits_reply_outcome_and_status(confirmation_context):
+    token = _draft_and_send(confirmation_context)
+    event_id = "atomic-confirmation-reply"
+    stored = {"id": event_id, "endpoint_id": confirmation_context.endpoint["id"], "status": "received"}
+    confirmation_context.conn.execute(
+        """INSERT INTO communication_events
+           VALUES (?, 'loopmessage', ?, ?, 'message_inbound', ?, ?, '{}', 'received', ?)""",
+        (
+            event_id, event_id + "-webhook", event_id + "-message",
+            hashlib.sha256(b"atomic-reply-contact").hexdigest(), confirmation_context.endpoint["id"],
+            "2026-08-18T14:01:00+00:00",
+        ),
+    )
+    confirmation_context.conn.execute(
+        """CREATE TRIGGER abort_atomic_reply_event_status
+           BEFORE UPDATE OF status ON communication_events
+           WHEN NEW.id = 'atomic-confirmation-reply'
+           BEGIN SELECT RAISE(ABORT, 'test atomic rollback'); END""",
+    )
+    confirmation_context.conn.commit()
+    event = {
+        "event_type": "message_inbound", "message_type": "text", "text": "yes", "attachments": [],
+        "raw": {}, "passthrough": token, "_ffl_context_token_hash": hashlib.sha256(token.encode()).hexdigest(),
+    }
+    with pytest.raises(sqlite3.IntegrityError, match="test atomic rollback"):
+        process_inbound_event(confirmation_context.conn, confirmation_context.provider, event, stored)
+    assert persistence.interpretation_confirmation(
+        confirmation_context.conn, confirmation_context.job["id"],
+    )["status"] == "accepted"
+    assert confirmation_context.conn.execute(
+        "SELECT status FROM communication_interpretations WHERE id = ?", (confirmation_context.job["id"],),
+    ).fetchone()[0] == "awaiting_confirmation"
+    assert persistence.get_candidate_for_event(confirmation_context.conn, confirmation_context.job["event_id"]) is None
+    assert persistence.get_inbound_outcome_for_event(confirmation_context.conn, event_id) is None
+    assert confirmation_context.conn.execute(
+        "SELECT status FROM communication_events WHERE id = ?", (event_id,),
+    ).fetchone()[0] == "received"
+    confirmation_context.conn.execute("DROP TRIGGER abort_atomic_reply_event_status")
+    confirmation_context.conn.commit()
+    recovered = process_inbound_event(confirmation_context.conn, confirmation_context.provider, event, stored)
+    assert recovered.kind == "review_candidate"
+    assert persistence.get_inbound_outcome_for_event(confirmation_context.conn, event_id)["candidate_id"] == recovered.candidate_id
+    assert confirmation_context.conn.execute(
+        "SELECT status FROM communication_events WHERE id = ?", (event_id,),
+    ).fetchone()[0] == "review_required"
+
+
 def test_only_one_open_draft_allows_endpoint_only_fallback(confirmation_context):
     _draft_and_send(confirmation_context)
     # No echoed passthrough is admissible only because the verified endpoint
@@ -299,7 +370,9 @@ def test_multiple_open_drafts_and_wrong_endpoint_cannot_use_fallback(confirmatio
     persistence.create_interpretation_confirmation(confirmation_context.conn, second["id"], context_token_digest(token))
     assert persistence.claim_interpretation_confirmation(confirmation_context.conn, second["id"]) is not None
     assert persistence.finish_interpretation_confirmation(confirmation_context.conn, second["id"], "accepted")
-    assert persistence.resolve_interpretation_confirmation(confirmation_context.conn, "wrong-endpoint", None, "confirm") is None
+    assert persistence.resolve_interpretation_confirmation(
+        confirmation_context.conn, "wrong-endpoint-reply", "wrong-endpoint", None, "confirm",
+    ) is None
     assert _reply(confirmation_context, "yes").kind == "context_review"
     assert confirmation_context.conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0] == 0
 
@@ -430,7 +503,7 @@ def test_preconfirmation_candidate_blocks_both_confirmation_decisions(confirmati
         "signal", {"intent": "manual_review"},
     )
     assert persistence.resolve_interpretation_confirmation(
-        confirmation_context.conn, confirmation_context.endpoint["id"],
+        confirmation_context.conn, "preconfirmation-reply-" + intent, confirmation_context.endpoint["id"],
         context_token_digest(token), intent,
     ) is None
     assert persistence.get_candidate_for_event(
@@ -517,15 +590,45 @@ def test_terminal_decline_has_postgres_and_sqlite_private_schema_parity():
     migration = Path("db/postgres/0041_agro_communication_interpretation_declines.sql").read_text(encoding="utf-8")
     assert "DROP CONSTRAINT IF EXISTS agro_communication_inbound_outcomes_kind_check" in migration
     assert "'declined'" in migration
+    assert "kind = 'review_candidate' AND candidate_id IS NOT NULL" in migration
+    assert "kind = 'opt_out' AND interaction_run_id IS NOT NULL" in migration
+
+    def assert_cross_field_rows_are_rejected(conn, prefix):
+        for suffix, kind, interaction_run_id, candidate_id in (
+            ("candidate", "review_candidate", None, None),
+            ("opt-out", "opt_out", None, None),
+        ):
+            event_id = prefix + "-" + suffix
+            conn.execute(
+                """INSERT INTO communication_events
+                   VALUES (?, 'loopmessage', ?, ?, 'message_inbound', ?, NULL, '{}', 'received', ?)""",
+                (
+                    event_id, event_id + "-webhook", event_id + "-message",
+                    hashlib.sha256(event_id.encode()).hexdigest(), "2026-08-18T14:00:00+00:00",
+                ),
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """INSERT INTO communication_inbound_outcomes
+                       (event_id, kind, interaction_run_id, candidate_id, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (event_id, kind, interaction_run_id, candidate_id, "2026-08-18T14:00:00+00:00"),
+                )
+            conn.rollback()
+
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         create_schema(conn)
         persistence.create_communications_schema(conn)
-        assert "declined" in conn.execute(
+        fresh_sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
         ).fetchone()[0]
+        assert "declined" in fresh_sql
+        assert "kind = 'review_candidate' AND candidate_id IS NOT NULL" in fresh_sql
+        assert "kind = 'opt_out' AND interaction_run_id IS NOT NULL" in fresh_sql
+        assert_cross_field_rows_are_rejected(conn, "fresh-invalid-outcome-event")
         # Existing local previews need the same forward-only status change;
         # SQLite rebuilds the private CHECK while PostgreSQL runs 0041.
         conn.execute("DROP TABLE communication_inbound_outcomes")
@@ -533,15 +636,19 @@ def test_terminal_decline_has_postgres_and_sqlite_private_schema_parity():
             """CREATE TABLE communication_inbound_outcomes (
                 event_id TEXT PRIMARY KEY REFERENCES communication_events(id),
                 kind TEXT NOT NULL CHECK (kind IN (
-                    'review_candidate', 'identity_review', 'context_review', 'opt_out'
+                    'review_candidate', 'identity_review', 'context_review', 'opt_out', 'declined'
                 )),
                 interaction_run_id TEXT REFERENCES communication_interaction_runs(id),
                 candidate_id TEXT REFERENCES communication_candidates(id), created_at TEXT NOT NULL
             )""",
         )
         persistence.create_communications_schema(conn)
-        assert "declined" in conn.execute(
+        upgraded_sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'communication_inbound_outcomes'",
         ).fetchone()[0]
+        assert "declined" in upgraded_sql
+        assert "kind = 'review_candidate' AND candidate_id IS NOT NULL" in upgraded_sql
+        assert "kind = 'opt_out' AND interaction_run_id IS NOT NULL" in upgraded_sql
+        assert_cross_field_rows_are_rejected(conn, "upgraded-invalid-outcome-event")
     finally:
         conn.close()
