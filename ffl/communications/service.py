@@ -98,12 +98,10 @@ def send_work_prompt(
         raise ValueError("validated WhatsApp capability gate is required for work-prompt delivery")
     if not getattr(provider, "sender_id", None):
         raise ValueError("a dedicated WhatsApp sender id is required for work-prompt delivery")
-    if (
-        not template["provider_template_id"]
-        or template["provider_approval_state"] != "approved"
-        or template["locale"] != endpoint["locale"]
-    ):
-        raise ValueError("approved external WhatsApp template is required for work-prompt delivery")
+    if template["locale"] != endpoint["locale"]:
+        raise ValueError("work-prompt template locale must match its endpoint")
+    if not getattr(provider, "ordinary_workflow_transport_enabled", False):
+        raise ValueError("reviewed ordinary WhatsApp send proof is required for work-prompt delivery")
     if not persistence.has_active_consent(conn, endpoint_id, WORK_PROMPT_PURPOSE):
         raise ValueError("work prompt consent is not active")
     if conn.execute("SELECT 1 FROM people WHERE id = ?", (initiated_by_person_id,)).fetchone() is None:

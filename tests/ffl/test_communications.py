@@ -119,9 +119,7 @@ def test_consent_backed_prompt_inbound_attachment_replay_and_human_exception_acc
         assert replayed_prompt["id"] == prompt["id"]
         assert len(provider.sent) == 1
         assert provider.sent[0]["contact"] == "+15550000001"
-        assert provider.sent[0]["template_id"] == "fake-whatsapp-template-v1"
-        assert provider.sent[0]["locale"] == "hi-IN"
-        assert provider.sent[0]["parameters"] == {}
+        assert provider.sent[0]["text"] == "FFL: सिंचाई जांच / Inspect irrigation. Reply REPORT_DEVIATION if needed."
 
         first = _inbound(
             client, provider, "webhook-inbound-1",
@@ -769,7 +767,7 @@ def test_ambiguous_send_after_provider_acceptance_never_resends_the_logical_prom
         assert conn.execute("SELECT count(*) FROM communication_deliveries WHERE status = 'unknown'").fetchone()[0] >= 1
 
 
-def test_work_prompt_rejects_enabled_flag_without_capability_proof_or_approved_provider_template(tmp_path):
+def test_work_prompt_requires_ordinary_proof_but_not_a_provider_template(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         # An operator cannot make the enabled flag sufficient by itself.
         provider.whatsapp_capability_proof = None
@@ -783,18 +781,20 @@ def test_work_prompt_rejects_enabled_flag_without_capability_proof_or_approved_p
         assert len(provider.sent) == 0
 
         provider.whatsapp_capability_proof = "sandbox-verified"
+        provider.ordinary_proactive_proof = "conversation-window-proven"
+        provider.ordinary_proactive_proof_ref = "reviewed-proof-1"
         missing_provider_template = persistence.create_template(
             conn, "missing_provider_template", 1, "hi-IN", "work_prompt", "Check field.", seed["manager_id"],
         )
         missing_provider_template = persistence.publish_template(conn, missing_provider_template["id"], seed["manager_id"])
-        unapproved = client.post(
+        ordinary = client.post(
             "/api/v1/work-items/{}/communication-prompts".format(work.id),
             json={"endpoint_id": endpoint["id"], "template_id": missing_provider_template["id"],
                   "idempotency_key": "unapproved:" + work.id},
         )
-        assert unapproved.status_code == 422
-        assert "approved external WhatsApp template" in unapproved.json()["detail"]
-        assert len(provider.sent) == 0
+        assert ordinary.status_code == 201
+        assert ordinary.json()["status"] == "accepted"
+        assert provider.sent[0]["text"] == "Check field."
 
 
 def test_inbound_requires_proven_whatsapp_capability_and_exact_configured_sender(tmp_path):

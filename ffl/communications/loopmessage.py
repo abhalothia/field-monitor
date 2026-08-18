@@ -31,6 +31,7 @@ class LoopMessageProvider:
         self, organization_api_key: Optional[str] = None, webhook_authorization: Optional[str] = None,
         sender_id: Optional[str] = None, api_base_url: Optional[str] = None, whatsapp_channel_enabled: bool = False,
         whatsapp_capability_proof: Optional[str] = None, whatsapp_capability_proof_ref: Optional[str] = None,
+        ordinary_proactive_proof: Optional[str] = None, ordinary_proactive_proof_ref: Optional[str] = None,
         api_client: Optional[LoopMessageApiClient] = None,
     ) -> None:
         self.organization_api_key = organization_api_key
@@ -40,6 +41,8 @@ class LoopMessageProvider:
         self.whatsapp_channel_enabled = whatsapp_channel_enabled
         self.whatsapp_capability_proof = whatsapp_capability_proof
         self.whatsapp_capability_proof_ref = whatsapp_capability_proof_ref
+        self.ordinary_proactive_proof = ordinary_proactive_proof
+        self.ordinary_proactive_proof_ref = ordinary_proactive_proof_ref
         self._configured_api_client = api_client
 
     @classmethod
@@ -52,6 +55,8 @@ class LoopMessageProvider:
             whatsapp_channel_enabled=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED") == "true",
             whatsapp_capability_proof=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF"),
             whatsapp_capability_proof_ref=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF"),
+            ordinary_proactive_proof=os.environ.get("FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF"),
+            ordinary_proactive_proof_ref=os.environ.get("FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF_REF"),
         )
 
     @property
@@ -79,6 +84,20 @@ class LoopMessageProvider:
         ``send_template`` still refuses every call.
         """
         return False
+
+    @property
+    def ordinary_workflow_transport_enabled(self) -> bool:
+        """Whether reviewed ordinary WhatsApp workflow sends are permitted."""
+        return bool(
+            self.whatsapp_transport_enabled
+            and self.ordinary_proactive_proof == "conversation-window-proven"
+            and self.ordinary_proactive_proof_ref
+        )
+
+    @property
+    def ordinary_workflow_health_required(self) -> bool:
+        """Production ordinary sends need a fresh private sender-health read."""
+        return True
 
     def verify_webhook(self, authorization: Optional[str]) -> bool:
         if not self.webhook_authorization or authorization is None:

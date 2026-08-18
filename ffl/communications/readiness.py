@@ -35,7 +35,7 @@ class WhatsAppReadinessConfig:
     whatsapp_capability_proof_verified: bool
     whatsapp_capability_proof_reference_configured: bool
     private_worker_attested: bool
-    template_send_supported: bool = False
+    ordinary_workflow_transport_supported: bool = False
     sender_found: bool = False
     sender_active: bool = False
     whatsapp_state: str = "unknown"
@@ -73,8 +73,8 @@ class WhatsAppReadinessConfig:
                 getattr(provider, "whatsapp_capability_proof_ref", None)
             ),
             private_worker_attested=bool(private_worker_attested),
-            template_send_supported=bool(
-                getattr(provider, "whatsapp_template_transport_enabled", False)
+            ordinary_workflow_transport_supported=bool(
+                getattr(provider, "ordinary_workflow_transport_enabled", False)
             ),
         )
 
@@ -105,8 +105,8 @@ def whatsapp_readiness(
     inbound_gaps = _gaps(checks)
     inbound_eligible = not inbound_gaps
     outbound_gaps = list(inbound_gaps)
-    if inbound_eligible and not config.template_send_supported:
-        outbound_gaps.append("whatsapp_template_send_not_implemented")
+    if inbound_eligible and not config.ordinary_workflow_transport_supported:
+        outbound_gaps.append("ordinary_workflow_transport_not_enabled")
     outbound_eligible = not outbound_gaps
     return {
         "provider": _provider_evidence(
@@ -123,7 +123,7 @@ def whatsapp_readiness(
         "live_inbound_eligible": inbound_eligible,
         "live_outbound_eligible": outbound_eligible,
         "checks": checks,
-        "template_send_supported": config.template_send_supported,
+        "ordinary_workflow_transport_supported": config.ordinary_workflow_transport_supported,
         "private_worker_required": True,
         "gaps": outbound_gaps,
     }

@@ -36,7 +36,7 @@ def test_readiness_route_is_manager_only_and_never_leaks_runtime_values(tmp_path
         assert report["status"] == "inbound_ready"
         assert report["live_inbound_eligible"] is True
         assert report["live_outbound_eligible"] is False
-        assert report["gaps"] == ["whatsapp_template_send_not_implemented"]
+        assert report["gaps"] == ["ordinary_workflow_transport_not_enabled"]
         assert report["checks"]["context_token_key_configured"] is True
         rendered = json.dumps(report)
         for protected in (

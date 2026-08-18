@@ -36,6 +36,16 @@ class FakeLoopMessageProvider(LoopMessageProvider):
         """The deterministic fake implements the template send seam in-process."""
         return self.whatsapp_transport_enabled
 
+    @property
+    def ordinary_workflow_transport_enabled(self) -> bool:
+        """Explicit in-process capability for deterministic workflow tests."""
+        return self.whatsapp_transport_enabled
+
+    @property
+    def ordinary_workflow_health_required(self) -> bool:
+        """Tests control health separately when exercising the production gate."""
+        return False
+
     def send_message(
         self, contact: str, text: str, sender: Optional[str], passthrough: str,
         *, attachments: tuple[str, ...] = (), reply_to_id: Optional[str] = None,

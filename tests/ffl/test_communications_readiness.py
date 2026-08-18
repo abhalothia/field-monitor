@@ -50,9 +50,9 @@ def test_readiness_is_ready_only_when_the_complete_private_whatsapp_lane_is_atte
             "whatsapp_capability_proof_reference_configured": True,
             "private_worker_attested": True,
         },
-        "template_send_supported": False,
+        "ordinary_workflow_transport_supported": False,
         "private_worker_required": True,
-        "gaps": ["whatsapp_template_send_not_implemented"],
+        "gaps": ["ordinary_workflow_transport_not_enabled"],
     }
 
 
