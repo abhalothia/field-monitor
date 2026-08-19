@@ -133,52 +133,100 @@ def _field_point(conn, party_id: str) -> Optional[tuple]:
         return None
 
 
-def field_ndvi_summary(conn, party_id: str) -> Optional[str]:
-    """Cached NDVI for a farmer's field. Refreshes at most weekly."""
-    if not party_id:
-        return None
-    today = datetime.now(timezone.utc).date().isoformat()
+def _cache_row(conn, party_id: str):
     try:
-        cached = conn.execute(
+        return conn.execute(
             "SELECT ndvi_mean, ndvi_class, window_to, fetched_at FROM field_ndvi WHERE party_id = ?",
             (party_id,),
         ).fetchone()
     except Exception:
-        cached = None
-    fresh = None
-    if cached and cached["fetched_at"]:
-        try:
-            age = datetime.now(timezone.utc) - datetime.fromisoformat(cached["fetched_at"])
-            if age < timedelta(days=REFRESH_DAYS):
-                fresh = cached
-        except Exception:
-            fresh = None
-    if fresh is None:
-        point = _field_point(conn, party_id)
-        if point is None:
-            return None
-        result = ndvi_for_point(point[0], point[1])
-        if result is None:
-            # Fall back to any stale cache rather than nothing.
-            if cached and cached["ndvi_mean"] is not None:
-                fresh = cached
-            else:
-                return None
+        return None
+
+
+def _attempted_recently(row) -> bool:
+    if not row or not row["fetched_at"]:
+        return False
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(row["fetched_at"])) < timedelta(days=REFRESH_DAYS)
+    except Exception:
+        return False
+
+
+def _format(row) -> Optional[str]:
+    if not row or row["ndvi_mean"] is None:
+        return None
+    return f"Satellite crop vigor (NDVI) {row['ndvi_mean']} — {row['ndvi_class']} (Sentinel-2, ~{row['window_to']})."
+
+
+def _record_attempt(conn, party_id: str, point: tuple, result: Optional[dict]) -> None:
+    """Cache the result, or — on failure/no imagery — just defer the next attempt
+    for a week while preserving any prior good value. Prevents hammering CDSE."""
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        if result:
+            conn.execute(
+                "INSERT INTO field_ndvi (party_id, latitude, longitude, ndvi_mean, ndvi_class, window_to, fetched_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (party_id) DO UPDATE SET "
+                "latitude = excluded.latitude, longitude = excluded.longitude, ndvi_mean = excluded.ndvi_mean, "
+                "ndvi_class = excluded.ndvi_class, window_to = excluded.window_to, fetched_at = excluded.fetched_at",
+                (party_id, point[0], point[1], result["ndvi_mean"], result["ndvi_class"], result["window_to"], now),
+            )
         else:
-            try:
-                conn.execute(
-                    "INSERT INTO field_ndvi (party_id, latitude, longitude, ndvi_mean, ndvi_class, window_to, fetched_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (party_id) DO UPDATE SET latitude = excluded.latitude, longitude = excluded.longitude, "
-                    "ndvi_mean = excluded.ndvi_mean, ndvi_class = excluded.ndvi_class, window_to = excluded.window_to, fetched_at = excluded.fetched_at",
-                    (party_id, point[0], point[1], result["ndvi_mean"], result["ndvi_class"], result["window_to"],
-                     datetime.now(timezone.utc).isoformat()),
-                )
-                conn.commit()
-            except Exception:
-                pass
-            fresh = result
-    mean = fresh["ndvi_mean"]
-    klass = fresh["ndvi_class"]
-    window = fresh["window_to"]
-    return f"Satellite crop vigor (NDVI) {mean} — {klass} (Sentinel-2, ~{window})."
+            # Negative cache: bump fetched_at (defer retry), keep any old ndvi_mean.
+            conn.execute(
+                "INSERT INTO field_ndvi (party_id, latitude, longitude, ndvi_mean, ndvi_class, window_to, fetched_at) "
+                "VALUES (?, ?, ?, NULL, NULL, NULL, ?) ON CONFLICT (party_id) DO UPDATE SET fetched_at = excluded.fetched_at",
+                (party_id, point[0], point[1], now),
+            )
+        conn.commit()
+    except Exception:
+        pass
+
+
+def field_ndvi_summary(conn, party_id: str, allow_fetch: bool = False) -> Optional[str]:
+    """Cached NDVI for a farmer's field.
+
+    Hot path (webhook) calls with allow_fetch=False — it only READS the cache and
+    never touches Copernicus. A fresh reading appears once the field has been
+    warmed (by the crop_satellite tool on explicit ask, or the batch warmer).
+    """
+    if not party_id:
+        return None
+    row = _cache_row(conn, party_id)
+    if _attempted_recently(row) or not allow_fetch:
+        return _format(row)
+    point = _field_point(conn, party_id)
+    if point is None:
+        return _format(row)
+    result = ndvi_for_point(point[0], point[1])
+    _record_attempt(conn, party_id, point, result)
+    return _format(result if result else row)
+
+
+def refresh_stale_fields(conn, limit: int = 25) -> int:
+    """Controlled batch warmer (for a weekly cron), hard-capped per run.
+
+    Warms up to `limit` farmer fields whose NDVI cache is missing or older than a
+    week, so the hot path can stay read-only. Returns the number fetched.
+    """
+    limit = max(1, min(int(limit), 200))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REFRESH_DAYS)).isoformat()
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT l.party_id AS pid FROM trackwick_location_observations l "
+            "LEFT JOIN field_ndvi f ON f.party_id = l.party_id "
+            "WHERE l.party_id IS NOT NULL AND l.latitude IS NOT NULL "
+            "AND (f.party_id IS NULL OR f.fetched_at < ?) LIMIT ?",
+            (cutoff, limit),
+        ).fetchall()
+    except Exception:
+        return 0
+    done = 0
+    for r in rows:
+        pid = r["pid"]
+        point = _field_point(conn, pid)
+        if point is None:
+            continue
+        _record_attempt(conn, pid, point, ndvi_for_point(point[0], point[1]))
+        done += 1
+    return done

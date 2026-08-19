@@ -319,7 +319,8 @@ def crop_satellite(conn, args: Dict[str, Any]) -> str:
     """, ("%" + q + "%",))
     if not rows:
         return f"No farmer matching '{q}'."
-    summary = sentinel.field_ndvi_summary(conn, rows[0]["id"])
+    # Explicit ask: allow one controlled fetch (negative-cached, weekly).
+    summary = sentinel.field_ndvi_summary(conn, rows[0]["id"], allow_fetch=True)
     return f"{rows[0]['display_name']} — {summary}" if summary else \
         f"No satellite reading for {rows[0]['display_name']} (no GPS on file or imagery unavailable)."
 
