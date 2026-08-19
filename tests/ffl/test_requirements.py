@@ -19,15 +19,15 @@ def test_ffl_runtime_requirements_exclude_archived_heavy_packages():
     assert runtime.isdisjoint({"numpy", "pandas", "scipy", "streamlit", "plotly", "folium"})
 
 
-def test_legacy_and_dev_requirements_keep_their_explicit_opt_ins():
-    legacy_split_lines = (
-        PROJECT_ROOT / "requirements-legacy.txt"
-    ).read_text().splitlines()
-    legacy_packages = _requirement_names("requirements-legacy.txt")
+def test_dev_requirements_keep_their_explicit_opt_ins():
     dev_split_lines = (PROJECT_ROOT / "requirements-dev.txt").read_text().splitlines()
     dev_packages = _requirement_names("requirements-dev.txt")
 
-    assert legacy_split_lines[0] == "-r requirements.txt"
-    assert {"numpy", "pandas", "scipy", "streamlit", "plotly", "folium"} <= legacy_packages
     assert dev_split_lines[0] == "-r requirements.txt"
     assert {"pytest", "pytest-cov", "responses"} <= dev_packages
+
+
+def test_legacy_satellite_requirements_are_removed():
+    # The satellite prototype (numpy/pandas/scipy/streamlit/plotly/folium) was
+    # retired; its requirements file must stay gone so it can't be reinstalled.
+    assert not (PROJECT_ROOT / "requirements-legacy.txt").exists()
