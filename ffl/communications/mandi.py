@@ -11,6 +11,7 @@ public sample key, which is rate-limited — fine for a demo, not production.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -107,7 +108,9 @@ def _grounded_summary(district: str, timeout: float = 25.0) -> Optional[Dict[str
     body = {
         "contents": [{"role": "user", "parts": [{"text": question}]}],
         "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 300},
+        # Generous budget: gemini-2.5-flash spends output tokens on reasoning, so
+        # a small cap truncates the actual answer.
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1200},
     }
     try:
         r = httpx.post(
@@ -131,7 +134,11 @@ def _grounded_summary(district: str, timeout: float = 25.0) -> Optional[Dict[str
     low = text.lower()
     if not text or "no data" in low or "could not find" in low or "couldn't find" in low or "sorry" in low:
         return None
-    return {"summary": text[:600], "source": source or "public web"}
+    # Financial data: only surface it if there's an actual price figure. A
+    # vague, numberless answer is worse than honestly saying we don't have it.
+    if not re.search(r"\d{3,}", text):
+        return None
+    return {"summary": " ".join(text.split())[:600], "source": source or "public web"}
 
 
 def _web_cached(conn, district: str) -> Optional[str]:
