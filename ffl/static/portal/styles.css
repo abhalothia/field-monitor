@@ -20,6 +20,13 @@ body { margin: 0; min-width: 320px; }
   gap: 20px;
 }
 
+.portal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .portal-mark {
   display: inline-flex;
   align-items: center;
@@ -30,6 +37,53 @@ body { margin: 0; min-width: 320px; }
 }
 
 .portal-mark img { width: 23px; height: 23px; object-fit: contain; }
+
+.language-toggle {
+  min-height: 40px;
+  min-width: 52px;
+  padding: 6px 14px;
+  border: 1px solid #cdd3cb;
+  border-radius: 999px;
+  background: #fff;
+  color: #315b47;
+  font-weight: 750;
+  font-size: 15px;
+}
+.language-toggle:hover { background: #edf1ea; }
+
+.whatsapp-start { margin: 0 0 22px; }
+.whatsapp-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 58px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: #25d366;
+  color: #08331b;
+  font-weight: 800;
+  font-size: 18px;
+  text-decoration: none;
+  box-shadow: 0 10px 24px rgba(37, 211, 102, .28);
+}
+.whatsapp-button:hover { background: #1fbe5a; }
+.whatsapp-button svg { flex: none; }
+.whatsapp-start .field-help { margin-top: 8px; text-align: center; }
+.portal-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0 4px;
+  color: #7c857e;
+  font-size: 13px;
+}
+.portal-or::before, .portal-or::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: #e0ddd0;
+}
 
 .portal-card {
   padding: clamp(28px, 7vw, 48px);

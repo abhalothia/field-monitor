@@ -10,8 +10,19 @@ button:focus-visible, textarea:focus-visible, select:focus-visible, input:focus-
 .masthead { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 47px; border-bottom: 1px solid rgba(24, 59, 45, .27); }
 .wordmark { display: inline-flex; align-items: center; color: #163b2c; font-family: "DM Serif Display", Georgia, serif; font-size: 1.18rem; text-decoration: none; }
 .wordmark img { width: 28px; height: 28px; margin-right: 8px; border-radius: 50%; object-fit: cover; }
+.masthead-end { display: flex; align-items: center; gap: 12px; }
 .ledger-label { margin: 0; color: #4c6753; font-family: "DM Mono", monospace; font-size: .6rem; letter-spacing: .08em; text-transform: uppercase; }
 .ledger-label span { color: #ad821d; }
+.lang-toggle { min-height: 34px; min-width: 46px; padding: 4px 12px; border: 1px solid rgba(24, 59, 45, .3); border-radius: 999px; background: #fffdf7; color: #2d5540; font-weight: 700; font-size: .8rem; cursor: pointer; }
+.lang-toggle:hover { background: #f4edda; }
+/* Hindi-first: English subtitles stay hidden until the reader taps EN. */
+body:not(.show-en) .eyebrow span,
+body:not(.show-en) .english-title,
+body:not(.show-en) .work-placeholder span,
+body:not(.show-en) .english-copy,
+body:not(.show-en) .hint span,
+body:not(.show-en) label small,
+body:not(.show-en) .primary small { display: none; }
 .field-intro { padding: 47px 3px 25px; }
 .eyebrow { margin: 0 0 8px; color: #65704b; font-family: "DM Mono", monospace; font-size: .63rem; letter-spacing: .09em; text-transform: uppercase; }
 .eyebrow span { color: #798471; text-transform: none; letter-spacing: 0; }

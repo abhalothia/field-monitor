@@ -348,6 +348,44 @@ def test_business_access_is_gated_to_owner_admin(ffl_db):
     assert "1,273" not in plain_prompt and "not on file" in plain_prompt
 
 
+def test_inbound_privileged_reads_and_writes_are_off_by_default(ffl_db, monkeypatch):
+    """A webhook sender phone is not an OTP-verified identity, so by default it
+    must not pull cross-cutting business data or write to the operating record —
+    even when it resolves to an owner principal. An operator can opt back in."""
+
+    from ffl.communications import ai_auto_reply as ai, business_context, business_tools, rbac
+
+    # Isolate the gate: stub the surrounding I/O so only the branch is exercised.
+    monkeypatch.setattr(ai, "ai_enabled", lambda: True)
+    monkeypatch.setattr(ai, "_looks_like_spam", lambda text: False)
+    monkeypatch.setattr(ai, "contact_context", lambda conn, provider, contact: {"phone": contact})
+    monkeypatch.setattr(ai, "recent_turns", lambda conn, contact: [])
+    monkeypatch.setattr(ai, "record_turn", lambda *a, **k: None)
+    monkeypatch.setattr(ai, "_route_lookup", lambda text: ("save_note", {"note": "hi"}))
+    monkeypatch.setattr(rbac, "resolve_principal", lambda conn, contact: rbac.Principal(
+        role="owner", phone=contact, can_write=True, scope="all", name="Daksh"))
+    monkeypatch.setattr(business_context, "fortune_business_snapshot", lambda conn: "SECRET-SNAPSHOT-1273")
+    saved = []
+    monkeypatch.setattr(business_tools, "save_note", lambda conn, **kw: saved.append(kw) or "note-1")
+    captured = {}
+    monkeypatch.setattr(ai, "generate_contextual_reply", lambda **kw: captured.update(kw) or "ok")
+
+    # Default (no env): no write, no business_snapshot disclosed to the model.
+    monkeypatch.delenv("FFL_INBOUND_ASSISTANT_PRIVILEGED_ENABLED", raising=False)
+    reply = ai.contextual_reply_for(ffl_db, "loopmessage", "+19998887777", "save note: hi")
+    assert reply == "ok"
+    assert saved == []
+    assert "business_snapshot" not in captured["contact"]
+    assert "lookup_result" not in captured["contact"]
+
+    # Operator opt-in restores the privileged behavior.
+    monkeypatch.setenv("FFL_INBOUND_ASSISTANT_PRIVILEGED_ENABLED", "true")
+    saved.clear(); captured.clear()
+    ai.contextual_reply_for(ffl_db, "loopmessage", "+19998887777", "save note: hi")
+    assert len(saved) == 1
+    assert captured["contact"].get("business_snapshot") == "SECRET-SNAPSHOT-1273"
+
+
 def test_business_tools_registry_is_safe(ffl_db):
     from ffl.communications import business_tools
 

@@ -339,6 +339,20 @@ def _replies_in_last_hour(conn, contact: str) -> int:
         return 0
 
 
+def _privileged_inbound_enabled() -> bool:
+    """Whether an inbound WhatsApp message may drive privileged reads/writes.
+
+    OFF by default.  A webhook sender phone is NOT an OTP-verified identity — it
+    is exactly the credential the phone-OTP login exists to require — so it must
+    not, on its own, disclose cross-cutting business data (the owner snapshot /
+    business-tool lookups) or write to the operating record (save_note /
+    request_record_update).  The contextual reply still greets and answers with
+    the sender's OWN scoped record.  An operator may re-enable this only once
+    inbound identity is gated behind the same verified session as the portal.
+    """
+    return os.environ.get("FFL_INBOUND_ASSISTANT_PRIVILEGED_ENABLED", "").strip().lower() == "true"
+
+
 def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: str) -> Optional[str]:
     """Full RBAC-aware reply path used by the webhook hook.
 
@@ -376,24 +390,28 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
         if principal.role in ("owner", "admin"):
             ctx["known"] = True
             ctx["access_role"] = principal.role
-            snapshot = business_context.fortune_business_snapshot(conn)
-            if snapshot:
-                ctx["business_snapshot"] = snapshot
-            routed = _route_lookup(inbound_text)
-            if routed:
-                tool, args = routed
-                if tool == "save_note" and principal.can_write:
-                    saved = business_tools.save_note(
-                        conn, author_phone=contact, author_role=principal.role,
-                        note=str((args or {}).get("note") or text),
-                    )
-                    ctx["lookup_result"] = ("Saved this note: " + saved) if saved else "Could not save that note."
-                elif tool == "request_update":
-                    ctx["lookup_result"] = "Owners don't need update requests — you can change records directly or save a note."
-                else:
-                    result = business_tools.run_tool(conn, tool, args)
-                    if result:
-                        ctx["lookup_result"] = result
+            # Cross-cutting business data + writes are gated: a sender phone is
+            # not an OTP-verified session, so it cannot pull the owner snapshot,
+            # run business lookups, or save notes unless an operator opts in.
+            if _privileged_inbound_enabled():
+                snapshot = business_context.fortune_business_snapshot(conn)
+                if snapshot:
+                    ctx["business_snapshot"] = snapshot
+                routed = _route_lookup(inbound_text)
+                if routed:
+                    tool, args = routed
+                    if tool == "save_note" and principal.can_write:
+                        saved = business_tools.save_note(
+                            conn, author_phone=contact, author_role=principal.role,
+                            note=str((args or {}).get("note") or text),
+                        )
+                        ctx["lookup_result"] = ("Saved this note: " + saved) if saved else "Could not save that note."
+                    elif tool == "request_update":
+                        ctx["lookup_result"] = "Owners don't need update requests — you can change records directly or save a note."
+                    else:
+                        result = business_tools.run_tool(conn, tool, args)
+                        if result:
+                            ctx["lookup_result"] = result
         elif principal.role in ("farmer", "field_worker"):
             ctx["known"] = True
             ctx["name"] = ctx.get("name") or principal.name
@@ -426,7 +444,7 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
             # Scoped write: capture an update request for review. Any read intent
             # is ignored here so they can never pull another person's record.
             routed = _route_lookup(inbound_text)
-            if routed and routed[0] == "request_update" and principal.can_write:
+            if _privileged_inbound_enabled() and routed and routed[0] == "request_update" and principal.can_write:
                 saved = business_tools.request_record_update(
                     conn, requester_phone=contact, requester_role=principal.role,
                     subject=str((routed[1] or {}).get("subject") or text), target_hint=principal.name,

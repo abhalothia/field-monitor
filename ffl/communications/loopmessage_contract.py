@@ -49,7 +49,7 @@ def identifiers_match(left: Any, right: Any) -> bool:
 
 
 def require_e164(value: str) -> str:
-    if not isinstance(value, str) or not value.startswith("+") or not value[1:].isdigit() or not (8 <= len(value[1:]) <= 15) or value[1] == "0":
+    if not isinstance(value, str) or not value.startswith("+") or not value[1:].isascii() or not value[1:].isdigit() or not (8 <= len(value[1:]) <= 15) or value[1] == "0":
         raise ValueError("contact must be an E.164 phone number")
     return value
 

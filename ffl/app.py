@@ -40,7 +40,7 @@ from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.persistence import create_communications_schema
 from ffl.communications.auth import configured_manager_person_id, configured_manager_token
 from ffl.manager_session_auth import configured_manager_session_max_age_seconds, configured_manager_session_secret
-from ffl.portal import customer_portal_for_hostname, hostname_from_host_header, normalise_hostname, portal_host_is_under_base
+from ffl.portal import customer_portal_for_hostname, host_allows_portal_auth, hostname_from_host_header, normalise_hostname, normalise_primary_hosts, portal_host_is_under_base
 from ffl.portal_auth import (
     LoopMessagePhoneOtpProvider,
     SupabasePhoneOtpProvider,
@@ -176,7 +176,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.conn.close()
 
 
-def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, communication_database_url: Optional[str] = None) -> FastAPI:
+def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, portal_primary_hosts=None, portal_default_slug: Optional[str] = None, communication_database_url: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="FFL Operating Kernel", lifespan=_lifespan)
     app.state.database_path = database_path or FFL_DATABASE_PATH
     app.state.database_target = database_target(sqlite_path=app.state.database_path)
@@ -229,6 +229,17 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         )
     except ValueError as error:
         raise RuntimeError("FFL_PORTAL_BASE_DOMAIN must be a lower-case hostname") from error
+    # Primary manager hosts (e.g. the Next app's own host) may resolve to the
+    # single default portal so staff and farmers sign in by phone there too.
+    # Customer subdomains under the base keep resolving only to their own tenant.
+    _primary_raw = portal_primary_hosts if portal_primary_hosts is not None else os.environ.get("FFL_PORTAL_PRIMARY_HOSTS", "")
+    _primary = set(normalise_primary_hosts(_primary_raw))
+    _own_host = hostname_from_host_header(urlparse(os.environ.get("FFL_PUBLIC_ORIGIN", "https://www.agroceo.co")).netloc)
+    if _own_host:
+        _primary.add(_own_host)
+    _primary |= {"localhost", "127.0.0.1"}
+    app.state.portal_primary_hosts = frozenset(_primary)
+    app.state.portal_default_slug = (portal_default_slug if portal_default_slug is not None else os.environ.get("FFL_PORTAL_DEFAULT_SLUG", "fortune"))
     app.state.communication_receipt_key = communication_receipt_key if communication_receipt_key is not None else os.environ.get("FFL_COMMUNICATION_RECEIPT_KEY")
     app.state.communication_context_token_key = (
         communication_context_token_key
@@ -336,6 +347,18 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
             "/api/v1/portal/auth/request-code", "/api/v1/portal/auth/verify-code",
             "/api/v1/portal/auth/logout", "/api/v1/portal/my/overview",
         }
+        # Phone-OTP is the primary sign-in on customer subdomains AND on the
+        # primary manager hosts (the go-forward app host).  Its bootstrap +
+        # auth endpoints must be reachable before any session exists on every
+        # host that resolves a portal — otherwise the launch shell 401s the very
+        # login flow it is gating.  They run their own tenant + membership
+        # checks, so exposing them past this shell is safe; the password/launch
+        # fallback below still applies to everything else on a primary host.
+        if not portal_host and host_allows_portal_auth(
+            portal_hostname, base_domain=app.state.portal_base_domain,
+            primary_hosts=app.state.portal_primary_hosts,
+        ) and path in portal_public_paths:
+            return await call_next(request)
         if portal_host:
             # Customer subdomains are phone-first.  The shared pilot password
             # is never a fallback login there; every protected request still

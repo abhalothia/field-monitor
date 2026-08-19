@@ -274,7 +274,7 @@ def _sender_fingerprint(sender: str) -> str:
 
 
 def _is_e164_phone(value: str) -> bool:
-    return value.startswith("+") and value[1:].isdigit() and 8 <= len(value[1:]) <= 15 and value[1] != "0"
+    return value.startswith("+") and value[1:].isascii() and value[1:].isdigit() and 8 <= len(value[1:]) <= 15 and value[1] != "0"
 
 
 def _attachment_reference(event_id: str, source: str) -> str:

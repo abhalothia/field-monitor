@@ -120,6 +120,71 @@ def customer_portal_for_hostname(conn, hostname: Optional[str]) -> Optional[Cust
     )
 
 
+def customer_portal_for_slug(conn, slug: Optional[str]) -> Optional[CustomerPortal]:
+    """Resolve a portal by slug, used to map a primary manager host to its portal."""
+
+    if not slug:
+        return None
+    row = conn.execute(
+        """SELECT id, slug, display_name, hostname, status
+           FROM customer_portals WHERE slug = ?""",
+        (slug,),
+    ).fetchone()
+    if row is None:
+        return None
+    return CustomerPortal(
+        id=row["id"], slug=row["slug"], display_name=row["display_name"],
+        hostname=row["hostname"], status=row["status"],
+    )
+
+
+def normalise_primary_hosts(raw) -> frozenset:
+    """Parse the manager-app hostnames that may resolve to the default portal.
+
+    Accepts a comma/space separated string or an iterable.  Unparseable entries
+    are dropped rather than raising, so one bad value cannot disable sign-in.
+    """
+
+    if not raw:
+        return frozenset()
+    items = raw if isinstance(raw, (set, frozenset, list, tuple)) else re.split(r"[,\s]+", str(raw))
+    hosts = set()
+    for item in items:
+        try:
+            hosts.add(normalise_hostname(item))
+        except ValueError:
+            continue
+    return frozenset(hosts)
+
+
+def host_is_primary(hostname: Optional[str], primary_hosts) -> bool:
+    return hostname is not None and hostname in (primary_hosts or frozenset())
+
+
+def host_allows_portal_auth(hostname: Optional[str], *, base_domain: str, primary_hosts) -> bool:
+    """True when the request host is a customer subdomain OR a primary manager host."""
+
+    return portal_host_is_under_base(hostname, base_domain) or host_is_primary(hostname, primary_hosts)
+
+
+def resolve_portal(conn, hostname: Optional[str], *, base_domain: str, primary_hosts, default_slug: str):
+    """Map a request host to its portal.
+
+    An explicitly configured primary manager host resolves to the single default
+    portal by slug — this wins even when the host lexically sits under the base
+    domain (e.g. ``api.agroceo.co`` with base ``agroceo.co``), so a valid-looking
+    slug label can't misroute it to a non-existent tenant.  Otherwise a
+    ``<slug>.base`` customer subdomain resolves to its own tenant by hostname
+    (isolated).  Anything else resolves to nothing.
+    """
+
+    if host_is_primary(hostname, primary_hosts):
+        return customer_portal_for_slug(conn, default_slug)
+    if portal_host_is_under_base(hostname, base_domain):
+        return customer_portal_for_hostname(conn, hostname)
+    return None
+
+
 def provision_fortune_portal(conn, *, observed_at: Optional[str] = None, commit: bool = True) -> CustomerPortal:
     """Provision Fortune's hostname and approved staff roles, never identities.
 

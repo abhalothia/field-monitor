@@ -2,6 +2,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from ffl.api.portal_routes import _WHATSAPP_START_PREFILL
 from ffl.app import create_app
 from ffl.portal import (
     activate_phone_identity,
@@ -44,6 +45,61 @@ def _portal_app(tmp_path):
     provision_initial_fortune_team(app.state.conn, observed_at="2026-08-04T12:00:00+00:00")
     portal = provision_fortune_portal(app.state.conn, observed_at="2026-08-04T12:00:00+00:00")
     return app, provider, portal
+
+
+def _portal_app_on_primary_host(tmp_path, primary_host):
+    provider = FakePhoneProvider()
+    app = create_app(
+        str(tmp_path / "portal.db"), portal_auth_provider=provider,
+        portal_session_secret="portal-test-signing-secret", portal_session_max_age_seconds=600,
+        portal_primary_hosts=[primary_host], portal_default_slug="fortune",
+        # The launch shell MUST be active: it is exactly the gate that used to
+        # 401 the phone-OTP endpoints on a primary host before they were exempted.
+        launch_password="pilot-shell-secret",
+    )
+    provision_initial_fortune_team(app.state.conn, observed_at="2026-08-04T12:00:00+00:00")
+    portal = provision_fortune_portal(app.state.conn, observed_at="2026-08-04T12:00:00+00:00")
+    return app, provider, portal
+
+
+def test_phone_sign_in_works_end_to_end_on_a_primary_manager_host(tmp_path):
+    """The manager app's own host (not a customer subdomain) resolves the
+    Fortune portal, so staff sign in by phone there and land as a manager."""
+
+    primary_host = "app.agroceo.co"
+    app, provider, portal = _portal_app_on_primary_host(tmp_path, primary_host)
+    daksh = app.state.conn.execute("SELECT id FROM people WHERE name = ?", ("Daksh Bhatia",)).fetchone()
+    invite_phone_identity(
+        app.state.conn, portal_id=portal.id, person_id=daksh["id"], phone_e164="+919876543210",
+        observed_at="2026-08-04T12:01:00+00:00",
+    )
+    app.state.conn.commit()
+
+    with TestClient(app, base_url=f"https://{primary_host}") as client:
+        # The launch shell is active: a protected operating path is 401'd before
+        # sign-in, but the phone-OTP endpoints must still be reachable.
+        gated_before_login = client.get("/api/v1/manager-session/status")
+        bootstrap = client.get("/api/v1/portal/bootstrap")
+        unknown = client.post("/api/v1/portal/auth/request-code", json={"phone": "+911111111111"})
+        requested = client.post("/api/v1/portal/auth/request-code", json={"phone": "+919876543210"})
+        verified = client.post(
+            "/api/v1/portal/auth/verify-code", json={"phone": "+919876543210", "code": "123456"},
+        )
+        manager_session = client.get("/api/v1/manager-session/status")
+
+    # The manager host is NOT a customer subdomain, yet the portal resolves.
+    assert not portal_host_is_under_base(primary_host, "agroceo.com")
+    # Launch shell genuinely gates protected paths on this host...
+    assert gated_before_login.status_code == 401
+    # ...but must NOT block the phone sign-in flow (the bug this guards against).
+    assert bootstrap.status_code == 200 and bootstrap.json()["phone_sign_in"]["enabled"] is True
+    # Enumeration stays impossible: unknown and known numbers look identical.
+    assert unknown.json() == requested.json() == {"status": "code_requested"}
+    assert provider.requested == ["+919876543210"]
+    assert verified.json()["portal_role"] == "admin"
+    assert verified.json()["next_path"] == "/manager"
+    assert manager_session.json()["authenticated"] is True
+    assert manager_session.json()["auth_method"] == "phone"
 
 
 def test_customer_portal_schema_keeps_crm_contacts_out_of_identity_authority():
@@ -128,7 +184,7 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
         logout = client.post("/api/v1/portal/auth/logout")
         signed_out = client.get("/api/v1/portal/session")
 
-    assert portal_shell.status_code == 200 and "Sign in with your phone." in portal_shell.text
+    assert portal_shell.status_code == 200 and "Talk to Fortune AgroCEO." in portal_shell.text
     assert portal_css.status_code == portal_js.status_code == 200
     assert bootstrap.json() == {
         "portal": {"slug": "fortune", "name": "Fortune Rice"},
@@ -144,6 +200,8 @@ def test_portal_phone_flow_is_generic_for_unknown_numbers_and_unlocks_only_an_ac
                 {"country": "AU", "name": "Australia", "dial_code": "+61", "example": "412 345 678"},
             ],
         },
+        "language": {"default": "hi", "options": ["hi", "en"]},
+        "whatsapp_start": {"enabled": False, "number": "", "prefill": dict(_WHATSAPP_START_PREFILL)},
     }
     assert anonymous.status_code == 401
     assert unknown.json() == known.json() == {"status": "code_requested"}
@@ -166,6 +224,33 @@ def test_phone_entry_uses_supported_edge_country_only_as_a_form_default(tmp_path
 
     assert us.json()["phone_entry"]["default_country"] == "US"
     assert unsupported.json()["phone_entry"]["default_country"] == "IN"
+    # India defaults the card to Hindi; a supported non-IN edge flips it to English.
+    assert unsupported.json()["language"]["default"] == "hi"
+    assert us.json()["language"]["default"] == "en"
+
+
+def test_whatsapp_start_button_exposes_dialable_number_when_configured(tmp_path, monkeypatch):
+    app, _provider, _portal = _portal_app(tmp_path)
+    monkeypatch.setenv("FFL_LOOPMESSAGE_WHATSAPP_CONTACT_NUMBER", "+1 (917) 982-0675")
+
+    with TestClient(app, base_url="https://fortune.agroceo.com") as client:
+        start = client.get("/api/v1/portal/bootstrap").json()["whatsapp_start"]
+
+    # Digits only, ready to drop straight into a wa.me link.
+    assert start["enabled"] is True
+    assert start["number"] == "19179820675"
+    assert start["prefill"]["en"].startswith("Hi")
+    assert "AgroCEO" in start["prefill"]["hi"]
+
+
+def test_whatsapp_start_button_is_hidden_when_number_is_unset(tmp_path, monkeypatch):
+    app, _provider, _portal = _portal_app(tmp_path)
+    monkeypatch.delenv("FFL_LOOPMESSAGE_WHATSAPP_CONTACT_NUMBER", raising=False)
+
+    with TestClient(app, base_url="https://fortune.agroceo.com") as client:
+        start = client.get("/api/v1/portal/bootstrap").json()["whatsapp_start"]
+
+    assert start == {"enabled": False, "number": "", "prefill": dict(_WHATSAPP_START_PREFILL)}
 
 
 def test_phone_authenticated_field_worker_gets_only_the_personal_portal(tmp_path):

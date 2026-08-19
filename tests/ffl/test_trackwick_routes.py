@@ -115,6 +115,15 @@ def test_command_centre_board_is_manager_only_and_literal_safe(tmp_path):
                       'visit_location', 'declared', 27.95, 78.27, ?, ?, 'v1', 'valid', ?, ?, ?)""",
             (source.id, now, "c" * 64, now, now, now),
         )
+        app.state.conn.execute(
+            """INSERT INTO trackwick_visits (
+                task_id, source_id, observed_at, crop_stage, water_condition,
+                crop_condition_score, kit_status, source_fingerprint, mapping_version,
+                data_quality_status, first_seen_at, last_seen_at, created_at
+            ) VALUES ('route-task', ?, ?, 'tillering', 'adequate', 7.5, 'taken',
+                      ?, 'v1', 'valid', ?, ?, ?)""",
+            (source.id, now, "d" * 64, now, now, now),
+        )
         app.state.conn.commit()
         denied = client.get("/api/v1/trackwick/command-centre-board")
         allowed = client.get(
@@ -135,7 +144,9 @@ def test_command_centre_board_is_manager_only_and_literal_safe(tmp_path):
         "points": [{
             "id": "task_id:route-task", "latitude": 27.95, "longitude": 78.27,
             "kind": "visit_location", "confidence": "declared", "observed_at": now,
-            "label": "Field observation", "has_disease": False, "input_kinds": [], "input_approval": None, "related_farm": None,
+            "label": "Field observation", "has_disease": False,
+            "health": {"crop_condition_score": 7.5, "crop_stage": "tillering", "water_condition": "adequate", "kit_status": "taken"},
+            "input_kinds": [], "input_approval": None, "related_farm": None,
             "subject": {"kind": "farmer", "id": "route-farmer", "name": "Ramesh Kumar", "place": None, "farmer_name": "Ramesh Kumar", "open_work": 1},
         }], "places": [], "total_points": 1, "truncated": False,
     }
