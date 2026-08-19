@@ -6,7 +6,7 @@ import { COMMAND_RECENTS_KEY, CommandSearch, CommandSearchItem } from "./command
 import { FarmActivityFilter, FarmOrder, FarmStateFilter, MultiFilter, SortMenu } from "./directory-controls";
 import { farmerHref, farmerRouteFromSearch, mapHref, mapRouteFromSearch, reportedProfileHref, reviewedFarmerProfileHref, type FarmerRoute, type MapFocus, type MapViewKind } from "./route-contracts";
 
-type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "actions" | "settings";
+type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "groups" | "actions" | "settings";
 type Language = "en" | "hi";
 
 type OperatingProfile = {
@@ -318,6 +318,7 @@ type MapPoint = {
   observed_at: string;
   label: string;
   has_disease?: boolean;
+  health?: { crop_condition_score: number | null; crop_stage: string | null; water_condition: string | null; kit_status: string | null } | null;
   input_kinds?: Array<"pesticide" | "fertilizer">;
   input_approval?: boolean | null;
   related_farm?: { id: string; name: string; place: string; farmer_name: string | null } | null;
@@ -726,6 +727,16 @@ type OperatingAgent = {
 type CustomAgent = { id: string; name: string; instruction: string; enabled: boolean; status: "in_review" | "live"; updated_at: string };
 type AgentBoard = { definition_source: "code"; editable: false; agents: OperatingAgent[]; custom_agents?: CustomAgent[] };
 
+type GroupMemberRole = "farmer" | "field_worker" | "admin" | "agroceo";
+type GroupMember = { person_id: string | null; name: string; role: GroupMemberRole };
+type GroupMessage = { id: string; sender_name: string; sender_role: GroupMemberRole; text: string; sent_at: string };
+type Group = {
+  id: string; name: string; territory: string | null; member_count: number;
+  last_activity: string | null; last_message: string | null; last_sender: string | null;
+  members: GroupMember[]; messages: GroupMessage[];
+};
+type GroupsBoard = { groups: Group[] };
+
 type State = {
   profile: OperatingProfile | null;
   portfolio: Portfolio | null;
@@ -739,6 +750,7 @@ type State = {
   farmerCoverage: FarmerCoverage | null;
   agents: AgentBoard | null;
   canonicalFarmers: ReviewedFarmerCard[];
+  groups: GroupsBoard | null;
   procurementHistory: ProcurementHistory | null;
   loading: boolean;
   error: string | null;
@@ -760,6 +772,7 @@ const EMPTY_STATE: State = {
   farmerCoverage: null,
   agents: null,
   canonicalFarmers: [],
+  groups: null,
   procurementHistory: null,
   loading: true,
   error: null,
@@ -803,7 +816,7 @@ function endExpiredWorkspaceSession() {
 }
 
 type Translation = {
-  home: string; map: string; insights: string; fields: string; farmers: string; communications: string; actions: string; settings: string;
+  home: string; map: string; insights: string; fields: string; farmers: string; communications: string; groups: string; actions: string; settings: string;
   refresh: string; updated: string; loading: string; noData: string; open: string;
   fieldMap: string; programmeContext: string; notFieldMap: string; reviewedFields: string;
   people: string; nextMove: string; dataReadiness: string; unlock: string; lock: string;
@@ -815,7 +828,7 @@ type Translation = {
 
 const WORDS: Record<Language, Translation> = {
   en: {
-    home: "Today", map: "Field", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
+    home: "Today", map: "Field", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", groups: "Groups", actions: "Agents", settings: "Settings",
     refresh: "Refresh", updated: "Updated", loading: "Reading the operating record…",
     noData: "Nothing has been verified here yet.", open: "Open", fieldMap: "Field map",
     programmeContext: "Programme context", notFieldMap: "This is public programme context, not a farm boundary.",
@@ -827,7 +840,7 @@ const WORDS: Record<Language, Translation> = {
     farmTruth: "Review",
   },
   hi: {
-    home: "आज", map: "फील्ड", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
+    home: "आज", map: "फील्ड", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", groups: "समूह", actions: "एजेंट", settings: "सेटिंग्स",
     refresh: "ताज़ा करें", updated: "अपडेट", loading: "रिकॉर्ड पढ़ा जा रहा है…",
     noData: "अभी यहां कोई सत्यापित जानकारी नहीं है।", open: "खुला", fieldMap: "खेत का नक्शा",
     programmeContext: "कार्यक्रम संदर्भ", notFieldMap: "यह सार्वजनिक कार्यक्रम संदर्भ है, खेत की सीमा नहीं।",
@@ -845,6 +858,7 @@ const NAV: Array<{ view: View; href: string }> = [
   { view: "map", href: "/map" },
   { view: "farmers", href: "/farmers" },
   { view: "insights", href: "/insights" },
+  { view: "groups", href: "/groups" },
   { view: "communications", href: "/campaigns" },
 ];
 
@@ -1091,16 +1105,22 @@ export function CommandCentre({ view }: { view: View }) {
     const previous = stateRef.current;
     const session = results[4].status === "fulfilled" ? results[4].value.value : previous.session;
     const hasPrivateAccess = Boolean(session?.authenticated);
-    const privateResults = hasPrivateAccess
-      ? await Promise.allSettled([
-          readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
-          readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
-          readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
-          readJson<FarmerCoverage>("/api/v1/trackwick/farmer-coverage").then(({ value }) => value),
-          readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
-          readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
+    // Groups is an optional, decoupled surface: it fetches in parallel but with
+    // its own catch, so a missing/optional endpoint can never mark the whole
+    // operating record "stale" (which would freeze every manager's dashboard).
+    const [privateResults, groupsBoard] = hasPrivateAccess
+      ? await Promise.all([
+          Promise.allSettled([
+            readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
+            readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
+            readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
+            readJson<FarmerCoverage>("/api/v1/trackwick/farmer-coverage").then(({ value }) => value),
+            readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
+            readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
+          ]),
+          readJson<GroupsBoard>("/api/v1/communications/groups").then(({ value }) => value).catch(() => ({ groups: [] } as GroupsBoard)),
         ])
-      : [];
+      : [[], null];
     const privateFailed = privateResults.some((result) => result.status === "rejected");
     const currentRecordExists = Boolean(previous.profile);
     setState((current) => ({
@@ -1116,6 +1136,7 @@ export function CommandCentre({ view }: { view: View }) {
       farmerCoverage: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.farmerCoverage) : null,
       agents: hasPrivateAccess ? (privateResults[5]?.status === "fulfilled" ? privateResults[5].value : current.agents) : null,
       canonicalFarmers: hasPrivateAccess ? (privateResults[4]?.status === "fulfilled" ? privateResults[4].value : current.canonicalFarmers) : [],
+      groups: hasPrivateAccess ? (groupsBoard ?? current.groups) : null,
       procurementHistory: results[6].status === "fulfilled" ? results[6].value.value : current.procurementHistory,
       loading: false,
       needsLaunchLogin: !session?.authenticated && !currentRecordExists,
@@ -1280,9 +1301,9 @@ export function CommandCentre({ view }: { view: View }) {
         </div>
       </header>
       {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} askEnabled={Boolean(state.session?.authenticated)} /> : null}
-      <OwnerPulse state={state} />
+      {view === "home" ? <OwnerPulse state={state} /> : null}
 
-      {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
+      {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" || view === "groups" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
         <div>
           <p className="eyebrow">{state.profile?.coverage_label || "Fortune Farms"}</p>
           {view === "home" ? <FieldMoment points={state.trackwick?.map?.points || []} /> : <h1>{headingFor(view, t)}</h1>}
@@ -1296,6 +1317,7 @@ export function CommandCentre({ view }: { view: View }) {
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
+      {view === "groups" ? <GroupsView groups={state.groups} authenticated={Boolean(state.session?.authenticated)} /> : null}
       {view === "actions" ? <><AgentsView agents={state.agents} /><OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /></> : null}
       {view === "settings" ? <SettingsView state={state} managerBusy={managerBusy} logout={endManagerSession} /> : null}
       <nav className="mobile-nav" aria-label="Primary views">
@@ -1305,8 +1327,71 @@ export function CommandCentre({ view }: { view: View }) {
   );
 }
 
+function WhatsAppMark({ size = 20 }: { size?: number }) {
+  return <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="currentColor"><path d="M17.5 14.4c-.3-.15-1.77-.87-2.04-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.07-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.49 0 1.47 1.07 2.89 1.22 3.09.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.69.62.71.23 1.36.2 1.87.12.57-.09 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.07-.13-.27-.2-.57-.35zM12.05 21.5a9.4 9.4 0 0 1-4.8-1.32l-.34-.2-3.57.94.95-3.48-.22-.36A9.42 9.42 0 1 1 12.05 21.5z" /></svg>;
+}
+
+function messageClock(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "" : new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }).format(date);
+}
+
+function GroupAvatars({ members }: { members: GroupMember[] }) {
+  return <span className="g-avatars">
+    {members.slice(0, 4).map((m, i) => <i key={(m.person_id || m.name) + i} className={`g-av g-${m.role}`} title={`${m.name} · ${m.role.replace("_", " ")}`}>{m.name.trim().charAt(0).toUpperCase()}</i>)}
+  </span>;
+}
+
+function GroupsView({ groups, authenticated }: { groups: GroupsBoard | null; authenticated: boolean }) {
+  const [open, setOpen] = useState<Group | null>(null);
+  const list = groups?.groups || [];
+  if (!authenticated) return <p className="groups-empty">Sign in to see the WhatsApp groups AgroCEO is part of.</p>;
+  return <section className="groups-view">
+    <p className="groups-lede"><span className="groups-wa"><WhatsAppMark size={16} /></span>WhatsApp groups AgroCEO is in — tap any group to read the conversation.</p>
+    {!list.length
+      ? <p className="groups-empty">No groups yet. A group appears here the moment AgroCEO is added to a WhatsApp group.</p>
+      : <div className="groups-table" role="table" aria-label="WhatsApp groups">
+          <div className="groups-row groups-head" role="row"><span>Group</span><span>People</span><span>Latest message</span><span>Territory</span></div>
+          {list.map((g) => <button key={g.id} type="button" className="groups-row" role="row" onClick={() => setOpen(g)}>
+            <span className="g-name"><strong>{g.name}</strong></span>
+            <span className="g-people"><GroupAvatars members={g.members} />{g.member_count > 4 ? <em>+{g.member_count - 4}</em> : null}</span>
+            <span className="g-last">{g.last_message ? <>{g.last_sender ? <b>{g.last_sender.split(" ")[0]}: </b> : null}{g.last_message}</> : <span className="g-quiet">No messages yet</span>}<time>{g.last_activity ? updatedAgo(g.last_activity) : ""}</time></span>
+            <span className="g-territory">{g.territory || "—"}</span>
+          </button>)}
+        </div>}
+    {open ? <GroupModal group={open} close={() => setOpen(null)} /> : null}
+  </section>;
+}
+
+function GroupModal({ group, close }: { group: Group; close: () => void }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [close]);
+  return <div className="group-modal-backdrop" onClick={close}>
+    <aside className="group-modal" role="dialog" aria-modal="true" aria-label={group.name} onClick={(event) => event.stopPropagation()}>
+      <header className="group-modal-head">
+        <span className="group-modal-mark"><WhatsAppMark size={18} /></span>
+        <div className="group-modal-title"><h2>{group.name}</h2><p>{group.member_count} people · {group.territory || "no territory set"}</p></div>
+        <button type="button" className="group-modal-close" onClick={close} aria-label="Close">×</button>
+      </header>
+      <div className="group-members-strip">{group.members.map((m, i) => <span key={(m.person_id || m.name) + i} className={`gm-chip g-${m.role}`}>{m.name}</span>)}</div>
+      <div className="group-thread">
+        {group.messages.length
+          ? group.messages.map((msg) => <div key={msg.id} className={`gm-msg ${msg.sender_role === "agroceo" ? "gm-out" : "gm-in"}`}>
+              {msg.sender_role !== "agroceo" ? <span className={`gm-from g-${msg.sender_role}`}>{msg.sender_name}</span> : null}
+              <p>{msg.text}</p>
+              <time>{messageClock(msg.sent_at)}</time>
+            </div>)
+          : <p className="groups-empty">No messages recorded in this group yet.</p>}
+      </div>
+    </aside>
+  </div>;
+}
+
 function headingFor(view: View, t: Translation) {
-  return ({ home: "Today, in the field.", map: "Field", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
+  return ({ home: "Today, in the field.", map: "Field", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", groups: "Groups", actions: t.nextMove, settings: t.settings })[view];
 }
 
 type FieldWeather = { temperature: number; code: number; fetchedAt: number };
@@ -1653,7 +1738,7 @@ function HomeUnavailableState({ retry }: { retry: () => void }) {
   </section>;
 }
 
-type MapMode = "disease" | "active" | "compliance";
+type MapMode = "disease" | "active" | "compliance" | "health";
 
 function OperatingMap({ points, mode = "disease", preview = false, selectedPoint, onSelect, onModeChange, emptyState, clearFilters }: { points: MapPoint[]; mode?: MapMode; preview?: boolean; selectedPoint?: MapPoint | null; onSelect?: (point: MapPoint | null) => void; onModeChange?: (mode: MapMode) => void; emptyState?: { title: string; detail: string }; clearFilters?: () => void }) {
   const mapElement = useRef<HTMLDivElement | null>(null);
@@ -1799,11 +1884,12 @@ function OperatingMap({ points, mode = "disease", preview = false, selectedPoint
 }
 
 function MapModeSwitcher({ mode, onChange }: { mode: MapMode; onChange?: (mode: MapMode) => void }) {
-  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "active", "compliance"] as const).map((item) => <button type="button" key={item} onClick={() => onChange?.(item)} className={mode === item ? "active" : undefined} aria-pressed={mode === item}>{item === "disease" ? "Disease" : item === "active" ? "Active" : "Compliance"}</button>)}</div></nav>;
+  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "health", "active", "compliance"] as const).map((item) => <button type="button" key={item} onClick={() => onChange?.(item)} className={mode === item ? "active" : undefined} aria-pressed={mode === item}>{item === "disease" ? "Disease" : item === "health" ? "Health" : item === "active" ? "Active" : "Compliance"}</button>)}</div></nav>;
 }
 
 function MapLegend({ mode }: { mode: MapMode }) {
   if (mode === "disease") return <div className="map-legend" aria-label="Disease map legend"><span className="disease"><i />Disease reported</span><span className="current"><i />No disease reported</span><span className="map-size-copy">Circle size = checks nearby · dashed boxes = local pattern</span></div>;
+  if (mode === "health") return <div className="map-legend" aria-label="Health map legend"><span className="current"><i />Good condition reported</span><span className="task"><i />Fair condition</span><span className="disease"><i />Poor condition</span><span className="map-size-copy">Latest observed crop condition · reported evidence, not a verdict</span></div>;
   if (mode === "active") return <div className="map-legend" aria-label="Active map legend"><span className="task"><i />Open task</span><span className="current"><i />Recently checked</span><span className="map-size-copy">Circle size = active workload nearby · dashed boxes = local pattern</span></div>;
   return <div className="map-legend" aria-label="Compliance map legend"><span className="task"><i />Approval pending</span><span className="map-size-copy">Circle size = fertilizer/pesticide records nearby · dashed boxes = local pattern</span></div>;
 }
@@ -1854,6 +1940,9 @@ function MapView({ state }: { state: State }) {
   const [mode, setMode] = useState<MapMode>(() => initialRoute().lens);
   const syncFromHistory = useRef(true);
   const [selected, setSelected] = useState<MapPoint | null>(null);
+  // On phones the map is the hero: collapse the filter controls behind one tap.
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  useEffect(() => { if (typeof window !== "undefined" && window.innerWidth < 760) setFiltersOpen(false); }, []);
   const allPoints = state.trackwick?.map?.points || [];
   const mapIsPreparing = state.loading && !allPoints.length;
   const points = useMemo(() => {
@@ -1896,13 +1985,16 @@ function MapView({ state }: { state: State }) {
   const clearFilters = () => { setQuery(""); setKind("all"); setDays("30"); setFocus(["all"]); setExactDate(""); setMode("disease"); };
   const hasActiveFilters = Boolean(query.trim()) || kind !== "all" || days !== "30" || Boolean(exactDate) || !focus.includes("all") || mode !== "disease";
   return <section className={`map-workspace ${selected ? "map-workspace-selected" : ""}`}>
-    <div className="map-controls" aria-label="Map filters">
-      <label>Find<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Farmer, farm, village" /></label>
-      <MapTabs label="View" value={kind} onChange={setKind} options={[["all", "Everything"], ["reported_farm", "Farms"], ["farmer", "Farmers"], ["field_worker", "Workers"]]} />
-      <MapTabs label="Activity date" value={days} onChange={setDays} options={[["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "All history"]]} />
-      <MultiFilter label="Show" values={focus} options={[["all", "All points"], ["disease", "Disease reported"], ["no_disease", "No disease reported"], ["visited_l7d", "Visits L7D"], ["recent_checked", "Field activity L7D"], ["open_tasks", "Open tasks"]]} onChange={setFocus} />
-      <p className="map-summary" aria-live="polite"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong>{diseaseCount || openTaskCount ? <span>{[diseaseCount ? `${count(diseaseCount)} disease-marked ${diseaseCount === 1 ? "location" : "locations"}` : null, openTaskCount ? `${count(openTaskCount)} ${openTaskCount === 1 ? "location" : "locations"} with open tasks` : null].filter(Boolean).join(" · ")}</span> : <span>No reported disease or open tasks</span>}</p>
-    </div>
+    <details className="map-filters" open={filtersOpen} onToggle={(event) => setFiltersOpen((event.currentTarget as HTMLDetailsElement).open)}>
+      <summary className="map-filters-bar"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong><span className="map-filters-cta">Filter</span></summary>
+      <div className="map-controls" aria-label="Map filters">
+        <label><input type="search" aria-label="Find a farmer, farm, or village" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Farmer, farm, village" /></label>
+        <MapTabs label="View" value={kind} onChange={setKind} options={[["all", "Everything"], ["reported_farm", "Farms"], ["farmer", "Farmers"], ["field_worker", "Workers"]]} />
+        <MapTabs label="Activity date" value={days} onChange={setDays} options={[["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "All history"]]} />
+        <MultiFilter label="Show" values={focus} options={[["all", "All points"], ["disease", "Disease reported"], ["no_disease", "No disease reported"], ["visited_l7d", "Visits L7D"], ["recent_checked", "Field activity L7D"], ["open_tasks", "Open tasks"]]} onChange={setFocus} />
+        <p className="map-summary" aria-live="polite"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong>{diseaseCount || openTaskCount ? <span>{[diseaseCount ? `${count(diseaseCount)} disease-marked ${diseaseCount === 1 ? "location" : "locations"}` : null, openTaskCount ? `${count(openTaskCount)} ${openTaskCount === 1 ? "location" : "locations"} with open tasks` : null].filter(Boolean).join(" · ")}</span> : <span>No reported disease or open tasks</span>}</p>
+      </div>
+    </details>
     {exactDate ? <p className="map-date-filter">Showing activity recorded on {new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${exactDate}T12:00:00+05:30`))}<button type="button" onClick={() => setExactDate("")}>Clear day</button></p> : null}
     <div className="map-content"><div className="map-canvas">{mapIsPreparing ? <MapLoadingState label="Loading map" /> : <OperatingMap points={points} mode={mode} selectedPoint={selected} onSelect={setSelected} onModeChange={setMode} clearFilters={allPoints.length && hasActiveFilters ? clearFilters : undefined} emptyState={allPoints.length ? { title: "No locations match this view", detail: "Try a broader activity window, another record type, or clear the map filters." } : { title: "No saved location activity yet", detail: "Location activity will appear here after a field visit is recorded." }} />}</div></div>
     {selected ? <MapInspector point={selected} state={state} viewKind={kind} close={() => setSelected(null)} /> : null}
@@ -1921,6 +2013,10 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
   const fieldContext = subject.operating?.categories?.field_context;
   const fieldState = [fieldContext?.crop_stage, fieldContext?.water_condition, fieldContext?.kit_status].filter(Boolean).join(" · ");
   const fieldStateFact = fieldState ? [["Latest field state", fieldState]] : [];
+  // Latest observed crop condition for this evidence point (score/stage), reported not verified.
+  const healthFact = point.health && point.health.crop_condition_score != null
+    ? [["Latest condition", `${point.health.crop_condition_score}/10${point.health.crop_stage ? ` · ${point.health.crop_stage}` : ""}`]]
+    : [];
   const matchingActivity = (state.trackwick?.map?.points || []).filter((candidate) => subject.kind === "reported_farm"
     ? candidate.subject.kind === "reported_farm" && candidate.subject.id === subject.id || candidate.related_farm?.id === subject.id
     : candidate.subject.kind === subject.kind && candidate.subject.id === subject.id).sort((a, b) => new Date(b.observed_at).valueOf() - new Date(a.observed_at).valueOf());
@@ -1930,13 +2026,13 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
   const placeSummary = subject.place
     ? (state.trackwick?.map?.places || []).find((place) => place.place === subject.place)
     : null;
-  const facts = subject.kind === "reported_farm"
+  const facts = [...(subject.kind === "reported_farm"
     ? [["Farmer", farm?.farmer_name || subject.farmer_name || "—"], ["Plots", count(metrics?.reported_plot_count ?? farm?.reported_plot_count ?? undefined)], ["Open Tasks", count(metrics?.open_task_count ?? farm?.open_work ?? subject.open_work)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
     : subject.kind === "farmer"
       ? [["Reported registrations", count(metrics?.farm_count ?? farmer?.farm_candidates)], ["Open Tasks", count(metrics?.open_task_count ?? farmer?.open_work ?? subject.open_work)], ["Photo Evidence", count(metrics?.photo_reference_count ?? farmer?.crop_photo_references)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
       : subject.kind === "field_worker"
         ? [["Farmers Assigned", count(metrics?.farmer_count ?? worker?.reported_farmer_reach)], ["Open Tasks", count(metrics?.open_task_count ?? worker?.open_work ?? subject.open_work)], ["Completed Work", count(metrics?.completed_work_count ?? worker?.completed_work)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
-        : [["Place", subject.place || "—"], ["Open Tasks", count(subject.open_work)], ["Field Activity", count(matchingActivity.length)], ["Last Activity", dateTime(point.observed_at)]];
+        : [["Place", subject.place || "—"], ["Open Tasks", count(subject.open_work)], ["Field Activity", count(matchingActivity.length)], ["Last Activity", dateTime(point.observed_at)]]), ...healthFact];
   const placeFacts = placeSummary ? [
     ["Farms here", count(placeSummary.metrics.reported_farm_count)],
     ["Farmers here", count(placeSummary.metrics.farmer_count)],
@@ -1950,7 +2046,7 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
       <h2>{subject.name}</h2>
       <p className="map-inspector-place">{[subject.place, subject.farmer_name].filter(Boolean).join(" · ") || "Field activity location"}<span>{updatedAgo(point.observed_at)}</span></p>
       <div className="map-record-tags"><span>{subject.kind === "reported_farm" ? "Farm registration" : subject.kind.replaceAll("_", " ")}</span><span className={status.tone}>{status.label}</span><OperatingTagChips snapshot={subject.operating} limit={2} /></div>
-      <dl>{[...facts, ...placeFacts].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      <dl>{[...facts, ...placeFacts].filter(([, value]) => value !== "0" && value !== "—").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       <section className="map-inspector-history"><p className="eyebrow">Recent activity</p>{matchingActivity.slice(0, 4).map((activity) => <div key={activity.id}><strong>{activity.subject.place || activity.subject.farmer_name || "Field activity"}</strong><span>{dateTime(activity.observed_at)}</span></div>)}</section>
       {mapProfileHref(subject) ? <Link href={mapProfileHref(subject)!} className="primary-action">Open full profile <span aria-hidden="true">→</span></Link> : null}
     </div>
@@ -1976,7 +2072,17 @@ function matchesMapFocus(point: MapPoint, focus: Array<"all" | "disease" | "no_d
     || focus.includes("open_tasks") && openTasks > 0;
 }
 
+function healthStatus(point: MapPoint): { tone: MapActivityTone; label: string } {
+  const score = point.health?.crop_condition_score ?? null;
+  if (score == null) return { tone: "earlier", label: "No condition reported" };
+  const shown = `${score}/10`;
+  if (score >= 7) return { tone: "current", label: `Good condition reported · ${shown}` };
+  if (score >= 4) return { tone: "task", label: `Fair condition reported · ${shown}` };
+  return { tone: "disease", label: `Poor condition reported · ${shown}` };
+}
+
 function mapActivityStatus(point: MapPoint, mode?: MapMode): { tone: MapActivityTone; label: string } {
+  if (mode === "health") return healthStatus(point);
   if (mode === "disease") return point.has_disease
     ? { tone: "disease", label: "Disease reported" }
     : { tone: "current", label: "No disease reported" };
@@ -2008,12 +2114,13 @@ function mapClusterStatus(points: MapPoint[], mode?: MapMode) {
 
 function mapPointsForMode(points: MapPoint[], mode: MapMode) {
   if (mode === "disease") return points;
+  if (mode === "health") return points.filter((point) => point.health?.crop_condition_score != null);
   if (mode === "active") return points.filter((point) => point.subject.open_work > 0 || Date.now() - new Date(point.observed_at).valueOf() <= 7 * 86_400_000);
   return points.filter((point) => Boolean(point.input_kinds?.length));
 }
 
 function mapModeNoun(mode: MapMode) {
-  return mode === "disease" ? "disease checks" : mode === "active" ? "active records" : "input records";
+  return mode === "disease" ? "disease checks" : mode === "health" ? "condition reports" : mode === "active" ? "active records" : "input records";
 }
 
 function pointMarkerRadius(point: MapPoint, mode: MapMode) {
@@ -2032,6 +2139,15 @@ function clusterMarkerRadius(points: MapPoint[], mode: MapMode) {
 }
 
 function mapClusterTrend(points: MapPoint[], mode: MapMode): { tone: MapActivityTone; label: string } {
+  if (mode === "health") {
+    const scored = points.map((point) => point.health?.crop_condition_score).filter((score): score is number => score != null);
+    if (!scored.length) return { tone: "earlier", label: "No condition reported" };
+    const average = scored.reduce((total, score) => total + score, 0) / scored.length;
+    const shown = `${average.toFixed(1)}/10`;
+    if (average >= 7) return { tone: "current", label: `${count(scored.length)} condition reports · avg ${shown} (good)` };
+    if (average >= 4) return { tone: "task", label: `${count(scored.length)} condition reports · avg ${shown} (fair)` };
+    return { tone: "disease", label: `${count(scored.length)} condition reports · avg ${shown} (poor)` };
+  }
   if (mode === "disease") {
     const reported = points.filter((point) => point.has_disease).length;
     const clear = points.length - reported;
