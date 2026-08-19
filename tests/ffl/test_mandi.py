@@ -22,6 +22,7 @@ def test_mandi_degrades_gracefully_when_source_empty(tmp_path, monkeypatch):
 
 def test_mandi_caches_and_summarises(tmp_path, monkeypatch):
     conn = _conn(tmp_path)
+    monkeypatch.setenv("FFL_DATAGOV_API_KEY", "test-key")  # enable the official feed path
 
     def fake_fetch(district, commodity, timeout=8.0):
         if "Basmati" not in commodity:
