@@ -42,6 +42,7 @@ from ffl.communications.auth import configured_manager_person_id, configured_man
 from ffl.manager_session_auth import configured_manager_session_max_age_seconds, configured_manager_session_secret
 from ffl.portal import customer_portal_for_hostname, hostname_from_host_header, normalise_hostname, portal_host_is_under_base
 from ffl.portal_auth import (
+    LoopMessagePhoneOtpProvider,
     SupabasePhoneOtpProvider,
     configured_portal_session_max_age_seconds,
     configured_portal_session_secret,
@@ -207,7 +208,13 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         if manager_session_max_age_seconds is not None
         else configured_manager_session_max_age_seconds()
     )
-    app.state.portal_auth_provider = portal_auth_provider or SupabasePhoneOtpProvider.from_environment()
+    app.state.portal_auth_provider = portal_auth_provider or (
+        LoopMessagePhoneOtpProvider.from_environment(
+            loop_provider=app.state.communication_provider,
+            database_target=app.state.communication_database_target,
+        )
+        or SupabasePhoneOtpProvider.from_environment()
+    )
     app.state.portal_session_secret = (
         portal_session_secret if portal_session_secret is not None else configured_portal_session_secret()
     )

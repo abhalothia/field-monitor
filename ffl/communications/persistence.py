@@ -830,9 +830,19 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_reply_turns_phone_time ON communication_auto_reply_turns(phone, created_at)")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS communication_login_codes (
+            phone TEXT PRIMARY KEY,
+            code_hash TEXT NOT NULL,
+            expires_epoch INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_epoch INTEGER NOT NULL
+        )"""
+    )
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-auto-reply-rules", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-contact-intelligence", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-login-codes", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 
