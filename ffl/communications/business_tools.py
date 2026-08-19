@@ -303,6 +303,27 @@ def pending_updates(conn, args: Dict[str, Any]) -> str:
 FORTUNE_DISTRICTS = ["Aligarh", "Bulandshahr", "Mathura", "Gautam Buddha Nagar", "Hathras"]
 
 
+def crop_satellite(conn, args: Dict[str, Any]) -> str:
+    from ffl.communications import sentinel
+
+    q = str(args.get("farmer") or args.get("query") or "").strip()
+    if not q:
+        return "Satellite crop vigor (NDVI) is per field — name a farmer to get their field's reading."
+    # Prefer a matching farmer that actually has a GPS point on file.
+    rows = _rows(conn, """
+        SELECT p.id, p.display_name FROM trackwick_parties p
+        WHERE p.party_kind = 'farmer' AND LOWER(p.display_name) LIKE LOWER(?)
+        ORDER BY (EXISTS (SELECT 1 FROM trackwick_location_observations l
+                          WHERE l.party_id = p.id AND l.latitude IS NOT NULL)) DESC, p.id
+        LIMIT 1
+    """, ("%" + q + "%",))
+    if not rows:
+        return f"No farmer matching '{q}'."
+    summary = sentinel.field_ndvi_summary(conn, rows[0]["id"])
+    return f"{rows[0]['display_name']} — {summary}" if summary else \
+        f"No satellite reading for {rows[0]['display_name']} (no GPS on file or imagery unavailable)."
+
+
 def mandi_price(conn, args: Dict[str, Any]) -> str:
     from ffl.communications import mandi
 
@@ -328,6 +349,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "save_note": {"desc": "Save a Fortune note the user is asking to remember/record (e.g. 'note that...', 'remember...', 'log that we paid...'). args: {note: the text to save}", "run": None},
     "pending_updates": {"desc": "List pending record-update requests submitted by farmers/field officers, for owner/admin review. args: {}", "run": pending_updates},
     "mandi_price": {"desc": "Today's mandi (market) paddy price. args: {district (optional — omit for a table of all Fortune districts)}. Use for any question about price/rate/mandi/market/₹ per quintal.", "run": mandi_price},
+    "crop_satellite": {"desc": "Satellite (Sentinel-2) NDVI crop vigor for a specific farmer's field. args: {farmer: name/code}. Use for satellite/NDVI/greenness/'from space'/crop-vigor questions about a farmer.", "run": crop_satellite},
     "request_update": {"desc": "A farmer or field officer wants to update/correct a record in their own scope (e.g. 'my number changed to...', 'mark my visit done', 'update the acreage to...'). Capture it for review. args: {subject: what they want changed}", "run": None},
 }
 

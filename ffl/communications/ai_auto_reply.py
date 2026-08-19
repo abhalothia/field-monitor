@@ -154,6 +154,8 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
             lines.append("THEIR OWN RECORD (the only data you may share with them):\n" + contact["scoped_record"])
         if contact.get("mandi_price"):
             lines.append("Today's local mandi price you may share if they ask about rate/price:\n" + contact["mandi_price"])
+        if contact.get("field_ndvi"):
+            lines.append("Their field's satellite crop vigor you may share if they ask about crop health/greenness:\n" + contact["field_ndvi"])
     else:
         lines.append(
             f"The sender ({contact.get('phone')}) is not on file. Don't guess their identity, and "
@@ -409,6 +411,13 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
                     ).fetchone()
                     if drow and drow["district_name"]:
                         ctx["mandi_price"] = mandi.price_summary_for_district(conn, drow["district_name"])
+                except Exception:
+                    pass
+                # Their own field's satellite crop vigor (cached weekly).
+                try:
+                    from ffl.communications import sentinel
+
+                    ctx["field_ndvi"] = sentinel.field_ndvi_summary(conn, principal.party_id)
                 except Exception:
                     pass
             else:

@@ -890,6 +890,17 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
         )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS field_ndvi (
+            party_id TEXT PRIMARY KEY,
+            latitude REAL,
+            longitude REAL,
+            ndvi_mean REAL,
+            ndvi_class TEXT,
+            window_to TEXT,
+            fetched_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS communication_login_codes (
             phone TEXT PRIMARY KEY,
             code_hash TEXT NOT NULL,
@@ -906,6 +917,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("rbac-phase4", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("mandi-prices", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("mandi-web-cache", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("field-ndvi", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 
