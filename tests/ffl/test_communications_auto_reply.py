@@ -348,6 +348,21 @@ def test_business_access_is_gated_to_owner_admin(ffl_db):
     assert "1,273" not in plain_prompt and "not on file" in plain_prompt
 
 
+def test_business_tools_registry_is_safe(ffl_db):
+    from ffl.communications import business_tools
+
+    _schema(ffl_db)
+    assert business_tools.catalog_text()  # non-empty catalog
+    # unknown tool never raises, returns None
+    assert business_tools.run_tool(ffl_db, "does_not_exist", {}) is None
+    # a real tool with missing/empty args degrades gracefully, never raises
+    assert isinstance(business_tools.farmer_lookup(ffl_db, {}), str)
+    # every registered tool runs without raising even on an empty schema
+    for name, spec in business_tools.TOOLS.items():
+        out = business_tools.run_tool(ffl_db, name, {})
+        assert out is None or isinstance(out, str)
+
+
 def test_contact_profile_api_roundtrip(client):
     created = client.put(
         "/api/v1/communications/contact-profiles",

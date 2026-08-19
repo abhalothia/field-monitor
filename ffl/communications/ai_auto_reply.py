@@ -157,9 +157,62 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
             "member will follow up rather than promising it yourself."
         )
 
+    if contact.get("lookup_result"):
+        lines.append(
+            "LIVE LOOKUP for their exact question (quote these figures directly; if it says "
+            "none found, say so):\n" + contact["lookup_result"])
+
     if contact.get("custom_prompt"):
         lines.append(contact["custom_prompt"])
     return " ".join(lines)
+
+
+def _route_lookup(inbound_text: str, provider: Optional[str] = None, model: Optional[str] = None, timeout: float = 12.0):
+    """Pick at most one whitelisted read-only lookup for a manager's question."""
+    provider = provider or _selected_provider()
+    if provider is None:
+        return None
+    model = model or os.environ.get("FFL_AUTO_REPLY_AI_MODEL") or DEFAULT_MODELS.get(provider)
+    from ffl.communications import business_tools
+
+    system = (
+        "You route a manager's question to at most ONE read-only data lookup. "
+        "Available lookups:\n" + business_tools.catalog_text() + "\n\n"
+        "Use a lookup whenever the question is about specific farmers, an area breakdown "
+        "(district/block/village, including 'top N by X' or 'how many in <place>'), workers, "
+        "tasks by status/type, or input usage. For any block or village breakdown use "
+        "area_rollup with the right level. Reply with ONLY a compact JSON object, no prose, "
+        'no code fences: {"tool":"<name>","args":{...}}. Only if the question is truly general '
+        '(greeting, headline totals already known, opinion) reply {"tool":"none"}.'
+    )
+    try:
+        if provider == "gemini":
+            raw = _call_gemini(system, [], inbound_text, os.environ["GEMINI_API_KEY"], model, timeout)
+        elif provider == "openai":
+            raw = _call_openai_compatible("https://api.openai.com/v1/chat/completions", system, [], inbound_text, os.environ["OPENAI_API_KEY"], model, timeout)
+        elif provider == "xai":
+            raw = _call_openai_compatible("https://api.x.ai/v1/chat/completions", system, [], inbound_text, os.environ["XAI_API_KEY"], model, timeout)
+        else:
+            return None
+    except Exception:
+        return None
+    if not raw:
+        return None
+    import json
+    import re
+
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        return None
+    try:
+        obj = json.loads(match.group(0))
+    except Exception:
+        return None
+    tool = obj.get("tool")
+    if not tool or tool == "none":
+        return None
+    args = obj.get("args")
+    return tool, (args if isinstance(args, dict) else {})
 
 
 # --- model calls (with conversation history) ------------------------------
@@ -255,6 +308,14 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
             snapshot = business_context.fortune_business_snapshot(conn)
             if snapshot:
                 ctx["business_snapshot"] = snapshot
+            # Drill-down: route the question to at most one read-only lookup.
+            from ffl.communications import business_tools
+
+            routed = _route_lookup(inbound_text)
+            if routed:
+                result = business_tools.run_tool(conn, routed[0], routed[1])
+                if result:
+                    ctx["lookup_result"] = result
     except Exception:
         pass
     history = recent_turns(conn, contact)
