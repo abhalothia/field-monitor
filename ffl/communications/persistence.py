@@ -842,6 +842,29 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_operating_notes_created ON operating_notes(created_at)")
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS field_officer_identities (
+            phone TEXT PRIMARY KEY,
+            officer_party_id TEXT,
+            display_name TEXT,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS record_update_requests (
+            id TEXT PRIMARY KEY,
+            requester_phone TEXT NOT NULL,
+            requester_role TEXT NOT NULL,
+            subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 2000),
+            target_hint TEXT,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+            resolution TEXT,
+            resolved_by_phone TEXT,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_record_update_requests_status ON record_update_requests(status, created_at)")
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS communication_login_codes (
             phone TEXT PRIMARY KEY,
             code_hash TEXT NOT NULL,
@@ -855,6 +878,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-contact-intelligence", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-login-codes", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("operating-notes", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("rbac-phase4", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 

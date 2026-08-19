@@ -50,9 +50,23 @@ def resolve_principal(conn, phone: str) -> Principal:
     if role in ("owner", "admin"):
         return Principal(role=role, phone=phone, can_write=True, scope="all")
 
-    # 2) TrackWick party by mobile (farmer or field worker).
     variants = _phone_variants(phone)
     placeholders = ",".join("?" for _ in variants)
+
+    # 2) Explicitly provisioned field officer (officers have no phone in the
+    #    TrackWick data, so they are onboarded via field_officer_identities).
+    try:
+        officer = conn.execute(
+            f"SELECT officer_party_id AS pid, display_name AS name FROM field_officer_identities "
+            f"WHERE phone IN ({placeholders}) LIMIT 1",
+            tuple(variants),
+        ).fetchone()
+    except Exception:
+        officer = None
+    if officer is not None:
+        return Principal(role="field_worker", phone=phone, party_id=officer["pid"], name=officer["name"], can_write=True, scope="assigned")
+
+    # 3) TrackWick party by mobile (farmer or field worker).
     try:
         row = conn.execute(
             f"""SELECT party.id AS id, party.party_kind AS kind, party.display_name AS name
@@ -71,6 +85,41 @@ def resolve_principal(conn, phone: str) -> Principal:
     if row["kind"] == "field_worker":
         return Principal(role="field_worker", phone=phone, party_id=row["id"], name=row["name"], can_write=True, scope="assigned")
     return Principal(role="farmer", phone=phone, party_id=row["id"], name=row["name"], can_write=True, scope="self")
+
+
+def provision_field_officer(conn, *, phone: str, display_name: str, officer_party_id: Optional[str] = None) -> Principal:
+    """Onboard a field officer's phone so they get scoped access.
+
+    If officer_party_id is not given, match the officer to a TrackWick
+    field_worker party by display name (best-effort) so their assignments resolve.
+    """
+    from datetime import datetime, timezone
+
+    phone = (phone or "").strip()
+    name = (display_name or "").strip()
+    if not (phone.startswith("+") and phone[1:].isdigit()):
+        raise ValueError("phone must be E.164")
+    if not name:
+        raise ValueError("display_name is required")
+    party_id = officer_party_id
+    if party_id is None:
+        try:
+            match = conn.execute(
+                "SELECT id FROM trackwick_parties WHERE party_kind = 'field_worker' "
+                "AND LOWER(display_name) LIKE LOWER(?) ORDER BY id LIMIT 1",
+                ("%" + name + "%",),
+            ).fetchone()
+            party_id = match["id"] if match else None
+        except Exception:
+            party_id = None
+    conn.execute(
+        "INSERT INTO field_officer_identities (phone, officer_party_id, display_name, created_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT (phone) DO UPDATE SET officer_party_id = excluded.officer_party_id, display_name = excluded.display_name",
+        (phone, party_id, name, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    return Principal(role="field_worker", phone=phone, party_id=party_id, name=name, can_write=True, scope="assigned")
 
 
 def farmer_party_ids_in_scope(conn, principal: Principal) -> Optional[List[str]]:

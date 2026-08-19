@@ -263,6 +263,43 @@ def save_note(conn, *, author_phone: str, author_role: str, note: str) -> Option
     return text
 
 
+def request_record_update(conn, *, requester_phone: str, requester_role: str, subject: str, target_hint: Optional[str] = None) -> Optional[str]:
+    """Capture a scoped update request for owner review (never a direct mutation)."""
+    import uuid
+    from datetime import datetime, timezone
+
+    text = (subject or "").strip()
+    if not text:
+        return None
+    text = text[:2000]
+    try:
+        conn.execute(
+            "INSERT INTO record_update_requests "
+            "(id, requester_phone, requester_role, subject, target_hint, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+            (str(uuid.uuid4()), requester_phone, requester_role, text, (target_hint or None), datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        return None
+    return text
+
+
+def pending_updates(conn, args: Dict[str, Any]) -> str:
+    rows = _rows(conn, """
+        SELECT requester_role, target_hint, subject, created_at
+        FROM record_update_requests WHERE status = 'pending'
+        ORDER BY created_at DESC LIMIT 15
+    """)
+    if not rows:
+        return "No pending update requests."
+    out = ["Pending update requests (from farmers/field officers):"]
+    for r in rows:
+        who = (r["target_hint"] + " " if r["target_hint"] else "") + f"({r['requester_role']})"
+        out.append(f"- {who}: {r['subject']} [{str(r['created_at'])[:10]}]")
+    return "\n".join(out)
+
+
 # name -> (description with args, function)
 TOOLS: Dict[str, Dict[str, Any]] = {
     "farmer_lookup": {"desc": "Find a specific farmer by name or code. args: {query}", "run": farmer_lookup},
@@ -276,11 +313,13 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "crop_health": {"desc": "Crop health & field conditions from visits — avg condition score, low-scoring/at-risk count, water status (flooded/wet/dry), and crop growth stage. Use for any water/flooding/drought/crop-stage/risk question. args: {}", "run": crop_health},
     "recall_notes": {"desc": "Read back Fortune's own saved notes (decisions, procurement facts, reminders). args: {query (optional filter)}", "run": recall_notes},
     "save_note": {"desc": "Save a Fortune note the user is asking to remember/record (e.g. 'note that...', 'remember...', 'log that we paid...'). args: {note: the text to save}", "run": None},
+    "pending_updates": {"desc": "List pending record-update requests submitted by farmers/field officers, for owner/admin review. args: {}", "run": pending_updates},
+    "request_update": {"desc": "A farmer or field officer wants to update/correct a record in their own scope (e.g. 'my number changed to...', 'mark my visit done', 'update the acreage to...'). Capture it for review. args: {subject: what they want changed}", "run": None},
 }
 
 # Tools that mutate; executed only for principals with write access, via the
 # assistant (which supplies the authenticated author), never through run_tool.
-WRITE_TOOLS = frozenset({"save_note"})
+WRITE_TOOLS = frozenset({"save_note", "request_update"})
 
 
 def catalog_text() -> str:

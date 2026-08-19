@@ -378,25 +378,39 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
             routed = _route_lookup(inbound_text)
             if routed:
                 tool, args = routed
-                if tool in business_tools.WRITE_TOOLS and principal.can_write:
+                if tool == "save_note" and principal.can_write:
                     saved = business_tools.save_note(
                         conn, author_phone=contact, author_role=principal.role,
                         note=str((args or {}).get("note") or text),
                     )
                     ctx["lookup_result"] = ("Saved this note: " + saved) if saved else "Could not save that note."
+                elif tool == "request_update":
+                    ctx["lookup_result"] = "Owners don't need update requests — you can change records directly or save a note."
                 else:
                     result = business_tools.run_tool(conn, tool, args)
                     if result:
                         ctx["lookup_result"] = result
-        elif principal.role == "farmer":
+        elif principal.role in ("farmer", "field_worker"):
             ctx["known"] = True
             ctx["name"] = ctx.get("name") or principal.name
-            ctx["scoped_record"] = business_tools.farmer_self_summary(conn, principal.party_id) if principal.party_id else None
-            ctx["self_note"] = "This is one of our registered farmers, speaking about THEIR own record only."
-        elif principal.role == "field_worker":
-            ctx["known"] = True
-            scope = rbac.farmer_party_ids_in_scope(conn, principal)
-            ctx["self_note"] = f"This is a field officer ({principal.name}); they may discuss only their {len(scope) if scope else 0} assigned farmers."
+            if principal.role == "farmer":
+                ctx["scoped_record"] = business_tools.farmer_self_summary(conn, principal.party_id) if principal.party_id else None
+                ctx["self_note"] = "This is one of our registered farmers, speaking about THEIR own record only."
+            else:
+                scope = rbac.farmer_party_ids_in_scope(conn, principal)
+                ctx["self_note"] = f"This is a field officer ({principal.name}); they may discuss only their {len(scope) if scope else 0} assigned farmers."
+            # Scoped write: capture an update request for review. Any read intent
+            # is ignored here so they can never pull another person's record.
+            routed = _route_lookup(inbound_text)
+            if routed and routed[0] == "request_update" and principal.can_write:
+                saved = business_tools.request_record_update(
+                    conn, requester_phone=contact, requester_role=principal.role,
+                    subject=str((routed[1] or {}).get("subject") or text), target_hint=principal.name,
+                )
+                ctx["lookup_result"] = (
+                    "Update request logged for the Fortune team to review: " + saved
+                    if saved else "Could not log that request."
+                )
         else:
             ctx["public"] = True
     except Exception:

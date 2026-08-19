@@ -29,3 +29,30 @@ def test_scope_helper_semantics():
     assert rbac.farmer_party_ids_in_scope(None, allp) is None
     # 'self' scope returns exactly the principal's own party without a DB call
     assert rbac.farmer_party_ids_in_scope(None, selfp) == ["p1"]
+
+
+def test_field_officer_provisioning_and_resolution(tmp_path):
+    conn = open_connection(str(tmp_path / "rbac.db"))
+    create_schema(conn)
+    create_communications_schema(conn)
+    rbac.provision_field_officer(conn, phone="+15085550111", display_name="Test Officer")
+    p = rbac.resolve_principal(conn, "+15085550111")
+    assert p.role == "field_worker" and p.can_write is True and p.scope == "assigned"
+    conn.close()
+
+
+def test_update_request_capture_and_review(tmp_path):
+    from ffl.communications import business_tools
+
+    conn = open_connection(str(tmp_path / "rbac.db"))
+    create_schema(conn)
+    create_communications_schema(conn)
+    assert business_tools.pending_updates(conn, {}) == "No pending update requests."
+    saved = business_tools.request_record_update(
+        conn, requester_phone="+91999", requester_role="farmer",
+        subject="mobile changed to 9998887776", target_hint="SOHANLAL",
+    )
+    assert saved == "mobile changed to 9998887776"
+    listed = business_tools.pending_updates(conn, {})
+    assert "SOHANLAL" in listed and "9998887776" in listed
+    conn.close()
