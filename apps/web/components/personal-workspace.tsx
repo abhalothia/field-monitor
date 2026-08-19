@@ -5,7 +5,8 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 
 type Role = "field_worker" | "farmer";
-type Session = { authenticated: boolean; person_name: string; access_role: Role; next_path: string };
+type PortalRole = "owner" | "admin" | "field_worker" | "farmer";
+type Session = { authenticated: boolean; person_name: string; portal_role: PortalRole; next_path: string };
 type Overview = {
   person: { name: string; role: Role };
   work: Array<{ id: string; title: string; status: string; due_at: string; field_name: string; crop_name: string }>;
@@ -17,6 +18,12 @@ function dateLine(value: string) {
   return Number.isNaN(date.valueOf()) ? "Due date to be confirmed" : new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }).format(date);
 }
 
+function routeForRole(role: PortalRole) {
+  if (role === "field_worker") return "/field-work";
+  if (role === "farmer") return "/farmer";
+  return "/home";
+}
+
 export function PersonalWorkspace({ expectedRole }: { expectedRole: Role }) {
   const router = useRouter();
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -25,13 +32,13 @@ export function PersonalWorkspace({ expectedRole }: { expectedRole: Role }) {
   useEffect(() => {
     let active = true;
     void Promise.all([
-      fetch("/api/v1/identity/session", { credentials: "same-origin", cache: "no-store" }),
-      fetch("/api/v1/my/overview", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/portal/session", { credentials: "same-origin", cache: "no-store" }),
+      fetch("/api/v1/portal/my/overview", { credentials: "same-origin", cache: "no-store" }),
     ]).then(async ([sessionResponse, overviewResponse]) => {
       if (!active) return;
       if (!sessionResponse.ok || !overviewResponse.ok) {
         if (sessionResponse.status === 401 || overviewResponse.status === 401) {
-          void fetch("/api/v1/launch/logout", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+          void fetch("/api/v1/portal/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
           router.replace(`/login?next=${expectedRole === "field_worker" ? "/field-work" : "/farmer"}&reason=session-expired`);
           return;
         }
@@ -39,8 +46,8 @@ export function PersonalWorkspace({ expectedRole }: { expectedRole: Role }) {
         return;
       }
       const session = (await sessionResponse.json()) as Session;
-      if (session.access_role !== expectedRole) {
-        router.replace(session.next_path);
+      if (session.portal_role !== expectedRole) {
+        router.replace(routeForRole(session.portal_role));
         return;
       }
       setOverview((await overviewResponse.json()) as Overview);

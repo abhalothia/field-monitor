@@ -12,10 +12,15 @@ import json
 from typing import Any, Dict, Optional
 
 from ffl.communications import persistence
+from ffl.communications.campaigns import complete_workflow_response
 from ffl.communications.commands import execute_admin_read_command
+from ffl.communications.identity import resolve_communication_endpoint
 from ffl.communications.interactions import (
     find_interaction_for_inbound,
     mark_interaction_responded,
+)
+from ffl.communications.reflections import (
+    is_daily_reflection_interaction,
 )
 
 
@@ -88,8 +93,17 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
     # exactly one active portal authority, and an allow-listed command shape.
     # A farmer or worker using identical wording continues through the normal
     # review-only field route below.
-    admin_query = execute_admin_read_command(
-        conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
+    admin_query = (
+        execute_admin_read_command(
+            conn, provider=provider.name, endpoint_id=endpoint["id"], text=event.get("text", ""),
+        )
+        if (
+            event.get("event_type") == "message_inbound"
+            and not attachments
+            and isinstance(event.get("text"), str)
+            and event["text"].strip()
+        )
+        else None
     )
     if admin_query is not None:
         stored_query = persistence.create_admin_query(
@@ -107,6 +121,22 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         persistence.update_event_status(conn, event_id, "processed")
         return InboundOutcome(event_id=event_id, kind="admin_query", admin_query_id=stored_query["id"])
 
+    # A confirmation is intentionally narrower than the ordinary command
+    # grammar: only literal yes/no text can act, it must prove the outbound
+    # opaque passthrough (or be the sole accepted draft for this verified
+    # endpoint), and a reaction can never enter this branch.
+    confirmation_intent = _confirmation_intent(event)
+    if confirmation_intent is not None:
+        resolution = persistence.resolve_interpretation_confirmation(
+            conn, event_id, endpoint["id"], event.get("_ffl_context_token_hash"), confirmation_intent,
+        )
+        if resolution is not None:
+            return InboundOutcome(
+                event_id=event_id,
+                kind="review_candidate" if resolution["outcome"] == "submitted" else "declined",
+                candidate_id=resolution.get("candidate_id"),
+            )
+
     interaction = find_interaction_for_inbound(
         conn,
         provider.name,
@@ -116,9 +146,58 @@ def process_inbound_event(conn, provider, event: Dict[str, Any], stored_event: D
         context_token_hash=event.get("_ffl_context_token_hash"),
     )
     if interaction is None:
+        # An ordinary direct media update is eligible only when the endpoint's
+        # *current* Fortune authority resolves to exactly one allocation.  No
+        # contact, prose, or media itself supplies identity/scope.  Admins,
+        # unknown identities, groups, and ambiguous field coverage remain a
+        # human context review.
+        context = _unprompted_interpretation_context(conn, provider.name, endpoint, event)
+        if context is not None:
+            profile_id, allocation_id = context
+            persistence.create_interpretation_job(
+                conn, event_id, None, None, profile_id, endpoint["id"], allocation_id,
+                endpoint["person_id"],
+            )
+            return _review(conn, event_id, "context_review", "interpretation_pending")
         return _review(conn, event_id, "context_review", "interaction_unresolved")
 
+    # A reaction is useful timeline/context evidence, but it is never an
+    # instruction, work confirmation, opt-out, or farm-truth write.  The raw
+    # reaction stays in the sealed receipt while this redacted fact enters the
+    # review trail.  It also does not close the interaction: the participant
+    # can still answer the actual question afterward.
+    if event.get("event_type") == "message_reaction":
+        return _review(
+            conn, event_id, "context_review", "reaction_received",
+            interaction_run_id=interaction.id,
+        )
+
     intent = _intent(event)
+    # A daily reflection is intentionally multimodal.  Its exact interaction
+    # establishes scope, but it now queues a private interpretation job rather
+    # than manufacturing a review candidate.  The worker waits for retained
+    # media and Task 8 will require the sender's exact confirmation before a
+    # normal candidate can exist.
+    if is_daily_reflection_interaction(conn, interaction.id) and intent != "opt_out":
+        if interaction.profile_id is None or interaction.allocation_id is None:
+            return _review(conn, event_id, "context_review", "interpretation_context_incomplete")
+        reflection = conn.execute(
+            """SELECT reflection.id FROM communication_farm_reflections reflection
+               JOIN communication_workflow_runs run ON run.id = reflection.workflow_run_id
+               WHERE run.interaction_run_id = ?""",
+            (interaction.id,),
+        ).fetchone()
+        if reflection is None:
+            return _review(conn, event_id, "context_review", "interpretation_reflection_unresolved")
+        persistence.create_interpretation_job(
+            conn, event_id, interaction.id, reflection["id"], interaction.profile_id,
+            endpoint["id"], interaction.allocation_id, endpoint["person_id"],
+        )
+        _mark_responded(conn, interaction.id)
+        return _review(
+            conn, event_id, "context_review", "interpretation_pending",
+            interaction_run_id=interaction.id,
+        )
     if intent is None:
         return _review(conn, event_id, "context_review", "intent_unrecognized")
     # An opt-out must always be honored once the interaction itself is exact;
@@ -186,6 +265,47 @@ def _endpoint_for_stored_event(conn, provider, stored_event: Dict[str, Any]) -> 
     return dict(row) if row is not None else None
 
 
+def _unprompted_interpretation_context(
+    conn, provider_name: str, endpoint: Dict[str, Any], event: Dict[str, Any],
+) -> Optional[tuple[str, str]]:
+    """Return one verified farmer/worker profile+allocation for direct media.
+
+    This remains intentionally stricter than endpoint lookup: one person can
+    have more than one profile or allocation, and neither ambiguity is safe to
+    resolve from a WhatsApp message.  The later worker repeats the same
+    authority and relational checks immediately before model I/O.
+    """
+    if (
+        event.get("event_type") != "message_inbound"
+        or not isinstance(event.get("attachments"), list)
+        or not event["attachments"]
+    ):
+        return None
+    profiles = conn.execute(
+        """SELECT profile.id, profile.portal_id
+           FROM communication_profiles profile
+           JOIN communication_endpoint_verifications verification
+             ON verification.profile_id = profile.id
+            AND verification.endpoint_id = ?
+            AND verification.status = 'active'
+           WHERE profile.person_id = ? AND profile.status = 'active'""",
+        (endpoint["id"], endpoint["person_id"]),
+    ).fetchall()
+    matches: list[tuple[str, str]] = []
+    for profile in profiles:
+        resolution = resolve_communication_endpoint(
+            conn, provider_name, endpoint["address"], profile["portal_id"],
+        )
+        if (
+            resolution.state in {"eligible_farmer", "eligible_field_worker"}
+            and resolution.person_id == endpoint["person_id"]
+            and resolution.endpoint_id == endpoint["id"]
+            and len(resolution.allocation_ids) == 1
+        ):
+            matches.append((profile["id"], resolution.allocation_ids[0]))
+    return matches[0] if len(matches) == 1 else None
+
+
 def _intent(event: Dict[str, Any]) -> Optional[str]:
     provided = event.get("intent")
     if isinstance(provided, str) and provided in _INTENTS:
@@ -196,6 +316,17 @@ def _intent(event: Dict[str, Any]) -> Optional[str]:
     return _EXACT_TEXT_INTENTS.get(text.strip().casefold())
 
 
+def _confirmation_intent(event: Dict[str, Any]) -> Optional[str]:
+    """Return only exact sender confirmation text, never a reaction/intention hint."""
+    if event.get("event_type") != "message_inbound" or event.get("message_type") != "text":
+        return None
+    text = event.get("text")
+    if not isinstance(text, str):
+        return None
+    token = text.strip().casefold()
+    return {"yes": "confirm", "no": "decline"}.get(token)
+
+
 def _review(conn, event_id: str, state: str, reason: str, **references: Optional[str]) -> InboundOutcome:
     persistence.create_inbound_review(conn, event_id, state, reason)
     return _persist_outcome(conn, event_id, state, **references)
@@ -203,7 +334,9 @@ def _review(conn, event_id: str, state: str, reason: str, **references: Optional
 
 def _persist_outcome(conn, event_id: str, kind: str, **references: Optional[str]) -> InboundOutcome:
     stored = persistence.create_inbound_outcome(conn, event_id, kind, **references)
-    persistence.update_event_status(conn, event_id, "review_required" if kind != "opt_out" else "processed")
+    persistence.update_event_status(
+        conn, event_id, "processed" if kind in {"opt_out", "declined"} else "review_required",
+    )
     return _outcome(stored)
 
 
@@ -215,6 +348,8 @@ def _outcome(row: Dict[str, Any]) -> InboundOutcome:
 
 
 def _mark_responded(conn, interaction_run_id: str) -> None:
+    if complete_workflow_response(conn, interaction_run_id):
+        return
     try:
         mark_interaction_responded(conn, interaction_run_id)
     except ValueError:

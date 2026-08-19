@@ -22,6 +22,8 @@ The product has one promise:
 | What is actually present in the live Fortune TrackWick tenant | [Live TrackWick inventory](TRACKWICK-LIVE-INVENTORY.md) |
 | How to measure Fortune purchase share without retaining grower identities | [Purchase capture](PURCHASE-CAPTURE.md) |
 | What is live, what must be configured next, and the three future operating loops | [Next tiers](NEXT-TIERS.md) |
+| The dark WhatsApp contract, readiness, and direct LoopMessage takeover | [Field communications PRD](prds/PRD-07-field-communications-whatsapp.md), [contract](LOOPMESSAGE-WHATSAPP-CONTRACT.md), [readiness](WHATSAPP-READINESS.md), [direct takeover](LOOPMESSAGE-DIRECT-TAKEOVER.md), and [runbook](LOOPMESSAGE-RUNBOOK.md) |
+| How multi-group contacts and automated direct updates should be added | [Contact, group, and automated-update plan](CONTACT-GROUP-AUTOMATION-PLAN.md) |
 | How to run or deploy the private application | [Local run](LOCAL-RUN.md) and [Deployment](DEPLOYMENT.md) |
 
 ## What this product is—and is not

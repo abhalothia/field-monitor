@@ -15,8 +15,9 @@ flowchart LR
   F["Field PWA"] --> API["AGRO CEO FastAPI on Vercel"]
   M["Manager web: Next.js"] --> W["Same-origin API rewrite"] --> API
   API --> DB["Supabase Postgres: private agro schema"]
-  API --> E["Future private evidence store"]
-  W["WhatsApp / source workers"] -. "disabled until separately approved" .-> API
+  API --> E["Private Supabase Storage"]
+  L["LoopMessage"] --> API
+  C["Authenticated Vercel Cron"] --> API
 ```
 
 ## Production configuration
@@ -31,10 +32,10 @@ environment, never in git or browser configuration:
 - `FFL_LAUNCH_COOKIE_SECURE=true`
 - `FFL_PUBLIC_ORIGIN=https://www.agroceo.co`
 
-Do not copy Supabase service keys, a database owner/migration password,
-LoopMessage credentials, model-provider keys, or other unrelated local keys to
-Vercel. The runtime role can read and write the private operating tables but
-cannot create schema objects. Supabase's Data API remains unexposed for
+Do not copy a database owner/migration password or unrelated credentials to
+Vercel. Fortune's LoopMessage and private Storage credentials belong only in
+the FastAPI project's encrypted Production environment. The runtime roles
+cannot create schema objects, and Supabase's Data API remains unexposed for
 `agro`.
 
 The separate Next.js project receives only `FFL_API_ORIGIN` (the FastAPI
@@ -52,15 +53,17 @@ domain and cutover contract is in [NEXT-WEB-CUTOVER.md](NEXT-WEB-CUTOVER.md).
 3. Add durable private evidence storage before accepting production uploads.
 4. Enable one reviewed public-data adapter at a time, with provenance and
    source-run records.
-5. Treat scheduled workers, WhatsApp, and named account/RBAC as later gates;
-   they are not implied by this deployment.
+5. Enable the authenticated communications cron only after its separate role,
+   provider proof, secrets, and verified endpoint are complete.
 
 ## WhatsApp and AI gates
 
-WhatsApp remains disabled. No personal-assistant code, user data, or
-credentials cross into FFL. A future activation still requires an approved
-provider account, verified webhook, approved templates, consent/opt-out,
-worker recovery, alerting, and the field PWA fallback.
+Fortune owns its LoopMessage rail directly on this Vercel project; Hermes is
+not in the request path and no personal-assistant data or credentials cross
+into FFL. The webhook only seals authenticated receipts. A separate
+least-privilege database role and authenticated Vercel Cron run the bounded
+worker. Campaigns, templates, groups, automatic enrollment, scheduled prompts,
+and automatic farm-truth writes remain disabled for the first canary.
 
 AGRO CEO does not currently make automatic agronomic recommendations. Any
 future intelligence is an attributable, human-reviewed draft, never a

@@ -69,7 +69,11 @@ ACROP is a useful reference for a Hindi-first market and crop-protection experie
 3. **Observe:** add satellite only after parcel/block geometry and a field-ground-truth loop exist.
 4. **Economics:** add input lots, actual intervention cost, harvest lots, buyer terms, realised sales, and payment status.
 5. **Learn:** compare season/blocks only after soil, weather, practice, and harvest measurement context is complete enough to make the comparison honest.
-6. **Assist:** let a model draft a cited summary or a review candidate only after the previous layers produce trustworthy history.
+6. **Assist:** let a model draft a cited review input only after the previous
+   layers produce trustworthy history. For the WhatsApp lane, only retained
+   image/audio evidence may cross the optional model boundary; text and voice
+   transcripts remain private human evidence. A model draft needs exact sender
+   confirmation and audited admin publication before any canonical write.
 
 ## Data-quality gates
 
@@ -78,3 +82,24 @@ ACROP is a useful reference for a Hindi-first market and crop-protection experie
 - A commercial record identifies whether it is an indicative market price, buyer offer, contract, realised sale, or payment.
 - A source record becomes stale at its declared freshness target; a manager can see its last successful run and limitation.
 - Any model output names its sources, uncertainty, reviewer, and disposition. It has no direct write or send authority.
+
+## Direct WhatsApp evidence lane
+
+The Fortune LoopMessage lane is an optional private ingress, not a second
+source of farm truth. It accepts only direct WhatsApp events from the exact
+configured sender after dashboard authorization, then retains a sealed receipt
+and opaque evidence references. Groups, unknown contacts, sender/channel
+mismatches, malformed events, and oversized bodies do not reach operating data.
+
+An image/audio observation may become a finite, cited, sender-confirmed review
+candidate; reactions and delivery status are context only. A text message or
+transcript cannot enter the model boundary. No inbound event, model result,
+confirmation, workflow result, or reported health score automatically changes a
+farm/block/crop fact. The sole canonical path is a current-authority,
+human-reviewed, audited publication.
+
+At present the lane is source-tested and dark. Sandbox proof, the authenticated
+Vercel ingress/worker deployment, sender-bound health, reviewed endpoints, and a live
+canary are separate evidence states. Provider campaigns/templates, destructive
+provider APIs, broad enrollment, transport-edge groups, legacy daily scheduling,
+and the disabled weekly code agent remain off.

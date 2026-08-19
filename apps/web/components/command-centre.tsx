@@ -6,7 +6,7 @@ import { COMMAND_RECENTS_KEY, CommandSearch, CommandSearchItem } from "./command
 import { FarmActivityFilter, FarmOrder, FarmStateFilter, MultiFilter, SortMenu } from "./directory-controls";
 import { farmerHref, farmerRouteFromSearch, mapHref, mapRouteFromSearch, reportedProfileHref, reviewedFarmerProfileHref, type FarmerRoute, type MapFocus, type MapViewKind } from "./route-contracts";
 
-type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "actions" | "settings";
+type View = "home" | "map" | "insights" | "fields" | "farmers" | "communications" | "groups" | "actions" | "settings";
 type Language = "en" | "hi";
 
 type OperatingProfile = {
@@ -318,6 +318,7 @@ type MapPoint = {
   observed_at: string;
   label: string;
   has_disease?: boolean;
+  health?: { crop_condition_score: number | null; crop_stage: string | null; water_condition: string | null; kit_status: string | null } | null;
   input_kinds?: Array<"pesticide" | "fertilizer">;
   input_approval?: boolean | null;
   related_farm?: { id: string; name: string; place: string; farmer_name: string | null } | null;
@@ -345,6 +346,19 @@ type PasswordIdentitySummary = {
   access_role: "owner" | "admin" | "field_worker" | "farmer";
   identity_status: "active" | "suspended";
 };
+type WhatsAppAdminRoster = {
+  capacity: number;
+  approved_count: number;
+  over_capacity: boolean;
+  admins: Array<{
+    id: string;
+    name: string;
+    role: "owner" | "admin";
+    approval_status: "approved";
+    login_status: string;
+    phone_last4?: string | null;
+  }>;
+};
 
 type ReviewedFarmDirectoryItem = {
   state: "reviewed";
@@ -356,6 +370,7 @@ type ReviewedFarmDirectoryItem = {
   open_work_count: number;
   latest_update_at?: string | null;
   operating?: OperatingSnapshot;
+  reflection?: ReflectionLatest | null;
 };
 type ReportedFarmDirectoryItem = {
   state: "reported";
@@ -395,6 +410,107 @@ type EntityUpdate = {
   actor?: string | null;
   finding_kind?: string;
   declared_severity?: string;
+  reported_health_score?: number;
+  evidence_completeness_score?: number;
+};
+type ReflectionLatest = {
+  reported_health_score: number;
+  condition: "on_track" | "watch" | "urgent";
+  evidence_completeness_score: number;
+  reflection_on: string;
+  photo_count: number;
+  voice_count: number;
+};
+type ReflectionMedia = {
+  id: string;
+  kind: "photo" | "voice" | "file";
+  media_type: string;
+  size_bytes: number;
+  captured_at: string;
+  url: string;
+};
+type FarmReflection = {
+  id: string;
+  reflection_on: string;
+  status: "reviewed";
+  farmer_name: string;
+  crop_name: string;
+  field_id: string;
+  field_name: string;
+  summary: string;
+  crop_stage: string;
+  condition: "on_track" | "watch" | "urgent";
+  support_needed: string;
+  reported_health_score: number;
+  evidence_completeness_score: number;
+  reviewer_name?: string | null;
+  reviewed_at: string;
+  updated_at: string;
+  media: ReflectionMedia[];
+};
+type ReflectionReviewItem = Omit<FarmReflection, "status" | "summary" | "crop_stage" | "condition" | "support_needed" | "reported_health_score" | "reviewed_at"> & {
+  status: "collecting";
+  summary: null;
+  crop_stage: null;
+  condition: null;
+  support_needed: null;
+  reported_health_score: null;
+  reviewed_at: null;
+};
+type WhatsAppReadiness = {
+  status: "ready" | "inbound_ready" | "blocked";
+  live_inbound_eligible: boolean;
+  live_outbound_eligible: boolean;
+  checks: Record<string, boolean>;
+  template_send_supported: boolean;
+  gaps: string[];
+};
+type CommunicationHealth = {
+  failed_delivery_count: number;
+  unknown_delivery_count: number;
+  awaiting_response_count: number;
+  review_required_count: number;
+  retryable_receipt_count: number;
+  unavailable_media_count: number;
+  failed_media_count: number;
+  identity_review_count: number;
+  context_review_count: number;
+};
+type CommunicationWorkflow = {
+  id: string;
+  workflow_key: string;
+  version: number;
+  purpose: string;
+  status: "draft" | "published" | "paused";
+  trigger: Record<string, unknown>;
+  response_deadline_hours: number;
+  run_count: number;
+  latest_run_at?: string | null;
+  open_escalation_count: number;
+  published_at?: string | null;
+};
+type CommunicationRunStep = {
+  id: string;
+  kind: "reminder" | "escalation";
+  due_at: string;
+  status: string;
+  resolution_note?: string | null;
+};
+type CommunicationWorkflowRun = {
+  id: string;
+  person_name: string;
+  crop_name: string;
+  interaction_status: string;
+  created_at: string;
+  steps: CommunicationRunStep[];
+};
+type CommunicationControl = {
+  portal: { id: string; name: string };
+  readiness: WhatsAppReadiness;
+  health: CommunicationHealth;
+  reflection_queue: ReflectionReviewItem[];
+  workflows: CommunicationWorkflow[];
+  runs: CommunicationWorkflowRun[];
 };
 type FarmRecord = {
   state: "reviewed";
@@ -415,6 +531,12 @@ type FarmRecord = {
   };
   people: EntityPerson[];
   updates: EntityUpdate[];
+  reflections: {
+    latest: ReflectionLatest | null;
+    items: FarmReflection[];
+    label: string;
+    limitation: string;
+  };
   context: { state: string; message: string };
   limitations: string[];
 };
@@ -562,9 +684,58 @@ type ProfileSelection = {
   reauth?: boolean;
 };
 
-type OperatingAgent = { id: string; name: string; count: number; summary: string; status: "live" };
+type AgentStatus = "enabled" | "disabled" | "blocked";
+type AgentGroup = {
+  id: string;
+  group_key: string;
+  name: string;
+  group_type: "district" | "team" | "farmer_cohort";
+  status: string;
+  member_count: number;
+  members_by_role: Record<string, number>;
+};
+type OperatingAgent = {
+  id: string;
+  version: number;
+  name: string;
+  description: string;
+  count: number;
+  summary: string;
+  status: AgentStatus;
+  enabled: boolean;
+  definition_source: "code";
+  editable: false;
+  trigger: { kind: string; label: string };
+  group_keys: string[];
+  groups: AgentGroup[];
+  recipient_roles: string[];
+  recipient_count: number;
+  channel: "in_app" | "whatsapp_direct";
+  template_key: string | null;
+  blocker: string | null;
+  latest_run: {
+    id: string;
+    scheduled_for: string;
+    status: "planned" | "handed_off" | "suppressed" | "completed" | "cancelled";
+    selected_count: number;
+    handed_off_count: number;
+    suppressed_count: number;
+    completed_count: number;
+    workflow_run_count: number;
+  } | null;
+};
 type CustomAgent = { id: string; name: string; instruction: string; enabled: boolean; status: "in_review" | "live"; updated_at: string };
-type AgentBoard = { agents: OperatingAgent[]; custom_agents: CustomAgent[] };
+type AgentBoard = { definition_source: "code"; editable: false; agents: OperatingAgent[]; custom_agents?: CustomAgent[] };
+
+type GroupMemberRole = "farmer" | "field_worker" | "admin" | "agroceo";
+type GroupMember = { person_id: string | null; name: string; role: GroupMemberRole };
+type GroupMessage = { id: string; sender_name: string; sender_role: GroupMemberRole; text: string; sent_at: string };
+type Group = {
+  id: string; name: string; territory: string | null; member_count: number;
+  last_activity: string | null; last_message: string | null; last_sender: string | null;
+  members: GroupMember[]; messages: GroupMessage[];
+};
+type GroupsBoard = { groups: Group[] };
 
 type State = {
   profile: OperatingProfile | null;
@@ -579,6 +750,7 @@ type State = {
   farmerCoverage: FarmerCoverage | null;
   agents: AgentBoard | null;
   canonicalFarmers: ReviewedFarmerCard[];
+  groups: GroupsBoard | null;
   procurementHistory: ProcurementHistory | null;
   loading: boolean;
   error: string | null;
@@ -600,6 +772,7 @@ const EMPTY_STATE: State = {
   farmerCoverage: null,
   agents: null,
   canonicalFarmers: [],
+  groups: null,
   procurementHistory: null,
   loading: true,
   error: null,
@@ -643,7 +816,7 @@ function endExpiredWorkspaceSession() {
 }
 
 type Translation = {
-  home: string; map: string; insights: string; fields: string; farmers: string; communications: string; actions: string; settings: string;
+  home: string; map: string; insights: string; fields: string; farmers: string; communications: string; groups: string; actions: string; settings: string;
   refresh: string; updated: string; loading: string; noData: string; open: string;
   fieldMap: string; programmeContext: string; notFieldMap: string; reviewedFields: string;
   people: string; nextMove: string; dataReadiness: string; unlock: string; lock: string;
@@ -655,7 +828,7 @@ type Translation = {
 
 const WORDS: Record<Language, Translation> = {
   en: {
-    home: "Today", map: "Field", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", actions: "Agents", settings: "Settings",
+    home: "Today", map: "Field", insights: "Insights", fields: "Farms", farmers: "Farmers", communications: "Campaigns", groups: "Groups", actions: "Agents", settings: "Settings",
     refresh: "Refresh", updated: "Updated", loading: "Reading the operating record…",
     noData: "Nothing has been verified here yet.", open: "Open", fieldMap: "Field map",
     programmeContext: "Programme context", notFieldMap: "This is public programme context, not a farm boundary.",
@@ -667,7 +840,7 @@ const WORDS: Record<Language, Translation> = {
     farmTruth: "Review",
   },
   hi: {
-    home: "आज", map: "फील्ड", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", actions: "एजेंट", settings: "सेटिंग्स",
+    home: "आज", map: "फील्ड", insights: "इनसाइट्स", fields: "फार्म", farmers: "किसान", communications: "अभियान", groups: "समूह", actions: "एजेंट", settings: "सेटिंग्स",
     refresh: "ताज़ा करें", updated: "अपडेट", loading: "रिकॉर्ड पढ़ा जा रहा है…",
     noData: "अभी यहां कोई सत्यापित जानकारी नहीं है।", open: "खुला", fieldMap: "खेत का नक्शा",
     programmeContext: "कार्यक्रम संदर्भ", notFieldMap: "यह सार्वजनिक कार्यक्रम संदर्भ है, खेत की सीमा नहीं।",
@@ -685,6 +858,7 @@ const NAV: Array<{ view: View; href: string }> = [
   { view: "map", href: "/map" },
   { view: "farmers", href: "/farmers" },
   { view: "insights", href: "/insights" },
+  { view: "groups", href: "/groups" },
   { view: "communications", href: "/campaigns" },
 ];
 
@@ -931,16 +1105,22 @@ export function CommandCentre({ view }: { view: View }) {
     const previous = stateRef.current;
     const session = results[4].status === "fulfilled" ? results[4].value.value : previous.session;
     const hasPrivateAccess = Boolean(session?.authenticated);
-    const privateResults = hasPrivateAccess
-      ? await Promise.allSettled([
-          readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
-          readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
-          readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
-          readJson<FarmerCoverage>("/api/v1/trackwick/farmer-coverage").then(({ value }) => value),
-          readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
-          readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
+    // Groups is an optional, decoupled surface: it fetches in parallel but with
+    // its own catch, so a missing/optional endpoint can never mark the whole
+    // operating record "stale" (which would freeze every manager's dashboard).
+    const [privateResults, groupsBoard] = hasPrivateAccess
+      ? await Promise.all([
+          Promise.allSettled([
+            readJson<TrackwickBoard>("/api/v1/trackwick/command-centre-board").then(({ value }) => value),
+            readJson<TrackwickMetrics>("/api/v1/trackwick/metrics").then(({ value }) => value),
+            readJson<PoRhythm>("/api/v1/trackwick/po-rhythm").then(({ value }) => value),
+            readJson<FarmerCoverage>("/api/v1/trackwick/farmer-coverage").then(({ value }) => value),
+            readJson<ReviewedFarmerCard[]>("/api/v1/people?kind=farmer&limit=100").then(({ value }) => value),
+            readJson<AgentBoard>("/api/v1/agents").then(({ value }) => value),
+          ]),
+          readJson<GroupsBoard>("/api/v1/communications/groups").then(({ value }) => value).catch(() => ({ groups: [] } as GroupsBoard)),
         ])
-      : [];
+      : [[], null];
     const privateFailed = privateResults.some((result) => result.status === "rejected");
     const currentRecordExists = Boolean(previous.profile);
     setState((current) => ({
@@ -956,6 +1136,7 @@ export function CommandCentre({ view }: { view: View }) {
       farmerCoverage: hasPrivateAccess ? (privateResults[3]?.status === "fulfilled" ? privateResults[3].value : current.farmerCoverage) : null,
       agents: hasPrivateAccess ? (privateResults[5]?.status === "fulfilled" ? privateResults[5].value : current.agents) : null,
       canonicalFarmers: hasPrivateAccess ? (privateResults[4]?.status === "fulfilled" ? privateResults[4].value : current.canonicalFarmers) : [],
+      groups: hasPrivateAccess ? (groupsBoard ?? current.groups) : null,
       procurementHistory: results[6].status === "fulfilled" ? results[6].value.value : current.procurementHistory,
       loading: false,
       needsLaunchLogin: !session?.authenticated && !currentRecordExists,
@@ -1095,7 +1276,7 @@ export function CommandCentre({ view }: { view: View }) {
     }
   }
 
-  const notificationItems = (state.agents?.agents || []).filter((agent) => agent.count > 0).slice(0, 4);
+  const notificationItems = (state.agents?.agents || []).filter((agent) => agent.status === "enabled" && agent.count > 0).slice(0, 4);
 
   if (state.needsLaunchLogin) {
     return (
@@ -1119,10 +1300,10 @@ export function CommandCentre({ view }: { view: View }) {
           <div className="profile-menu"><button type="button" className="profile-avatar" onClick={() => { setProfileMenuOpen((current) => !current); setNotificationMenuOpen(false); }} aria-expanded={profileMenuOpen} aria-controls="profile-panel" aria-label="Fortune Farms menu"><img src="/favicon.png" alt="" /></button>{profileMenuOpen ? <div id="profile-panel" className="profile-dropdown"><div className="menu-heading"><strong>Fortune Farms</strong><span>Signed in</span></div><Link href="/settings" onClick={() => setProfileMenuOpen(false)}>Settings</Link><button type="button" onClick={() => void endManagerSession()} disabled={managerBusy}>{managerBusy ? "Logging out…" : "Log out"}</button></div> : null}</div>
         </div>
       </header>
-      {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} /> : null}
-      <OwnerPulse state={state} />
+      {searchOpen ? <CommandSearch items={commandSearchItems(state)} close={() => setSearchOpen(false)} refresh={() => void load(true)} askEnabled={Boolean(state.session?.authenticated)} /> : null}
+      {view === "home" ? <OwnerPulse state={state} /> : null}
 
-      {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
+      {view === "home" || view === "map" || view === "insights" || view === "fields" || view === "farmers" || view === "communications" || view === "groups" ? <section className={`command-intro ${view !== "home" ? "command-intro-compact" : ""}`}>
         <div>
           <p className="eyebrow">{state.profile?.coverage_label || "Fortune Farms"}</p>
           {view === "home" ? <FieldMoment points={state.trackwick?.map?.points || []} /> : <h1>{headingFor(view, t)}</h1>}
@@ -1136,7 +1317,8 @@ export function CommandCentre({ view }: { view: View }) {
       {view === "fields" ? <FieldsView t={t} state={state} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} expireManagerSession={expireManagerSession} /> : null}
       {view === "farmers" ? <FarmersView farmers={state.canonicalFarmers} readiness={state.readiness} trackwick={state.trackwick} canOpenProfiles={Boolean(state.session?.authenticated)} accessResolved={state.session !== null} selection={profileSelection} openProfile={openPersonProfile} closeProfile={closeProfile} /> : null}
       {view === "communications" ? <FarmerCommunicationView canRead={Boolean(state.session?.authenticated)} /> : null}
-      {view === "actions" ? <OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /> : null}
+      {view === "groups" ? <GroupsView groups={state.groups} authenticated={Boolean(state.session?.authenticated)} /> : null}
+      {view === "actions" ? <><AgentsView agents={state.agents} /><OperatingWorkView portfolio={state.portfolio} board={state.trackwick} rhythm={state.poRhythm} coverage={state.farmerCoverage} /></> : null}
       {view === "settings" ? <SettingsView state={state} managerBusy={managerBusy} logout={endManagerSession} /> : null}
       <nav className="mobile-nav" aria-label="Primary views">
         {NAV.filter((item) => item.view !== "settings").map((item) => <Link key={item.view} href={item.href} aria-current={item.view === view ? "page" : undefined} className={item.view === view ? "active" : ""}>{t[item.view]}</Link>)}
@@ -1145,8 +1327,71 @@ export function CommandCentre({ view }: { view: View }) {
   );
 }
 
+function WhatsAppMark({ size = 20 }: { size?: number }) {
+  return <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="currentColor"><path d="M17.5 14.4c-.3-.15-1.77-.87-2.04-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.17-.17.2-.35.22-.65.07-.3-.15-1.26-.46-2.4-1.48-.89-.79-1.49-1.77-1.66-2.07-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.07-.15-.67-1.62-.92-2.22-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.49 0 1.47 1.07 2.89 1.22 3.09.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.69.62.71.23 1.36.2 1.87.12.57-.09 1.77-.72 2.02-1.42.25-.7.25-1.3.17-1.42-.07-.13-.27-.2-.57-.35zM12.05 21.5a9.4 9.4 0 0 1-4.8-1.32l-.34-.2-3.57.94.95-3.48-.22-.36A9.42 9.42 0 1 1 12.05 21.5z" /></svg>;
+}
+
+function messageClock(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "" : new Intl.DateTimeFormat("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }).format(date);
+}
+
+function GroupAvatars({ members }: { members: GroupMember[] }) {
+  return <span className="g-avatars">
+    {members.slice(0, 4).map((m, i) => <i key={(m.person_id || m.name) + i} className={`g-av g-${m.role}`} title={`${m.name} · ${m.role.replace("_", " ")}`}>{m.name.trim().charAt(0).toUpperCase()}</i>)}
+  </span>;
+}
+
+function GroupsView({ groups, authenticated }: { groups: GroupsBoard | null; authenticated: boolean }) {
+  const [open, setOpen] = useState<Group | null>(null);
+  const list = groups?.groups || [];
+  if (!authenticated) return <p className="groups-empty">Sign in to see the WhatsApp groups AgroCEO is part of.</p>;
+  return <section className="groups-view">
+    <p className="groups-lede"><span className="groups-wa"><WhatsAppMark size={16} /></span>WhatsApp groups AgroCEO is in — tap any group to read the conversation.</p>
+    {!list.length
+      ? <p className="groups-empty">No groups yet. A group appears here the moment AgroCEO is added to a WhatsApp group.</p>
+      : <div className="groups-table" role="table" aria-label="WhatsApp groups">
+          <div className="groups-row groups-head" role="row"><span>Group</span><span>People</span><span>Latest message</span><span>Territory</span></div>
+          {list.map((g) => <button key={g.id} type="button" className="groups-row" role="row" onClick={() => setOpen(g)}>
+            <span className="g-name"><strong>{g.name}</strong></span>
+            <span className="g-people"><GroupAvatars members={g.members} />{g.member_count > 4 ? <em>+{g.member_count - 4}</em> : null}</span>
+            <span className="g-last">{g.last_message ? <>{g.last_sender ? <b>{g.last_sender.split(" ")[0]}: </b> : null}{g.last_message}</> : <span className="g-quiet">No messages yet</span>}<time>{g.last_activity ? updatedAgo(g.last_activity) : ""}</time></span>
+            <span className="g-territory">{g.territory || "—"}</span>
+          </button>)}
+        </div>}
+    {open ? <GroupModal group={open} close={() => setOpen(null)} /> : null}
+  </section>;
+}
+
+function GroupModal({ group, close }: { group: Group; close: () => void }) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [close]);
+  return <div className="group-modal-backdrop" onClick={close}>
+    <aside className="group-modal" role="dialog" aria-modal="true" aria-label={group.name} onClick={(event) => event.stopPropagation()}>
+      <header className="group-modal-head">
+        <span className="group-modal-mark"><WhatsAppMark size={18} /></span>
+        <div className="group-modal-title"><h2>{group.name}</h2><p>{group.member_count} people · {group.territory || "no territory set"}</p></div>
+        <button type="button" className="group-modal-close" onClick={close} aria-label="Close">×</button>
+      </header>
+      <div className="group-members-strip">{group.members.map((m, i) => <span key={(m.person_id || m.name) + i} className={`gm-chip g-${m.role}`}>{m.name}</span>)}</div>
+      <div className="group-thread">
+        {group.messages.length
+          ? group.messages.map((msg) => <div key={msg.id} className={`gm-msg ${msg.sender_role === "agroceo" ? "gm-out" : "gm-in"}`}>
+              {msg.sender_role !== "agroceo" ? <span className={`gm-from g-${msg.sender_role}`}>{msg.sender_name}</span> : null}
+              <p>{msg.text}</p>
+              <time>{messageClock(msg.sent_at)}</time>
+            </div>)
+          : <p className="groups-empty">No messages recorded in this group yet.</p>}
+      </div>
+    </aside>
+  </div>;
+}
+
 function headingFor(view: View, t: Translation) {
-  return ({ home: "Today, in the field.", map: "Field", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", actions: t.nextMove, settings: t.settings })[view];
+  return ({ home: "Today, in the field.", map: "Field", insights: "Insights", fields: languageFarmHeading(t), farmers: t.farmers, communications: "Campaigns", groups: "Groups", actions: t.nextMove, settings: t.settings })[view];
 }
 
 type FieldWeather = { temperature: number; code: number; fetchedAt: number };
@@ -1493,7 +1738,7 @@ function HomeUnavailableState({ retry }: { retry: () => void }) {
   </section>;
 }
 
-type MapMode = "disease" | "active" | "compliance";
+type MapMode = "disease" | "active" | "compliance" | "health";
 
 function OperatingMap({ points, mode = "disease", preview = false, selectedPoint, onSelect, onModeChange, emptyState, clearFilters }: { points: MapPoint[]; mode?: MapMode; preview?: boolean; selectedPoint?: MapPoint | null; onSelect?: (point: MapPoint | null) => void; onModeChange?: (mode: MapMode) => void; emptyState?: { title: string; detail: string }; clearFilters?: () => void }) {
   const mapElement = useRef<HTMLDivElement | null>(null);
@@ -1639,11 +1884,12 @@ function OperatingMap({ points, mode = "disease", preview = false, selectedPoint
 }
 
 function MapModeSwitcher({ mode, onChange }: { mode: MapMode; onChange?: (mode: MapMode) => void }) {
-  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "active", "compliance"] as const).map((item) => <button type="button" key={item} onClick={() => onChange?.(item)} className={mode === item ? "active" : undefined} aria-pressed={mode === item}>{item === "disease" ? "Disease" : item === "active" ? "Active" : "Compliance"}</button>)}</div></nav>;
+  return <nav className="map-mode-switcher" aria-label="Map lens"><span>Show</span><div>{(["disease", "health", "active", "compliance"] as const).map((item) => <button type="button" key={item} onClick={() => onChange?.(item)} className={mode === item ? "active" : undefined} aria-pressed={mode === item}>{item === "disease" ? "Disease" : item === "health" ? "Health" : item === "active" ? "Active" : "Compliance"}</button>)}</div></nav>;
 }
 
 function MapLegend({ mode }: { mode: MapMode }) {
   if (mode === "disease") return <div className="map-legend" aria-label="Disease map legend"><span className="disease"><i />Disease reported</span><span className="current"><i />No disease reported</span><span className="map-size-copy">Circle size = checks nearby · dashed boxes = local pattern</span></div>;
+  if (mode === "health") return <div className="map-legend" aria-label="Health map legend"><span className="current"><i />Good condition reported</span><span className="task"><i />Fair condition</span><span className="disease"><i />Poor condition</span><span className="map-size-copy">Latest observed crop condition · reported evidence, not a verdict</span></div>;
   if (mode === "active") return <div className="map-legend" aria-label="Active map legend"><span className="task"><i />Open task</span><span className="current"><i />Recently checked</span><span className="map-size-copy">Circle size = active workload nearby · dashed boxes = local pattern</span></div>;
   return <div className="map-legend" aria-label="Compliance map legend"><span className="task"><i />Approval pending</span><span className="map-size-copy">Circle size = fertilizer/pesticide records nearby · dashed boxes = local pattern</span></div>;
 }
@@ -1694,6 +1940,9 @@ function MapView({ state }: { state: State }) {
   const [mode, setMode] = useState<MapMode>(() => initialRoute().lens);
   const syncFromHistory = useRef(true);
   const [selected, setSelected] = useState<MapPoint | null>(null);
+  // On phones the map is the hero: collapse the filter controls behind one tap.
+  const [filtersOpen, setFiltersOpen] = useState(true);
+  useEffect(() => { if (typeof window !== "undefined" && window.innerWidth < 760) setFiltersOpen(false); }, []);
   const allPoints = state.trackwick?.map?.points || [];
   const mapIsPreparing = state.loading && !allPoints.length;
   const points = useMemo(() => {
@@ -1736,13 +1985,16 @@ function MapView({ state }: { state: State }) {
   const clearFilters = () => { setQuery(""); setKind("all"); setDays("30"); setFocus(["all"]); setExactDate(""); setMode("disease"); };
   const hasActiveFilters = Boolean(query.trim()) || kind !== "all" || days !== "30" || Boolean(exactDate) || !focus.includes("all") || mode !== "disease";
   return <section className={`map-workspace ${selected ? "map-workspace-selected" : ""}`}>
-    <div className="map-controls" aria-label="Map filters">
-      <label>Find<input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Farmer, farm, village" /></label>
-      <MapTabs label="View" value={kind} onChange={setKind} options={[["all", "Everything"], ["reported_farm", "Farms"], ["farmer", "Farmers"], ["field_worker", "Workers"]]} />
-      <MapTabs label="Activity date" value={days} onChange={setDays} options={[["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "All history"]]} />
-      <MultiFilter label="Show" values={focus} options={[["all", "All points"], ["disease", "Disease reported"], ["no_disease", "No disease reported"], ["visited_l7d", "Visits L7D"], ["recent_checked", "Field activity L7D"], ["open_tasks", "Open tasks"]]} onChange={setFocus} />
-      <p className="map-summary" aria-live="polite"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong>{diseaseCount || openTaskCount ? <span>{[diseaseCount ? `${count(diseaseCount)} disease-marked ${diseaseCount === 1 ? "location" : "locations"}` : null, openTaskCount ? `${count(openTaskCount)} ${openTaskCount === 1 ? "location" : "locations"} with open tasks` : null].filter(Boolean).join(" · ")}</span> : <span>No reported disease or open tasks</span>}</p>
-    </div>
+    <details className="map-filters" open={filtersOpen} onToggle={(event) => setFiltersOpen((event.currentTarget as HTMLDetailsElement).open)}>
+      <summary className="map-filters-bar"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong><span className="map-filters-cta">Filter</span></summary>
+      <div className="map-controls" aria-label="Map filters">
+        <label><input type="search" aria-label="Find a farmer, farm, or village" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Farmer, farm, village" /></label>
+        <MapTabs label="View" value={kind} onChange={setKind} options={[["all", "Everything"], ["reported_farm", "Farms"], ["farmer", "Farmers"], ["field_worker", "Workers"]]} />
+        <MapTabs label="Activity date" value={days} onChange={setDays} options={[["7", "Last 7 days"], ["30", "Last 30 days"], ["all", "All history"]]} />
+        <MultiFilter label="Show" values={focus} options={[["all", "All points"], ["disease", "Disease reported"], ["no_disease", "No disease reported"], ["visited_l7d", "Visits L7D"], ["recent_checked", "Field activity L7D"], ["open_tasks", "Open tasks"]]} onChange={setFocus} />
+        <p className="map-summary" aria-live="polite"><strong>{count(points.length)} {viewLabel} {points.length === 1 ? "location" : "locations"}</strong>{diseaseCount || openTaskCount ? <span>{[diseaseCount ? `${count(diseaseCount)} disease-marked ${diseaseCount === 1 ? "location" : "locations"}` : null, openTaskCount ? `${count(openTaskCount)} ${openTaskCount === 1 ? "location" : "locations"} with open tasks` : null].filter(Boolean).join(" · ")}</span> : <span>No reported disease or open tasks</span>}</p>
+      </div>
+    </details>
     {exactDate ? <p className="map-date-filter">Showing activity recorded on {new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }).format(new Date(`${exactDate}T12:00:00+05:30`))}<button type="button" onClick={() => setExactDate("")}>Clear day</button></p> : null}
     <div className="map-content"><div className="map-canvas">{mapIsPreparing ? <MapLoadingState label="Loading map" /> : <OperatingMap points={points} mode={mode} selectedPoint={selected} onSelect={setSelected} onModeChange={setMode} clearFilters={allPoints.length && hasActiveFilters ? clearFilters : undefined} emptyState={allPoints.length ? { title: "No locations match this view", detail: "Try a broader activity window, another record type, or clear the map filters." } : { title: "No saved location activity yet", detail: "Location activity will appear here after a field visit is recorded." }} />}</div></div>
     {selected ? <MapInspector point={selected} state={state} viewKind={kind} close={() => setSelected(null)} /> : null}
@@ -1761,6 +2013,10 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
   const fieldContext = subject.operating?.categories?.field_context;
   const fieldState = [fieldContext?.crop_stage, fieldContext?.water_condition, fieldContext?.kit_status].filter(Boolean).join(" · ");
   const fieldStateFact = fieldState ? [["Latest field state", fieldState]] : [];
+  // Latest observed crop condition for this evidence point (score/stage), reported not verified.
+  const healthFact = point.health && point.health.crop_condition_score != null
+    ? [["Latest condition", `${point.health.crop_condition_score}/10${point.health.crop_stage ? ` · ${point.health.crop_stage}` : ""}`]]
+    : [];
   const matchingActivity = (state.trackwick?.map?.points || []).filter((candidate) => subject.kind === "reported_farm"
     ? candidate.subject.kind === "reported_farm" && candidate.subject.id === subject.id || candidate.related_farm?.id === subject.id
     : candidate.subject.kind === subject.kind && candidate.subject.id === subject.id).sort((a, b) => new Date(b.observed_at).valueOf() - new Date(a.observed_at).valueOf());
@@ -1770,13 +2026,13 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
   const placeSummary = subject.place
     ? (state.trackwick?.map?.places || []).find((place) => place.place === subject.place)
     : null;
-  const facts = subject.kind === "reported_farm"
+  const facts = [...(subject.kind === "reported_farm"
     ? [["Farmer", farm?.farmer_name || subject.farmer_name || "—"], ["Plots", count(metrics?.reported_plot_count ?? farm?.reported_plot_count ?? undefined)], ["Open Tasks", count(metrics?.open_task_count ?? farm?.open_work ?? subject.open_work)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
     : subject.kind === "farmer"
       ? [["Reported registrations", count(metrics?.farm_count ?? farmer?.farm_candidates)], ["Open Tasks", count(metrics?.open_task_count ?? farmer?.open_work ?? subject.open_work)], ["Photo Evidence", count(metrics?.photo_reference_count ?? farmer?.crop_photo_references)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
       : subject.kind === "field_worker"
         ? [["Farmers Assigned", count(metrics?.farmer_count ?? worker?.reported_farmer_reach)], ["Open Tasks", count(metrics?.open_task_count ?? worker?.open_work ?? subject.open_work)], ["Completed Work", count(metrics?.completed_work_count ?? worker?.completed_work)], ["Field Activity", count(metrics?.location_evidence_count ?? matchingActivity.length)], ...fieldStateFact]
-        : [["Place", subject.place || "—"], ["Open Tasks", count(subject.open_work)], ["Field Activity", count(matchingActivity.length)], ["Last Activity", dateTime(point.observed_at)]];
+        : [["Place", subject.place || "—"], ["Open Tasks", count(subject.open_work)], ["Field Activity", count(matchingActivity.length)], ["Last Activity", dateTime(point.observed_at)]]), ...healthFact];
   const placeFacts = placeSummary ? [
     ["Farms here", count(placeSummary.metrics.reported_farm_count)],
     ["Farmers here", count(placeSummary.metrics.farmer_count)],
@@ -1790,7 +2046,7 @@ function MapInspector({ point, state, viewKind, close }: { point: MapPoint; stat
       <h2>{subject.name}</h2>
       <p className="map-inspector-place">{[subject.place, subject.farmer_name].filter(Boolean).join(" · ") || "Field activity location"}<span>{updatedAgo(point.observed_at)}</span></p>
       <div className="map-record-tags"><span>{subject.kind === "reported_farm" ? "Farm registration" : subject.kind.replaceAll("_", " ")}</span><span className={status.tone}>{status.label}</span><OperatingTagChips snapshot={subject.operating} limit={2} /></div>
-      <dl>{[...facts, ...placeFacts].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+      <dl>{[...facts, ...placeFacts].filter(([, value]) => value !== "0" && value !== "—").map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
       <section className="map-inspector-history"><p className="eyebrow">Recent activity</p>{matchingActivity.slice(0, 4).map((activity) => <div key={activity.id}><strong>{activity.subject.place || activity.subject.farmer_name || "Field activity"}</strong><span>{dateTime(activity.observed_at)}</span></div>)}</section>
       {mapProfileHref(subject) ? <Link href={mapProfileHref(subject)!} className="primary-action">Open full profile <span aria-hidden="true">→</span></Link> : null}
     </div>
@@ -1816,7 +2072,17 @@ function matchesMapFocus(point: MapPoint, focus: Array<"all" | "disease" | "no_d
     || focus.includes("open_tasks") && openTasks > 0;
 }
 
+function healthStatus(point: MapPoint): { tone: MapActivityTone; label: string } {
+  const score = point.health?.crop_condition_score ?? null;
+  if (score == null) return { tone: "earlier", label: "No condition reported" };
+  const shown = `${score}/10`;
+  if (score >= 7) return { tone: "current", label: `Good condition reported · ${shown}` };
+  if (score >= 4) return { tone: "task", label: `Fair condition reported · ${shown}` };
+  return { tone: "disease", label: `Poor condition reported · ${shown}` };
+}
+
 function mapActivityStatus(point: MapPoint, mode?: MapMode): { tone: MapActivityTone; label: string } {
+  if (mode === "health") return healthStatus(point);
   if (mode === "disease") return point.has_disease
     ? { tone: "disease", label: "Disease reported" }
     : { tone: "current", label: "No disease reported" };
@@ -1848,12 +2114,13 @@ function mapClusterStatus(points: MapPoint[], mode?: MapMode) {
 
 function mapPointsForMode(points: MapPoint[], mode: MapMode) {
   if (mode === "disease") return points;
+  if (mode === "health") return points.filter((point) => point.health?.crop_condition_score != null);
   if (mode === "active") return points.filter((point) => point.subject.open_work > 0 || Date.now() - new Date(point.observed_at).valueOf() <= 7 * 86_400_000);
   return points.filter((point) => Boolean(point.input_kinds?.length));
 }
 
 function mapModeNoun(mode: MapMode) {
-  return mode === "disease" ? "disease checks" : mode === "active" ? "active records" : "input records";
+  return mode === "disease" ? "disease checks" : mode === "health" ? "condition reports" : mode === "active" ? "active records" : "input records";
 }
 
 function pointMarkerRadius(point: MapPoint, mode: MapMode) {
@@ -1872,6 +2139,15 @@ function clusterMarkerRadius(points: MapPoint[], mode: MapMode) {
 }
 
 function mapClusterTrend(points: MapPoint[], mode: MapMode): { tone: MapActivityTone; label: string } {
+  if (mode === "health") {
+    const scored = points.map((point) => point.health?.crop_condition_score).filter((score): score is number => score != null);
+    if (!scored.length) return { tone: "earlier", label: "No condition reported" };
+    const average = scored.reduce((total, score) => total + score, 0) / scored.length;
+    const shown = `${average.toFixed(1)}/10`;
+    if (average >= 7) return { tone: "current", label: `${count(scored.length)} condition reports · avg ${shown} (good)` };
+    if (average >= 4) return { tone: "task", label: `${count(scored.length)} condition reports · avg ${shown} (fair)` };
+    return { tone: "disease", label: `${count(scored.length)} condition reports · avg ${shown} (poor)` };
+  }
   if (mode === "disease") {
     const reported = points.filter((point) => point.has_disease).length;
     const clear = points.length - reported;
@@ -2279,7 +2555,7 @@ function FieldsView({ t, state, canOpenProfiles, accessResolved, expireManagerSe
         : directory.items.length
           ? <><div className="farm-card-grid">{directory.items.map((farm) => farm.state === "reported"
             ? <button id={`reported-farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card reported-candidate-card" key={farm.id} onClick={(event) => void openReportedFarm(farm.destination.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><p className="entity-card-type">Farm to review</p><h3>{farm.name}</h3><p className="farm-card-context">{farm.reported_farmer_name}</p><div className="entity-card-metrics"><span><strong>{count(farm.reported_plot_count || undefined)}</strong> Plots</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span></div><OperatingTags snapshot={farm.operating} limit={2} /><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>
-            : <button id={`farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card" key={farm.id} onClick={(event) => void openFarm(farm.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><p className="entity-card-type">Reviewed farm</p><h3>{farm.name}</h3><p className="farm-card-context">{farm.crops.join(" · ") || "No active crop recorded"}</p><div className="entity-card-metrics"><span><strong>{farm.field_count ? count(farm.field_count) : "—"}</strong> {farm.field_count ? "Fields" : "Field setup pending"}</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span></div><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>)}</div>{canLoadMore ? <div className="directory-more" ref={loadMoreRef}><button className="quiet-button" type="button" onClick={loadNextPage} disabled={directory.loading}>{directory.loading ? "Loading farms…" : "Load more farms"}</button></div> : null}</>
+            : <button id={`farm-directory-${farm.id}`} type="button" className="farm-directory-card directory-card-button compact-entity-card" key={farm.id} onClick={(event) => void openFarm(farm.id, event.currentTarget.id)}><span className="person-initial farm-initial">{farm.name.slice(0, 1).toUpperCase()}</span><div className="farm-card-summary"><div className="farm-card-heading"><div><p className="entity-card-type">Reviewed farm</p><h3>{farm.name}</h3></div>{farm.reflection ? <span className={`health-score health-${farm.reflection.condition}`} aria-label={`Reported crop health ${farm.reflection.reported_health_score} out of 100`}><strong>{farm.reflection.reported_health_score}</strong><small>reported</small></span> : null}</div><p className="farm-card-context">{farm.crops.join(" · ") || "No active crop recorded"}</p><div className="entity-card-metrics"><span><strong>{farm.field_count ? count(farm.field_count) : "—"}</strong> {farm.field_count ? "Fields" : "Field setup pending"}</span><span className={farm.open_work_count ? "attention" : undefined}><strong>{count(farm.open_work_count)}</strong> Open Tasks</span>{farm.reflection ? <span><strong>{farm.reflection.photo_count + farm.reflection.voice_count}</strong> Evidence</span> : null}</div><p className="entity-card-updated">{updatedAgo(farm.latest_update_at)}</p></div></button>)}</div>{canLoadMore ? <div className="directory-more" ref={loadMoreRef}><button className="quiet-button" type="button" onClick={loadNextPage} disabled={directory.loading}>{directory.loading ? "Loading farms…" : "Load more farms"}</button></div> : null}</>
         : directory.error
           ? <p className="profile-message profile-error" role="alert">{directory.error}</p>
           : <EmptyState title="No farms match these filters." detail="Try another view or search." />}
@@ -2398,6 +2674,12 @@ function FarmRecordPanel({ record, openField, openPerson }: {
         </div>
       </section>
       <section>
+        <h3>Daily crop reflection</h3>
+        {record.reflections.latest ? <div className="reflection-scorecard"><div><p>{record.reflections.label}</p><strong>{record.reflections.latest.reported_health_score}<small>/100</small></strong><span>{roleName(record.reflections.latest.condition)} · {record.reflections.latest.reflection_on}</span></div><div><p>Evidence complete</p><strong>{record.reflections.latest.evidence_completeness_score}<small>%</small></strong><span>{count(record.reflections.latest.photo_count)} photo · {count(record.reflections.latest.voice_count)} voice</span></div></div> : <p className="empty-copy">No reviewed daily reflection yet.</p>}
+        <p className="context-limitation">{record.reflections.limitation}</p>
+        <ReflectionTimeline reflections={record.reflections.items} />
+      </section>
+      <section>
         <h3>People</h3>
         {record.people.length ? <ul className="entity-link-list">{record.people.map((person, index) => <li key={`${person.id}-${person.field_id}-${person.role}`}><button id={`farm-person-${record.id}-${person.id}-${index}`} className="context-link" type="button" onClick={(event) => openPerson(person.kind, person.id, event.currentTarget.id)}><strong>{person.name}</strong><span>{roleName(person.role)} · {person.field_name}</span></button></li>)}</ul> : <p className="empty-copy">No reviewed Farmer or Field Worker relationship is attached.</p>}
       </section>
@@ -2412,6 +2694,21 @@ function FarmRecordPanel({ record, openField, openPerson }: {
       </section>
     </div>
   </div>;
+}
+
+function ReflectionTimeline({ reflections }: { reflections: FarmReflection[] }) {
+  if (!reflections.length) return null;
+  return <ol className="reflection-timeline">{reflections.map((reflection) => {
+    const photos = reflection.media.filter((item) => item.kind === "photo");
+    const voices = reflection.media.filter((item) => item.kind === "voice");
+    return <li key={reflection.id}>
+      <div className="reflection-heading"><div><time dateTime={reflection.reflection_on}>{reflection.reflection_on}</time><strong>{reflection.summary}</strong></div><span className={`health-score health-${reflection.condition}`}><strong>{reflection.reported_health_score}</strong><small>{roleName(reflection.condition)}</small></span></div>
+      {photos.length ? <div className="reflection-photos">{photos.map((photo) => <img key={photo.id} src={photo.url} alt={`Crop update from ${reflection.farmer_name} on ${reflection.reflection_on}`} loading="lazy" />)}</div> : <p className="empty-copy">No retained crop photo.</p>}
+      {voices.map((voice) => <div className="voice-evidence" key={voice.id}><span>Voice memo · reviewed summary</span><audio controls preload="none" src={voice.url}>Voice memo playback is unavailable.</audio></div>)}
+      <dl className="reflection-answers"><div><dt>Crop / work</dt><dd>{reflection.crop_stage}</dd></div><div><dt>Condition</dt><dd>{roleName(reflection.condition)}</dd></div><div><dt>Help needed</dt><dd>{reflection.support_needed}</dd></div></dl>
+      <p className="reflection-review">Reviewed by {reflection.reviewer_name || "an approved manager"} · Evidence {reflection.evidence_completeness_score}% complete</p>
+    </li>;
+  })}</ol>;
 }
 
 function FieldRecordPanel({ record, openFarm, openPerson }: {
@@ -2654,6 +2951,159 @@ function PersonProfileFacts({ profile }: { profile: PersonProfile }) {
   </div>;
 }
 
+function CommunicationsControlPanel({ canRead }: { canRead: boolean }) {
+  const [control, setControl] = useState<CommunicationControl | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [action, setAction] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    if (!canRead) return;
+    setLoading(true); setError(null);
+    try {
+      const { value } = await readJson<CommunicationControl>("/api/v1/communications/control");
+      setControl(value);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "WhatsApp operations could not be read.");
+    } finally { setLoading(false); }
+  }, [canRead]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  async function post(path: string, body?: Record<string, unknown>) {
+    setAction(path); setError(null);
+    try {
+      const response = await fetch(path, {
+        method: "POST", credentials: "same-origin",
+        headers: body ? { "content-type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The communication control could not be updated.");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The communication control could not be updated.");
+      throw reason;
+    } finally { setAction(null); }
+  }
+
+  if (!canRead) return null;
+  if (!control && loading) return <DirectoryLoadingState label="Reading WhatsApp operations" />;
+  if (!control) return <section className="communication-empty"><strong>WhatsApp operations are unavailable.</strong><p>{error || "Try again after the operating service is available."}</p><button type="button" className="quiet-button" onClick={() => void load()}>Try again</button></section>;
+
+  const attention = control.health.failed_delivery_count + control.health.unknown_delivery_count
+    + control.health.retryable_receipt_count + control.health.failed_media_count
+    + control.health.identity_review_count + control.health.context_review_count;
+  const openEscalations = control.runs.flatMap((run) => run.steps.map((step) => ({ run, step })))
+    .filter(({ step }) => step.kind === "escalation" && step.status === "open");
+  const readinessLabel = control.readiness.live_outbound_eligible
+    ? "Inbound and outbound ready"
+    : control.readiness.live_inbound_eligible
+      ? "Inbound ready · outbound locked"
+      : "Transport locked";
+
+  return <section className="communication-control" aria-label="WhatsApp operations">
+    <div className="communication-control-heading">
+      <div><p className="eyebrow">Admin control · {control.portal.name}</p><h2>WhatsApp operations</h2><p>Review farm evidence, watch delivery truth, and control bounded workflows without opening a conversation archive.</p></div>
+      <div className="communication-control-actions"><span className={`communication-state ${control.readiness.live_outbound_eligible ? "ready" : "attention"}`}>{readinessLabel}</span><button type="button" className="quiet-button" onClick={() => void load()} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button></div>
+    </div>
+    {error ? <div className="communication-warning" role="alert"><strong>Control update failed.</strong><span>{error}</span></div> : null}
+    <div className="communication-control-metrics">
+      <div><span>Reflections to review</span><strong>{count(control.reflection_queue.length)}</strong><small>Photo and voice evidence</small></div>
+      <div><span>Awaiting response</span><strong>{count(control.health.awaiting_response_count)}</strong><small>Delivery is not completion</small></div>
+      <div><span>Open escalations</span><strong>{count(openEscalations.length)}</strong><small>Require a named resolution</small></div>
+      <div><span>Transport attention</span><strong>{count(attention)}</strong><small>Failure, ambiguity, or routing review</small></div>
+    </div>
+    {!control.readiness.live_outbound_eligible ? <details className="communication-readiness" open>
+      <summary>Why proactive sending is locked</summary>
+      <p>{control.readiness.live_inbound_eligible ? "Inbound evidence can be accepted safely, but proactive templates remain unavailable." : "No live WhatsApp traffic is eligible until the private transport checks pass."}</p>
+      <ul>{control.readiness.gaps.map((gap) => <li key={gap}>{communicationGapLabel(gap)}</li>)}</ul>
+    </details> : null}
+    <section className="communication-review-queue">
+      <div className="communication-section-heading"><div><p className="eyebrow">Human authority</p><h3>Daily reflections to review</h3></div><span>{count(control.reflection_queue.length)} open</span></div>
+      {control.reflection_queue.length
+        ? <div className="reflection-review-list">{control.reflection_queue.map((reflection) => <ReflectionReviewCard key={reflection.id} reflection={reflection} busy={action === `/api/v1/communications/reflections/${reflection.id}/review`} review={(body) => post(`/api/v1/communications/reflections/${reflection.id}/review`, body)} />)}</div>
+        : <p className="communication-calm">No daily reflection is waiting for review.</p>}
+    </section>
+    <section className="communication-workflows">
+      <div className="communication-section-heading"><div><p className="eyebrow">Bounded automation</p><h3>Workflow control</h3></div><span>{count(control.workflows.length)} versions</span></div>
+      {control.workflows.length ? <div className="workflow-control-list">{control.workflows.map((workflow) => <article key={workflow.id}><div><strong>{workflow.purpose === "operational_campaign" ? "Daily farm reflection" : "Weekly farmer check-in"}</strong><span>Version {workflow.version} · {roleName(workflow.status)}</span></div><dl><div><dt>Runs</dt><dd>{count(workflow.run_count)}</dd></div><div><dt>Escalations</dt><dd>{count(workflow.open_escalation_count)}</dd></div><div><dt>Latest</dt><dd>{dateTime(workflow.latest_run_at)}</dd></div></dl>{workflow.status === "published" ? <button type="button" className="quiet-button" disabled={action === `/api/v1/communications/workflows/${workflow.id}/pause`} onClick={() => { if (window.confirm("Pause this workflow? No new runs or reminders will be sent.")) void post(`/api/v1/communications/workflows/${workflow.id}/pause`); }}>{action === `/api/v1/communications/workflows/${workflow.id}/pause` ? "Pausing…" : "Pause"}</button> : <span className="workflow-state">{roleName(workflow.status)}</span>}</article>)}</div> : <p className="communication-calm">No workflow has been published for this portal. Activation remains an explicit setup action.</p>}
+    </section>
+    <section className="communication-escalations">
+      <div className="communication-section-heading"><div><p className="eyebrow">Owned follow-through</p><h3>Open escalations</h3></div><span>{count(openEscalations.length)} open</span></div>
+      {openEscalations.length ? <div className="escalation-list">{openEscalations.map(({ run, step }) => <EscalationResolution key={step.id} run={run} step={step} busy={action === `/api/v1/communications/workflow-escalations/${step.id}/resolve`} resolve={(note) => post(`/api/v1/communications/workflow-escalations/${step.id}/resolve`, { resolution_note: note })} />)}</div> : <p className="communication-calm">No farmer follow-up is waiting for an admin resolution.</p>}
+    </section>
+  </section>;
+}
+
+function ReflectionReviewCard({ reflection, busy, review }: {
+  reflection: ReflectionReviewItem;
+  busy: boolean;
+  review: (body: Record<string, unknown>) => Promise<void>;
+}) {
+  const [cropStage, setCropStage] = useState("");
+  const [condition, setCondition] = useState<"on_track" | "watch" | "urgent">("on_track");
+  const [support, setSupport] = useState("");
+  const [summary, setSummary] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const photos = reflection.media.filter((item) => item.kind === "photo");
+  const voices = reflection.media.filter((item) => item.kind === "voice");
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(null);
+    try {
+      await review({ crop_stage: cropStage, condition, support_needed: support, summary });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The reflection could not be reviewed.");
+    }
+  }
+
+  return <article className="reflection-review-card">
+    <div className="reflection-review-context"><div><p className="eyebrow">{reflection.reflection_on} · {reflection.crop_name}</p><h4>{reflection.farmer_name}</h4><span>{reflection.field_name} · updated {updatedAgo(reflection.updated_at)}</span></div><span className={photos.length && voices.length ? "evidence-ready" : "evidence-partial"}>{photos.length} photo · {voices.length} voice</span></div>
+    {photos.length ? <div className="reflection-review-photos">{photos.map((photo) => <img key={photo.id} src={photo.url} alt={`Crop evidence from ${reflection.farmer_name}`} loading="lazy" />)}</div> : null}
+    {voices.map((voice) => <div className="voice-evidence" key={voice.id}><span>Farmer voice memo</span><audio controls preload="none" src={voice.url}>Voice memo playback is unavailable.</audio></div>)}
+    <form className="reflection-review-form" onSubmit={submit}>
+      <label>Crop stage / work<input value={cropStage} onChange={(event) => setCropStage(event.target.value)} maxLength={500} required /></label>
+      <label>Condition<select value={condition} onChange={(event) => setCondition(event.target.value as typeof condition)}><option value="on_track">On track</option><option value="watch">Watch</option><option value="urgent">Urgent</option></select></label>
+      <label>Support needed<input value={support} onChange={(event) => setSupport(event.target.value)} maxLength={500} required /></label>
+      <label className="reflection-summary-field">Reviewed summary<textarea value={summary} onChange={(event) => setSummary(event.target.value)} maxLength={600} rows={3} required /></label>
+      <button className="primary-action" disabled={busy}>{busy ? "Publishing…" : "Publish reviewed reflection"} <span aria-hidden="true">→</span></button>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+    </form>
+  </article>;
+}
+
+function EscalationResolution({ run, step, busy, resolve }: {
+  run: CommunicationWorkflowRun;
+  step: CommunicationRunStep;
+  busy: boolean;
+  resolve: (note: string) => Promise<void>;
+}) {
+  const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setError(null);
+    try { await resolve(note); } catch (reason) { setError(reason instanceof Error ? reason.message : "The escalation could not be resolved."); }
+  }
+  return <form className="escalation-row" onSubmit={submit}><div><strong>{run.person_name}</strong><span>{run.crop_name} · due {dateTime(step.due_at)}</span></div><label><span className="sr-only">Resolution note</span><input value={note} onChange={(event) => setNote(event.target.value)} maxLength={500} placeholder="How was this resolved?" required /></label><button type="submit" className="quiet-button" disabled={busy}>{busy ? "Saving…" : "Resolve"}</button>{error ? <p className="form-error" role="alert">{error}</p> : null}</form>;
+}
+
+function communicationGapLabel(gap: string) {
+  const labels: Record<string, string> = {
+    organization_api_not_configured: "LoopMessage organization API is not configured.",
+    webhook_authorization_not_configured: "Neither direct webhook authorization nor the Hermes forwarding secret is configured.",
+    receipt_key_not_configured: "The private receipt encryption key is not configured.",
+    context_token_key_not_configured: "The reply-correlation key is not configured.",
+    dedicated_sender_not_configured: "The dedicated WhatsApp sender is not configured.",
+    whatsapp_channel_not_enabled: "The WhatsApp channel is not enabled.",
+    whatsapp_sandbox_proof_not_verified: "The exact WhatsApp sandbox proof is not verified.",
+    whatsapp_sandbox_proof_reference_not_recorded: "The reviewed sandbox proof reference is not recorded.",
+    private_worker_not_attested: "The private communications worker is not attested.",
+    whatsapp_template_send_not_implemented: "The exact LoopMessage proactive-template request contract is not implemented yet.",
+  };
+  return labels[gap] || roleName(gap);
+}
+
 function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
   const [cohort, setCohort] = useState<FarmerCommunicationCohort["key"]>("all_reported_farmers");
   const [board, setBoard] = useState<FarmerCommunicationBoard | null>(null);
@@ -2710,6 +3160,7 @@ function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
       {board ? <span className={`communication-source ${sourceUnavailable ? "attention" : ""}`}>{sourceUnavailable ? "Source needs attention" : `Data through ${dateTime(board.source.data_through || board.source.last_synced_at)}`}</span> : null}
     </div>
     {!canRead ? <section className="communication-empty"><strong>Manager access required</strong><p>Sign in again to build private campaign audiences.</p><Link className="primary-action" href="/login?next=/campaigns">Sign in <span aria-hidden="true">→</span></Link></section> : <>
+      <CommunicationsControlPanel canRead={canRead} />
       <section className="campaign-setup" aria-label="WhatsApp campaign setup">
         <div className="campaign-setup-mark" aria-label="WhatsApp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.1 4.9A9.6 9.6 0 0 0 3.7 16.3L2.5 21.5l5.3-1.2a9.6 9.6 0 0 0 11.3-15.4ZM12 19.5a7.5 7.5 0 0 1-3.8-1l-.3-.2-3.1.7.7-3-.2-.3A7.5 7.5 0 1 1 12 19.5Zm4.1-5.6c-.2-.1-1.3-.6-1.5-.7s-.4-.1-.5.1-.6.7-.7.8-.2.2-.4.1a6.2 6.2 0 0 1-1.8-1.1 6.8 6.8 0 0 1-1.2-1.5c-.1-.2 0-.3.1-.4l.3-.3.2-.4a.4.4 0 0 0 0-.4l-.7-1.6c-.2-.4-.4-.3-.5-.3h-.5c-.2 0-.4.1-.6.3s-.8.8-.8 1.9.8 2.1.9 2.3a8.5 8.5 0 0 0 3.2 3 11 11 0 0 0 1.1.4c.5.2 1 .2 1.3.1.4 0 1.3-.5 1.5-1s.2-.9.1-1-.2-.1-.4-.2Z" /></svg></div>
         <div><p className="eyebrow">WhatsApp · setup</p><h2>Outbound campaigns are being prepared</h2><p>Audience building is live. Sending stays off until the approved WhatsApp sender, template, and consent records are connected.</p></div>
@@ -2741,50 +3192,33 @@ function FarmerCommunicationView({ canRead }: { canRead: boolean }) {
   </section>;
 }
 
-function AgentsView({ agents, reload }: {
-  agents: AgentBoard | null;
-  reload: () => void;
-}) {
-  const [instruction, setInstruction] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  async function createAgent(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true); setMessage(null);
-    try {
-      const response = await fetch("/api/v1/agents", {
-        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ instruction }),
-      });
-      const payload = await response.json().catch(() => null) as { detail?: string } | null;
-      if (!response.ok) throw new Error(payload?.detail || "Your request could not be saved.");
-      setInstruction(""); setMessage("Saved for review. It will not notify anyone until it is implemented and made live."); reload();
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Your request could not be saved.");
-    } finally { setBusy(false); }
-  }
-
+function AgentsView({ agents }: { agents: AgentBoard | null }) {
+  const enabledCount = (agents?.agents || []).filter((agent) => agent.status === "enabled").length;
   return <section className="directory-workspace agents-workspace">
-    <div className="directory-toolbar people-toolbar"><div className="directory-title"><h1>Agents</h1><span>{count(agents?.agents.length)} live</span></div></div>
+    <div className="directory-toolbar people-toolbar"><div className="directory-title"><h1>Agents</h1><span>{agents ? `${count(enabledCount)} enabled · code-owned` : "Loading"}</span></div></div>
+    <div className="agent-readonly-note" role="note"><strong>Configured through Codex</strong><span>Admins can inspect every rule and audience here. Creating or editing agents in the app is intentionally unavailable for now.</span></div>
     <div className="agent-list">
       {(agents?.agents || []).map((agent) => <article className="agent-row" key={agent.id}>
-        <strong className="agent-count">{count(agent.count)}</strong>
+        <strong className="agent-count" aria-label={`${count(agent.count)} current matches`}>{count(agent.count)}</strong>
         <AgentIcon id={agent.id} />
-        <div><p className="agent-live"><i aria-hidden="true" />Live</p><h3>{agent.name}</h3><p>{agent.summary}</p></div>
-        <Link href={agent.id === "disease-watch" ? "/farms?state=reported" : "/farmers"} className="text-link">Open <span aria-hidden="true">→</span></Link>
+        <div className="agent-row-main">
+          <p className={`agent-state agent-state-${agent.status}`}>{agent.status}</p>
+          <h3>{agent.name}</h3>
+          <p>{agent.summary}</p>
+          <div className="agent-meta">
+            <span>{agent.trigger.label}</span>
+            <span>{agent.channel === "whatsapp_direct" ? "Direct WhatsApp" : "In-app"}</span>
+            <span>{agent.groups.length ? `${count(agent.groups.length)} group${agent.groups.length === 1 ? "" : "s"}` : "No groups"}</span>
+            <span>{count(agent.recipient_count)} recipient{agent.recipient_count === 1 ? "" : "s"}</span>
+          </div>
+          {agent.groups.length ? <p className="agent-groups">Groups: {agent.groups.map((group) => group.name).join(", ")}</p> : null}
+          {agent.latest_run ? <p className="agent-groups">Last run {dateTime(agent.latest_run.scheduled_for)} · {agent.latest_run.handed_off_count} handed off · {agent.latest_run.suppressed_count} suppressed</p> : <p className="agent-groups">No run recorded yet.</p>}
+          {agent.blocker ? <p className="agent-blocker">{agent.blocker}</p> : null}
+        </div>
+        <Link href={agent.id === "disease-watch" ? "/farms?state=reported" : agent.id === "weekly-farm-reflection" ? "/campaigns" : "/farmers"} className="text-link">Inspect <span aria-hidden="true">→</span></Link>
       </article>)}
       {!agents ? <DirectoryLoadingState label="Opening agents" /> : null}
     </div>
-    <section className="agent-builder">
-      <div><p className="eyebrow">Request an agent</p><h3>What should we watch?</h3><p>Write it plainly. We save it as-is for review, then make it live only when the data and rule are ready.</p></div>
-      <form className="agent-command" onSubmit={createAgent}>
-        <label className="sr-only" htmlFor="agent-command">Agent request</label>
-        <input id="agent-command" value={instruction} onChange={(event) => setInstruction(event.target.value)} maxLength={500} minLength={8} placeholder="e.g. Tell me when a farm has no update for 14 days" required />
-        <button className="primary-action" disabled={busy}>{busy ? "Saving…" : "Add to review"} <span aria-hidden="true">→</span></button>
-      </form>
-      {message ? <p className="form-error" role="status">{message}</p> : null}
-      {agents?.custom_agents.length ? <div className="agent-review-list">{agents.custom_agents.map((agent) => <article className="agent-review-item" key={agent.id}><span>In review</span><p>{agent.instruction}</p></article>)}</div> : null}
-    </section>
   </section>;
 }
 
@@ -2916,9 +3350,184 @@ function SettingsView({ state, managerBusy, logout }: {
       <div><p className="eyebrow">Account</p><h2>Fortune Farms</h2><p>Private workspace</p></div>
       <div className="settings-account-actions"><span className="settings-session-status">Signed in</span><button className="quiet-button settings-logout" type="button" disabled={managerBusy} onClick={() => void logout()}>{managerBusy ? "Logging out…" : "Log out"}</button></div>
     </section>
-    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /></div> : null}
-    <section className="settings-coming-soon" aria-disabled="true"><div><strong>WhatsApp updates</strong><em>Coming soon</em></div><span>Updates will appear here when they are ready.</span></section>
+    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /><ContactProfiles /><AutoReplyRules /></div> : null}
   </section>;
+}
+
+type AutoReplyRule = {
+  id: string;
+  match_type: "any" | "exact" | "contains" | "starts_with";
+  pattern: string | null;
+  reply_text: string;
+  is_enabled: boolean;
+  position: number;
+};
+
+const AUTO_REPLY_MATCH_LABELS: Record<AutoReplyRule["match_type"], string> = {
+  any: "Any message (catch-all)",
+  exact: "Exactly matches",
+  contains: "Contains",
+  starts_with: "Starts with",
+};
+
+function AutoReplyRules() {
+  const [rules, setRules] = useState<AutoReplyRule[] | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [matchType, setMatchType] = useState<AutoReplyRule["match_type"]>("contains");
+  const [pattern, setPattern] = useState("");
+  const [replyText, setReplyText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const response = await fetch("/api/v1/communications/auto-reply/rules", { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error("unavailable");
+      const payload = await response.json() as { rules: AutoReplyRule[] };
+      setRules(payload.rules); setUnavailable(false);
+    } catch {
+      setUnavailable(true);
+    }
+  }
+
+  useEffect(() => { void load(); }, []);
+
+  async function addRule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const body = { match_type: matchType, reply_text: replyText, pattern: matchType === "any" ? null : pattern };
+      const response = await fetch("/api/v1/communications/auto-reply/rules", {
+        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The rule could not be saved.");
+      setPattern(""); setReplyText("");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The rule could not be saved.");
+    } finally { setBusy(false); }
+  }
+
+  async function toggleRule(rule: AutoReplyRule) {
+    await fetch("/api/v1/communications/auto-reply/rules/" + rule.id, {
+      method: "PATCH", credentials: "same-origin", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ is_enabled: !rule.is_enabled }),
+    }).catch(() => undefined);
+    await load();
+  }
+
+  async function removeRule(rule: AutoReplyRule) {
+    await fetch("/api/v1/communications/auto-reply/rules/" + rule.id, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
+    await load();
+  }
+
+  return <details className="password-changer auto-reply-rules" open>
+    <summary>WhatsApp auto-reply · rules</summary>
+    <p className="profile-context">When someone messages Fortune, the first enabled rule that matches their text sends one automatic reply. Rules are checked top to bottom; keep a catch-all “Any message” rule last.</p>
+    {rules ? (rules.length ? <ul className="entity-link-list auto-reply-rule-list">{rules.map((rule) => <li key={rule.id}><div className="context-link auto-reply-rule-row"><div><strong>{AUTO_REPLY_MATCH_LABELS[rule.match_type]}{rule.pattern ? `: “${rule.pattern}”` : ""}</strong><span>{rule.reply_text}</span></div><div className="auto-reply-rule-actions"><button type="button" className="quiet-button" aria-pressed={rule.is_enabled} onClick={() => void toggleRule(rule)}>{rule.is_enabled ? "Enabled" : "Disabled"}</button><button type="button" className="quiet-button auto-reply-delete" onClick={() => void removeRule(rule)}>Delete</button></div></div></li>)}</ul> : <p className="empty-copy">No auto-reply rules yet. Add one below.</p>) : unavailable ? <p className="empty-copy">Auto-reply rules are unavailable.</p> : <p className="empty-copy">Loading rules…</p>}
+    <form className="account-form auto-reply-form" onSubmit={addRule}>
+      <label htmlFor="auto-reply-match">When a message…<select id="auto-reply-match" value={matchType} onChange={(event) => setMatchType(event.target.value as AutoReplyRule["match_type"])}>{(Object.keys(AUTO_REPLY_MATCH_LABELS) as AutoReplyRule["match_type"][]).map((key) => <option key={key} value={key}>{AUTO_REPLY_MATCH_LABELS[key]}</option>)}</select></label>
+      {matchType !== "any" ? <label htmlFor="auto-reply-pattern">Text<input id="auto-reply-pattern" type="text" value={pattern} onChange={(event) => setPattern(event.target.value)} maxLength={200} required placeholder="e.g. price" /></label> : null}
+      <label htmlFor="auto-reply-text">Reply with<textarea id="auto-reply-text" value={replyText} onChange={(event) => setReplyText(event.target.value)} maxLength={1000} required placeholder="Thanks — Fortune received your message." /></label>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+      <button type="submit" className="primary-action" disabled={busy}>{busy ? "Saving…" : "Add rule"}</button>
+    </form>
+  </details>;
+}
+
+type ContactProfile = {
+  id: string;
+  phone: string;
+  display_name: string | null;
+  core_info: string | null;
+  custom_prompt: string | null;
+};
+
+function ContactProfiles() {
+  const [profiles, setProfiles] = useState<ContactProfile[] | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [coreInfo, setCoreInfo] = useState("");
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const response = await fetch("/api/v1/communications/contact-profiles", { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error("unavailable");
+      const payload = await response.json() as { profiles: ContactProfile[] };
+      setProfiles(payload.profiles); setUnavailable(false);
+    } catch {
+      setUnavailable(true);
+    }
+  }
+
+  useEffect(() => { void load(); }, []);
+
+  function edit(profile: ContactProfile) {
+    setPhone(profile.phone); setDisplayName(profile.display_name ?? "");
+    setCoreInfo(profile.core_info ?? ""); setCustomPrompt(profile.custom_prompt ?? "");
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const response = await fetch("/api/v1/communications/contact-profiles", {
+        method: "PUT", credentials: "same-origin", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone, display_name: displayName, core_info: coreInfo, custom_prompt: customPrompt }),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The profile could not be saved.");
+      setPhone(""); setDisplayName(""); setCoreInfo(""); setCustomPrompt("");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The profile could not be saved.");
+    } finally { setBusy(false); }
+  }
+
+  async function remove(profile: ContactProfile) {
+    await fetch("/api/v1/communications/contact-profiles/" + profile.id, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
+    await load();
+  }
+
+  return <details className="password-changer auto-reply-rules" open>
+    <summary>Who Fortune knows · contact profiles</summary>
+    <p className="profile-context">Tell the assistant who a number belongs to. It uses the name and core info to reply personally, and applies any custom instructions only for that contact.</p>
+    {profiles ? (profiles.length ? <ul className="entity-link-list auto-reply-rule-list">{profiles.map((profile) => <li key={profile.id}><div className="context-link auto-reply-rule-row"><div><strong>{profile.display_name || profile.phone}{profile.display_name ? ` · ${profile.phone}` : ""}</strong>{profile.core_info ? <span>{profile.core_info}</span> : null}{profile.custom_prompt ? <span>↳ {profile.custom_prompt}</span> : null}</div><div className="auto-reply-rule-actions"><button type="button" className="quiet-button" onClick={() => edit(profile)}>Edit</button><button type="button" className="quiet-button auto-reply-delete" onClick={() => void remove(profile)}>Delete</button></div></div></li>)}</ul> : <p className="empty-copy">No contact profiles yet. Add one below.</p>) : unavailable ? <p className="empty-copy">Contact profiles are unavailable.</p> : <p className="empty-copy">Loading profiles…</p>}
+    <form className="account-form auto-reply-form" onSubmit={save}>
+      <label htmlFor="contact-phone">Phone (E.164)<input id="contact-phone" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} required placeholder="+16092975251" /></label>
+      <label htmlFor="contact-name">Name<input id="contact-name" type="text" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Daksh Bhatia" /></label>
+      <label htmlFor="contact-core">Core info the assistant should know<textarea id="contact-core" value={coreInfo} onChange={(event) => setCoreInfo(event.target.value)} maxLength={4000} placeholder="Operations lead. Handles procurement in Western UP. Prefers Hindi." /></label>
+      <label htmlFor="contact-prompt">Custom instructions for this contact (optional)<textarea id="contact-prompt" value={customPrompt} onChange={(event) => setCustomPrompt(event.target.value)} maxLength={4000} placeholder="Always greet by first name and share the internal procurement dashboard link." /></label>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+      <button type="submit" className="primary-action" disabled={busy}>{busy ? "Saving…" : "Save profile"}</button>
+    </form>
+  </details>;
+}
+
+function WhatsAppAdmins() {
+  const [roster, setRoster] = useState<WhatsAppAdminRoster | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    let active = true;
+    fetch("/api/v1/communications/admins", { credentials: "same-origin" })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("roster unavailable");
+        return await response.json() as WhatsAppAdminRoster;
+      })
+      .then((value) => { if (active) setRoster(value); })
+      .catch(() => { if (active) setUnavailable(true); });
+    return () => { active = false; };
+  }, []);
+  return <details className="password-changer whatsapp-admin-roster" open>
+    <summary>WhatsApp updates · pilot admins</summary>
+    {roster ? <><p className="profile-context">{count(roster.approved_count)} of {count(roster.capacity)} pilot positions approved{roster.over_capacity ? " · roster exceeds pilot capacity" : ""}.</p><ul className="entity-link-list">{roster.admins.map((admin) => <li key={admin.id}><div className="context-link whatsapp-admin-row"><strong>{admin.name}</strong><span>{roleName(admin.role)} · {admin.approval_status} · {roleName(admin.login_status)}{admin.phone_last4 ? ` · ••••${admin.phone_last4}` : ""}</span></div></li>)}</ul>{roster.approved_count < roster.capacity ? <p className="context-limitation">One position remains empty until a named person and confirmed phone are supplied.</p> : null}</> : unavailable ? <p className="empty-copy">The WhatsApp admin roster is unavailable.</p> : <p className="empty-copy">Loading approved admins…</p>}
+  </details>;
 }
 
 function PasswordChanger() {

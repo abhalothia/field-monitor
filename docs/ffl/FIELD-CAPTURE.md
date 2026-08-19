@@ -49,5 +49,5 @@ manually using the reviewed private `agro` migration role, after migrations
 `agro_field_capture_candidates`, keeps both private, and grants nothing to
 `PUBLIC`.
 
-This path has no TrackOlap/TrackWick, WhatsApp, LoopMessage, Hermes, live-send,
+This path has no TrackOlap/TrackWick, WhatsApp, LoopMessage, live-send,
 GPS, or public-data dependency.

@@ -7,17 +7,18 @@ phone numbers, provider responses, or a tenant directory.
 
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from ffl.launch_auth import SESSION_FLAG
 from ffl.portal import (
-    customer_portal_for_hostname,
     eligible_phone_identity,
     hostname_from_host_header,
     normalise_phone_e164,
-    portal_host_is_under_base,
     portal_principal_for_membership,
+    resolve_portal,
     activate_phone_identity,
 )
 from ffl.portal_auth import (
@@ -27,9 +28,58 @@ from ffl.portal_auth import (
     end_portal_session,
     portal_session_configuration_is_present,
 )
+from ffl.services.personal_workspace import personal_workspace
 
 
 router = APIRouter(prefix="/api/v1/portal")
+
+
+_PHONE_COUNTRIES = (
+    {"country": "IN", "name": "India", "dial_code": "+91", "example": "98765 43210"},
+    {"country": "US", "name": "United States", "dial_code": "+1", "example": "609 297 5251"},
+    {"country": "AE", "name": "United Arab Emirates", "dial_code": "+971", "example": "50 123 4567"},
+    {"country": "GB", "name": "United Kingdom", "dial_code": "+44", "example": "7700 900123"},
+    {"country": "SG", "name": "Singapore", "dial_code": "+65", "example": "8123 4567"},
+    {"country": "AU", "name": "Australia", "dial_code": "+61", "example": "412 345 678"},
+)
+_PHONE_COUNTRY_CODES = frozenset(item["country"] for item in _PHONE_COUNTRIES)
+
+# The friendly opener a farmer sends when they tap "Talk to Fortune AgroCEO".
+# The live contextual auto-reply greets known numbers by name from here.
+_WHATSAPP_START_PREFILL = {
+    "en": "Hi, I'm ready to use AgroCEO. How can you help me?",
+    "hi": "नमस्ते, मैं AgroCEO इस्तेमाल करने के लिए तैयार हूँ। आप मेरी कैसे मदद कर सकते हैं?",
+}
+
+
+def _phone_entry_default(request: Request) -> str:
+    """Use edge geography only as a form convenience, never as identity authority."""
+
+    country = request.headers.get("x-vercel-ip-country", "").strip().upper()
+    return country if country in _PHONE_COUNTRY_CODES else "IN"
+
+
+def _language_default(request: Request) -> str:
+    """India-first: default the card to Hindi, otherwise English. A convenience
+    only — the user can always flip the toggle, which persists client-side."""
+
+    return "hi" if _phone_entry_default(request) == "IN" else "en"
+
+
+def _whatsapp_contact_number() -> str:
+    """Public WhatsApp business number farmers message to reach AgroCEO.
+
+    Returned as bare digits for a wa.me link.  Distinct from the internal
+    LoopMessage ``sender_id`` (a UUID); this is the human-dialable number.
+    Empty when unset, which simply hides the button.
+    """
+
+    raw = os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CONTACT_NUMBER", "").strip()
+    return "".join(ch for ch in raw if ch.isdigit())
+
+
+def _portal_next_path(portal_role: str) -> str:
+    return "/manager" if portal_role in {"owner", "admin"} else "/portal"
 
 
 class PhoneCodeRequest(BaseModel):
@@ -48,10 +98,13 @@ def _connection(request: Request):
 
 def portal_for_request(request: Request):
     hostname = hostname_from_host_header(request.headers.get("host"))
-    base_domain = getattr(request.app.state, "portal_base_domain", "agroceo.com")
-    if not portal_host_is_under_base(hostname, base_domain):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="customer portal was not found")
-    portal = customer_portal_for_hostname(_connection(request), hostname)
+    state = request.app.state
+    portal = resolve_portal(
+        _connection(request), hostname,
+        base_domain=getattr(state, "portal_base_domain", "agroceo.com"),
+        primary_hosts=getattr(state, "portal_primary_hosts", frozenset()),
+        default_slug=getattr(state, "portal_default_slug", "fortune"),
+    )
     if portal is None or portal.status != "active":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="customer portal was not found")
     return portal
@@ -84,6 +137,24 @@ def portal_bootstrap(request: Request) -> dict:
             "enabled": bool(provider.configured and portal_session_configuration_is_present(request.app)),
             "delivery_channel": provider.delivery_channel if provider.configured else None,
         },
+        "phone_entry": {
+            "default_country": _phone_entry_default(request),
+            "countries": list(_PHONE_COUNTRIES),
+        },
+        "language": {
+            "default": _language_default(request),
+            "options": ["hi", "en"],
+        },
+        "whatsapp_start": _whatsapp_start_block(),
+    }
+
+
+def _whatsapp_start_block() -> dict:
+    number = _whatsapp_contact_number()
+    return {
+        "enabled": bool(number),
+        "number": number,
+        "prefill": dict(_WHATSAPP_START_PREFILL),
     }
 
 
@@ -129,6 +200,10 @@ def verify_phone_code(payload: VerifyPhoneCodeRequest, request: Request) -> dict
         )
     except (PortalOtpError, ValueError):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="phone code could not be verified")
+    # Drop any prior session state (a residual password/launch flag on a shared
+    # device) before establishing the fresh phone session — a phone login must
+    # never inherit a different, higher-privilege principal's cookie.
+    request.session.clear()
     expires_at = begin_portal_session(
         request.app, request.session, portal_id=portal.id, membership_id=principal.membership_id,
     )
@@ -140,7 +215,8 @@ def verify_phone_code(payload: VerifyPhoneCodeRequest, request: Request) -> dict
     return {
         "status": "authenticated",
         "portal_role": principal.portal_role,
-        "next_path": "/manager" if principal.is_manager else "/",
+        "person_name": principal.person_name,
+        "next_path": _portal_next_path(principal.portal_role),
         "expires_at": expires_at,
     }
 
@@ -153,9 +229,20 @@ def portal_session(request: Request) -> dict:
         "authenticated": True,
         "person_name": principal.person_name,
         "portal_role": principal.portal_role,
-        "next_path": "/manager" if principal.is_manager else "/",
+        "next_path": _portal_next_path(principal.portal_role),
         "expires_at": session["expires_at"],
     }
+
+
+@router.get("/my/overview")
+def portal_my_overview(request: Request) -> dict:
+    """Return only the phone-authenticated person's explicitly assigned work."""
+
+    principal = portal_principal_from_request(request)
+    return personal_workspace(
+        _connection(request), person_id=principal.person_id,
+        person_name=principal.person_name, role=principal.portal_role,
+    )
 
 
 @router.post("/auth/logout")

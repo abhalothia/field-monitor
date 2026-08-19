@@ -103,7 +103,7 @@ def _issue_pass(client, headers, request_id, template):
             "field_information_request_id": request_id,
             "signal_template_id": template.id,
             "signal_template_version": template.version,
-            "expires_at": "2026-08-11T09:00:00+05:30",
+            "expires_at": "2030-08-11T09:00:00+05:30",
         },
         headers=headers,
     )
@@ -121,7 +121,7 @@ def test_capture_requires_a_manager_issued_scoped_pass_and_submits_review_only_c
                 "field_information_request_id": request_id,
                 "signal_template_id": template.id,
                 "signal_template_version": template.version,
-                "expires_at": "2026-08-11T09:00:00+05:30",
+                "expires_at": "2030-08-11T09:00:00+05:30",
                 "target_person_id": seed["manager_id"],
             },
             headers=headers,
@@ -251,7 +251,7 @@ def test_capture_pass_issuance_fails_closed_without_server_owned_signing_authori
                 "field_information_request_id": "not-an-open-browser-capability",
                 "signal_template_id": "not-a-template",
                 "signal_template_version": 1,
-                "expires_at": "2026-08-11T09:00:00+05:30",
+                "expires_at": "2030-08-11T09:00:00+05:30",
             },
             headers={"X-FFL-Manager-Token": "manager-secret"},
         )

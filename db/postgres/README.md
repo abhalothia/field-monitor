@@ -16,6 +16,13 @@ rows. SQLite remains the disposable test/preview target. Configure
 present; Vercel previews must not receive a production DSN. The application
 never applies this migration itself.
 
+The direct WhatsApp release requires the reviewed private communications
+migrations through `0042_agro_communication_sender_bound_provider_health.sql`
+in their repository order, including the coordinated group migrations `0036`
+and `0040`. Applying schema is not traffic activation: the private ingress,
+worker, secret-store configuration, exact sender proof, endpoint authority,
+and live canary remain separate fail-closed evidence gates.
+
 `0007_agro_field_capture.sql` follows the TrackOlap source-record migration
 (`0006`) and adds the private native field-capture pass/candidate ledger. It
 does not enable a browser identity, upload endpoint, public Data API, or
@@ -87,3 +94,91 @@ run `scripts/backfill_operating_snapshots.py` once. Future imports refresh the
 same facts atomically. It does not predict crop state, diagnose a field, infer
 a farm relationship, or create a boundary; a visit reaches a farm only through
 an existing exact source association.
+
+`0032_agro_communication_workflow_followups.sql` adds the private ordered step
+plan for bounded weekly WhatsApp runs: reminder due times, one-time reminder
+interaction bindings, and manager-owned escalation lifecycle. Apply it after
+`0021`, `0026`, and `0028` and before publishing a weekly workflow. It does not
+enable the provider, create consent, infer a recipient from a phone number, or
+grant browser/Data API access; every reminder still passes through the existing
+final-send gate.
+
+`0033_agro_daily_farm_reflections.sql` adds one review-first reflection per
+farmer/allocation/local date and an append-only link to each exactly correlated
+inbound candidate. Reviewed answers, reported-health score, and evidence-
+completeness score are private server records; photos and voice notes remain in
+content-addressed evidence storage and are streamed only through the manager-
+authorized API. Apply it after `0021` and `0032`. It does not publish a
+template, grant consent, activate a phone identity, or enable LoopMessage.
+
+`0034_agro_close_reviewed_reflection_candidates.sql` repairs pre-release
+reflection evidence candidates that remained in the generic review inbox after
+their farm reflection had already been reviewed. New reviews close those
+candidates atomically; this migration performs the same attribution-preserving
+repair for existing rows. Apply it after `0033`.
+
+`0035_agro_manager_questions.sql` adds the private, append-only audit for
+browser owner/admin questions over prepared operating projections. It stores
+the finite intent, grounded result, source and limitations with an input
+fingerprint; raw question prose is not retained. The migration grants no
+browser access, SQL/tool execution, write capability, or phone-derived
+authority. Apply it after the customer portal and person migrations and keep
+the table outside the Data API.
+
+`0036_agro_operating_groups.sql` adds private internal groups and reviewed
+many-to-many memberships for code-defined agent audiences. District groups can
+be reconciled from existing reviewed operating relationships; team and farmer
+cohort membership remains explicit. A group is never a WhatsApp group chat,
+does not grant a portal role, and cannot establish identity, consent, or send
+authority from a phone number. Apply it after the customer portal, person, and
+operating-relationship migrations and keep both tables outside the Data API.
+
+`0037_agro_communication_provider_health.sql` adds the worker-owned,
+content-free sender-health snapshot. It holds only the provider name, sender
+presence/activity booleans, finite WhatsApp state, and check time. It does not
+store a sender ID, contact, URL, credential, raw provider response, consent, or
+traffic-enablement state; keep the table outside the Data API.
+
+`0038_agro_communication_interpretations.sql` adds the private, one-job-per-
+event ledger for retained image/audio interpretation. It stores opaque evidence
+references/digests and validated typed drafts only; sealed receipts remain the
+only raw-message store. A job cannot create a candidate, signal, exception, or
+farm-reflection event until later sender-confirmation and manager-review paths.
+An interpreter attempt is durably fenced before model I/O; an expired worker
+lease becomes terminal human review rather than a second model call. Only a
+currently verified farmer/field-worker with exactly one active allocation may
+queue an unprompted direct-media observation; admins and ambiguous scopes stay
+in human review.
+Apply it after `0033`; it remains outside the Data API and does not enable the
+interpreter or WhatsApp traffic.
+
+`0039_agro_communication_interpretation_confirmations.sql` adds a private,
+single-attempt confirmation outbox for already validated interpretation drafts.
+It stores only an opaque token digest, finite delivery state, and a provider
+message identifier when available. Exact sender confirmation can create a
+normal manager-review candidate only after live endpoint, membership, role,
+relationship, and allocation revalidation. A provider-ambiguous confirmation
+send is terminal `unknown` and is never automatically retried. This migration
+does not enable traffic, confirm reactions, publish farm truth, or grant
+browser/Data API access. Apply it after `0038`.
+
+`0040_agro_operating_agent_runs.sql` adds a private, phone-free execution
+ledger for code-defined agents: one idempotent run, one deduplicated canonical
+person snapshot with every group reason, and an append-only link to workflow
+runs created by the existing communications stack. It does not select an
+endpoint, grant consent, or authorize transport. Apply it after `0036` and the
+communications workflow migration; keep all three tables outside the Data API.
+
+`0041_agro_communication_interpretation_declines.sql` adds the terminal,
+content-free `declined` inbound outcome used when a sender rejects a governed
+interpretation draft. It is independently applicable after the existing
+inbound-outcome table, follows the coordinated group migration `0040`, and
+does not create a review item, candidate, reflection event, or farm-truth
+write.
+
+`0042_agro_communication_sender_bound_provider_health.sql` adds an opaque,
+deployment-keyed HMAC binding to the private sender-health snapshot. Existing
+unbound snapshots deliberately fail closed until the private worker refreshes
+them. The migration stores neither sender, provider response, timestamp
+exposure, credential, nor traffic-enablement state; it remains outside the
+Data API.

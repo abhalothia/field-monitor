@@ -1,0 +1,8 @@
+{
+  "message_id": "provider-message-1",
+  "status": "delivered",
+  "contact": "+12025550123",
+  "text": "fixture text",
+  "error_code": null,
+  "last_update": "2026-08-18T00:00:00.000Z"
+}

@@ -25,8 +25,25 @@ type CommandDestination = {
   keywords: string[];
 };
 
+type AdminQuestionAnswer = {
+  id: string;
+  intent: string;
+  answer: string;
+  source: string;
+  as_of?: string | null;
+  limitations: string[];
+  links: Array<{ label: string; href: string }>;
+  write_capability: false;
+};
+
 export const COMMAND_RECENTS_KEY = "agro-ceo-command-recents-v1";
 const COMMAND_RECENT_LIMIT = 5;
+const COMMON_QUESTIONS = [
+  "What needs attention?",
+  "Which farmers need a visit?",
+  "Which farms have reported disease?",
+  "How did the operation look last week?",
+];
 
 function readRecents(): CommandDestination[] {
   try {
@@ -59,13 +76,17 @@ const DESTINATIONS: CommandDestination[] = [
 ];
 
 /** Cache-first, keyboard-first command routing. It never asks the network while a person types. */
-export function CommandSearch({ items, close, refresh }: {
+export function CommandSearch({ items, close, refresh, askEnabled }: {
   items: CommandSearchItem[];
   close: () => void;
   refresh: () => void;
+  askEnabled: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [recents, setRecents] = useState<CommandDestination[]>([]);
+  const [answer, setAnswer] = useState<AdminQuestionAnswer | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const records = useMemo<CommandDestination[]>(() => items.map((item) => ({
     id: `${item.kind}:${item.id}`, group: "Find", kind: item.kind === "field_worker" ? "Field worker" : item.kind,
@@ -91,14 +112,37 @@ export function CommandSearch({ items, close, refresh }: {
     close();
     window.location.assign(item.href);
   }
+  function changeQuery(value: string) {
+    setQuery(value);
+    setAnswer(null);
+    setAskError(null);
+  }
+  async function ask(question = needle) {
+    if (!askEnabled || question.trim().length < 2 || asking) return;
+    setQuery(question); setAnswer(null); setAskError(null); setAsking(true);
+    try {
+      const response = await fetch("/api/v1/admin/questions", {
+        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ question: question.trim() }),
+      });
+      const payload = (await response.json().catch(() => null)) as AdminQuestionAnswer & { detail?: string } | null;
+      if (!response.ok || !payload) throw new Error(payload?.detail || "The operating question could not be answered.");
+      setAnswer(payload);
+    } catch (reason) {
+      setAskError(reason instanceof Error ? reason.message : "The operating question could not be answered.");
+    } finally { setAsking(false); }
+  }
   return <Command.Dialog open onOpenChange={(open) => { if (!open) close(); }} label="Command centre" className="global-search-backdrop">
     <Command className="global-search" shouldFilter={false} loop>
-      <div className="global-search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><Command.Input ref={inputRef} value={query} onValueChange={setQuery} placeholder="Find a farmer, place, or field question…" /></div>
+      <div className="global-search-input"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.2 4.2" /></svg><Command.Input ref={inputRef} value={query} onValueChange={changeQuery} placeholder="Find a farmer—or ask what needs attention…" />{needle.length > 1 ? <button type="button" className="global-ask-button" onClick={() => void ask()} disabled={!askEnabled || asking}>{asking ? "Reading…" : "Ask"}</button> : null}</div>
+      {!needle && askEnabled ? <div className="global-question-prompts" aria-label="Common owner questions"><span>Common questions</span>{COMMON_QUESTIONS.map((question) => <button type="button" key={question} onClick={() => void ask(question)}>{question}</button>)}</div> : null}
+      {answer ? <section className="global-answer" aria-live="polite"><p className="eyebrow">Grounded answer · read only</p><strong>{answer.answer}</strong><div><span>{answer.source}</span>{answer.as_of ? <time dateTime={answer.as_of}>As of {answer.as_of}</time> : null}</div>{answer.limitations.map((limitation) => <p key={limitation}>{limitation}</p>)}{answer.links.length ? <nav aria-label="Answer links">{answer.links.map((link) => <a key={link.href} href={link.href} onClick={close}>{link.label} <span aria-hidden="true">→</span></a>)}</nav> : null}</section> : null}
+      {askError ? <div className="global-answer-error" role="alert"><strong>Ask is safely unavailable.</strong><span>{askError}</span></div> : null}
       <Command.List className="global-search-results">
         {groups.map(({ group, items: groupItems }) => <Command.Group key={group} heading={group}>{groupItems.map((item) => <Command.Item key={item.id} value={item.id} onSelect={() => move(item)}><span className="global-search-kind">{item.kind}</span><strong>{item.name}</strong><small>{item.detail}</small></Command.Item>)}</Command.Group>)}
         {needle && !results.length ? <Command.Empty>No trusted destination matches that yet.</Command.Empty> : null}
       </Command.List>
-      <footer><button type="button" onClick={refresh}>Refresh record</button><span>↑↓ move · Enter open · Esc close</span></footer>
+      <footer><button type="button" onClick={refresh}>Refresh record</button><span>Search opens records · Ask never writes</span></footer>
     </Command>
   </Command.Dialog>;
 }

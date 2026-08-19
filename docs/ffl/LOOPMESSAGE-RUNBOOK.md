@@ -1,90 +1,126 @@
 # LoopMessage production runbook
 
-Run communications maintenance only on the private Hetzner FFL host. It is a
-local bounded command, never a public API endpoint:
+Fortune receives LoopMessage directly on Vercel. Hermes is not involved.
 
-```bash
-python -m ffl.communications.worker --once
+```text
+LoopMessage
+  -> https://api.agroceo.co/api/v1/communications/loopmessage/webhook
+  -> sealed receipt in private Supabase Postgres
+  -> authenticated Vercel Cron once per minute
+  -> identity/RBAC resolution and an eligible reply
 ```
 
-Do not deploy the live LoopMessage worker or receiving webhook on Vercel,
-another serverless/preview runtime, a browser client, or a developer laptop
-holding production secrets. The private Hetzner webhook service only durably
-accepts a sealed receipt and responds; the Hetzner worker performs later
-processing.
+The webhook acknowledges quickly. Slow receipt processing, media retention,
+admin replies, status reconciliation, and optional interpretation happen in
+the bounded cron worker. Both paths are idempotent.
 
-## Private environment file
+## Production variables
 
-Create `/etc/ffl/communications-worker.env` as `root:root` with `0600` mode:
+Set these as encrypted Production variables on the `agro-ceo` Vercel project.
+Never add real values to Git, preview deployments, browser variables, or logs.
 
 ```ini
-FFL_DATABASE_PATH=/srv/ffl/data/ffl.db
-FFL_EVIDENCE_DIR=/srv/ffl/evidence
-FFL_COMMUNICATION_RECEIPT_KEY=<private receipt key>
+# Existing web/API database role.
+FFL_DATABASE_URL=<private Supabase transaction-pooler DSN>
+FFL_POSTGRES_SCHEMA=agro
+
+# Separate login inheriting only the agro_communications_worker role.
+FFL_COMMUNICATION_DATABASE_URL=<private communications-worker pooler DSN>
+
+# Authenticated one-minute worker.
+CRON_SECRET=<existing Vercel cron secret>
+FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED=true
+
+# Sealed receipts and sender-bound health.
+FFL_COMMUNICATION_RECEIPT_KEY=<independent 32+ byte key>
+FFL_COMMUNICATION_CONTEXT_TOKEN_KEY=<independent 32+ byte key>
+FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY=<independent 32+ byte key>
+
+# Direct LoopMessage WhatsApp transport.
 FFL_LOOPMESSAGE_ORGANIZATION_API_KEY=<organization API key>
-FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION=<exact Authorization value configured in LoopMessage dashboard>
-FFL_LOOPMESSAGE_SENDER_ID=<dedicated WhatsApp-capable LoopMessage sender id>
+FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION=<same value as the dashboard Webhook header>
+FFL_LOOPMESSAGE_SENDER_ID=<exact WhatsApp sender-name ID>
+FFL_LOOPMESSAGE_API_BASE_URL=https://a.loopmessage.com
 FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED=true
 FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF=sandbox-verified
-FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF=<reviewed sandbox evidence ref>
-FFL_COMMUNICATION_ALERT_WEBHOOK_URL=https://alerts.example.invalid/ffl
-FFL_COMMUNICATION_ALERT_AUTHORIZATION=<optional alert authorization header>
+FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF=<reviewed proof reference>
+
+# Private media retention. Required before testing photos or voice notes.
+FFL_EVIDENCE_STORE=supabase
+FFL_EVIDENCE_STORAGE_URL=<Supabase project HTTPS origin>
+FFL_EVIDENCE_STORAGE_KEY=<server-only storage credential>
+FFL_EVIDENCE_STORAGE_BUCKET=agro-evidence
+
+# Keep model interpretation dark for the first text canary.
+FFL_COMMUNICATION_INTERPRETER_ENABLED=false
 ```
 
-No real values belong in Git, test data, seed data, Vercel configuration, logs,
-or this runbook. Alert payloads contain counts only—never contacts, field text,
-attachment URLs, ciphertext, or provider payloads.
+Do not set the ordinary-proactive proof variables for the inbound canary.
+Campaigns, provider templates, groups, daily scheduling, weekly scheduling,
+automatic enrollment, and automatic farm-truth writes remain off.
 
-## WhatsApp capability gate
+## Database
 
-FFL is WhatsApp-only. It never leaves `channel` unset for a work prompt, so
-LoopMessage cannot silently choose iMessage, SMS, or RCS. A send requires all
-of the following at runtime: the organization key, a dedicated sender ID,
-`FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED=true`, the literal
-`FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF=sandbox-verified`, and a non-empty
-immutable validation reference. A true flag by itself does nothing.
+Apply reviewed migrations through
+`0044_agro_communications_worker_role.sql`. Provision one unprivileged login
+that inherits the `agro_communications_worker` NOLOGIN group role. Put that
+login's transaction-pooler DSN in `FFL_COMMUNICATION_DATABASE_URL`.
 
-All of the organization key, dashboard webhook authorization, sender ID,
-enabled flag, proof literal, and proof reference must be present before FFL
-accepts real inbound or outbound LoopMessage traffic; an absent value or failed
-proof fails closed.
+The worker login must not own the schema or tables and must not have DDL,
+DELETE, TRUNCATE, migration, sequence, or unrelated application privileges.
 
-Before setting those variables for a live account, a named FFL operator must
-record an account-level sandbox proof that the configured sender accepts
-`channel: whatsapp`, can use the selected externally approved WhatsApp
-template, and produces a status/callback that can be associated through FFL's
-passthrough ID. The proof must also show that each WhatsApp callback includes a
-`sender` field exactly equal to `FFL_LOOPMESSAGE_SENDER_ID`. Use a
-non-production test contact and the LoopMessage dashboard for this controlled
-proof; do not use an operator's production work prompt. Put the signed-off
-ticket/record ID in `FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF`. If the
-provider/account cannot emit that exact sender field on WhatsApp callbacks,
-leave inbound disabled; FFL will quarantine all inbound payloads.
+## Vercel deployment
 
-LoopMessage's current public webhook channel documentation lists iMessage, SMS,
-and RCS rather than WhatsApp. Therefore FFL accepts no inbound delivery before
-this account-level proof exists. After it exists, an omitted inbound `channel`
-is tolerated for the documented schema variance, but a supplied channel must
-be exactly `whatsapp`. Every inbound payload must also carry the exact
-configured `sender`; missing or mismatched sender values, and any other
-channel, are quarantined with HTTP 200 and never enter the candidate workflow.
-Ordinary communication records retain only a sender fingerprint, never the raw
-sender value.
+`vercel.json` owns the schedule:
 
-## Schedule and authorization
-
-Use the checked-in `deploy/hetzner/ffl-communications-worker.service` and
-`.timer` templates. Replace only the installation paths; do not add secrets to
-the unit file. Run as the dedicated unprivileged `ffl-communications` user.
-
-```bash
-sudo install -m 0644 deploy/hetzner/ffl-communications-worker.service /etc/systemd/system/
-sudo install -m 0644 deploy/hetzner/ffl-communications-worker.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now ffl-communications-worker.timer
+```text
+GET /api/v1/communications/cron  every minute
 ```
 
-Limit manual runs to a named operations group through a narrow sudo rule for
-`systemctl start ffl-communications-worker.service`; no public worker trigger
-is permitted. The timer runs every minute and alerts when unknown deliveries,
-retryable receipts, or terminal media-retention failures exist.
+Vercel sends `Authorization: Bearer <CRON_SECRET>`. The route rejects missing
+or incorrect authorization, non-Vercel execution, a disabled feature flag, or
+a missing dedicated communications database target. The function has a
+five-minute maximum duration; individual provider and storage operations keep
+their smaller timeouts.
+
+Vercel Pro is required for the one-minute cron frequency. Production variables
+take effect only on a new deployment.
+
+## LoopMessage dashboard
+
+Configure every available message alert to:
+
+```text
+https://api.agroceo.co/api/v1/communications/loopmessage/webhook
+```
+
+The dashboard Webhook header must exactly match
+`FFL_LOOPMESSAGE_WEBHOOK_AUTHORIZATION`. A phone number is not the sender-name
+ID; obtain the exact ID from the LoopMessage sender record.
+
+Before enabling, record a non-production proof that the WhatsApp callback
+contains the configured sender ID and can be associated with the expected
+one-to-one conversation. Store only the proof reference in Vercel.
+
+## First canary
+
+1. Deploy the reviewed `main` revision after all Production variables exist.
+2. Confirm the webhook rejects a request without its provider header.
+3. Confirm the cron rejects a request without its cron bearer token.
+4. Send one ordinary direct WhatsApp text from one separately verified Fortune
+   endpoint.
+5. Confirm, without logging content or a full number: one accepted receipt,
+   one processed outcome, the expected current authority, and no unrelated
+   send or canonical farm write.
+6. Only after text works, test one image, one voice note, and one reaction.
+
+An unknown contact is retained for identity review and receives no authority.
+Groups and wrong sender/channel payloads are quarantined. Media-only AI remains
+off until separately enabled; any resulting draft would still require exact
+sender confirmation and authorized human publication.
+
+## Rollback
+
+Set `FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED=false`, restore the recorded
+LoopMessage webhook target, and redeploy. Preserve receipts and delivery state.
+Never resend an ambiguous outbound delivery during rollback.

@@ -1,0 +1,7 @@
+{
+  "id": "opt-in-1",
+  "imessage": "imessage://open?service=iMessage&recipient=%2B12025550123&body=code",
+  "sms": "sms:+12025550123&body=code",
+  "whatsapp": "whatsapp://send?phone=example%40imsg.co&text=code",
+  "url": "https://opt-in.imsg.link/opt-in/example/?id=opt-in-1&body=code"
+}

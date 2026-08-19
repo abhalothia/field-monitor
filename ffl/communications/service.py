@@ -1,10 +1,17 @@
+import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from ffl.communications import persistence
+from ffl.communications.provider_health import sender_fingerprint
+from ffl.communications.loopmessage_contract import identifiers_match
 from ffl.communications import private
+from ffl.communications.communication_interpreter import (
+    InterpretationEvidence, InterpretationRequest, InterpretationResult,
+)
 from ffl.communications.inbound import process_inbound_event
 from ffl.communications.outbox import (
     dispatch_ready_interaction,
@@ -13,6 +20,7 @@ from ffl.communications.outbox import (
 )
 from ffl.communications.interactions import (
     context_token_digest,
+    context_token_for_run,
     create_interaction_run,
     find_interaction_for_dispatch_callback,
     find_interaction_for_inbound,
@@ -22,9 +30,10 @@ from ffl.communications.interactions import (
     transition_interaction_run,
     update_interaction_dispatch_status,
 )
-from ffl.communications.ports import CommunicationsProvider, ProviderAmbiguousError, ProviderRejectedError
+from ffl.communications.ports import CommunicationsProvider, ProviderAmbiguousError, ProviderRejectedError, SendResult
 from ffl.persistence import repository
 from ffl.services import evidence, operations, season
+from ffl.services.evidence_store import evidence_store_from_environment
 
 
 WORK_PROMPT_PURPOSE = "work_prompt"
@@ -91,12 +100,10 @@ def send_work_prompt(
         raise ValueError("validated WhatsApp capability gate is required for work-prompt delivery")
     if not getattr(provider, "sender_id", None):
         raise ValueError("a dedicated WhatsApp sender id is required for work-prompt delivery")
-    if (
-        not template["provider_template_id"]
-        or template["provider_approval_state"] != "approved"
-        or template["locale"] != endpoint["locale"]
-    ):
-        raise ValueError("approved external WhatsApp template is required for work-prompt delivery")
+    if template["locale"] != endpoint["locale"]:
+        raise ValueError("work-prompt template locale must match its endpoint")
+    if not getattr(provider, "ordinary_workflow_transport_enabled", False):
+        raise ValueError("reviewed ordinary WhatsApp send proof is required for work-prompt delivery")
     if not persistence.has_active_consent(conn, endpoint_id, WORK_PROMPT_PURPOSE):
         raise ValueError("work prompt consent is not active")
     if conn.execute("SELECT 1 FROM people WHERE id = ?", (initiated_by_person_id,)).fetchone() is None:
@@ -153,7 +160,7 @@ def send_work_prompt(
 
 
 def receive_webhook(
-    conn: sqlite3.Connection, provider: CommunicationsProvider, payload: Dict[str, Any], receipt_key: str
+    conn: sqlite3.Connection, provider: CommunicationsProvider, payload: Dict[str, Any], receipt_key: str,
 ) -> Tuple[Dict[str, Any], bool]:
     if not receipt_key:
         raise ValueError("communications receipt key is not configured")
@@ -174,11 +181,44 @@ def receive_webhook(
         event["contact"], endpoint["id"] if endpoint else None,
         {
             "api_version": event["raw"].get("api_version"),
+            "error_code": event["raw"].get("error_code"),
             "message_type": event["message_type"],
             "sender_fingerprint": event["sender_fingerprint"],
         }, ciphertext,
     )
     return stored, created
+
+
+def refresh_provider_health(conn: sqlite3.Connection, provider: CommunicationsProvider) -> bool:
+    """Reduce a private sender lookup to a content-free operational snapshot."""
+    sender_id = getattr(provider, "sender_id", None)
+    binding = sender_fingerprint(provider.name, sender_id)
+    if not isinstance(sender_id, str) or not sender_id:
+        persistence.record_provider_health(
+            conn, provider.name, sender_found=False, sender_active=False,
+            whatsapp_state="unknown", sender_fingerprint=binding,
+        )
+        return False
+    try:
+        details = provider.get_sender_details(sender_id)
+    except Exception:
+        persistence.record_provider_health(
+            conn, provider.name, sender_found=False, sender_active=False,
+            whatsapp_state="unknown", sender_fingerprint=binding,
+        )
+        return False
+    status = getattr(details, "status", "unknown")
+    returned_sender_id = getattr(details, "sender_id", None)
+    sender_matches = identifiers_match(returned_sender_id, sender_id)
+    sender_active = sender_matches and status == "active"
+    whatsapp_state = getattr(details, "whatsapp_state", "unknown") if sender_matches else "unknown"
+    if whatsapp_state not in {"active", "degradation", "outage", "unknown"}:
+        whatsapp_state = "unknown"
+    persistence.record_provider_health(
+        conn, provider.name, sender_found=True, sender_active=sender_active,
+        whatsapp_state=whatsapp_state, sender_fingerprint=binding,
+    )
+    return sender_active and whatsapp_state == "active"
 
 
 def process_pending_communications(
@@ -191,7 +231,10 @@ def process_pending_communications(
     and media references are durable.  A provider replay requeues an unfinished
     receipt immediately; an abandoned claim is recovered after its short lease.
     """
-    if not getattr(provider, "whatsapp_capability_enabled", False):
+    if not (
+        getattr(provider, "whatsapp_capability_enabled", False)
+        or getattr(provider, "whatsapp_transport_enabled", False)
+    ):
         return 0
     now = datetime.now(timezone.utc)
     persistence.release_expired_receipt_claims(conn, now.isoformat())
@@ -275,6 +318,92 @@ def dispatch_admin_query_replies(conn: sqlite3.Connection, provider: Communicati
     return result
 
 
+def dispatch_interpretation_confirmations(
+    conn: sqlite3.Connection, provider: CommunicationsProvider,
+) -> Dict[str, int]:
+    """Dispatch exactly one bounded confirmation for each governed draft.
+
+    This is its own private outbox, deliberately not a workflow/campaign path.
+    It uses the ordinary provider-message method, stores only opaque
+    correlation material, and never retries a final-send reservation.
+    """
+    result = {"accepted": 0, "failed": 0, "unknown": 0}
+    # A process can die after the durable reservation and before a provider
+    # result.  Preserve the uncertain state; do not transform it into a retry.
+    persistence.expire_interpretation_confirmation_dispatches(conn)
+    for queued in persistence.awaiting_interpretation_confirmations(conn):
+        token = "confirmation:" + context_token_for_run(queued["id"])
+        token_hash = context_token_digest(token)
+        confirmation = persistence.create_interpretation_confirmation(conn, queued["id"], token_hash)
+        if confirmation is None or confirmation["status"] != "pending":
+            continue
+        claimed = persistence.claim_interpretation_confirmation(conn, queued["id"])
+        if claimed is None:
+            continue
+        try:
+            # The durable reservation prevents duplicates; it is not an
+            # authorization snapshot.  Every mutable authority must still be
+            # true at the last possible point before provider I/O.
+            if not persistence.interpretation_context_is_current(conn, claimed):
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "failed",
+                )
+                result["failed"] += 1
+                continue
+            draft = persistence.validated_interpretation_confirmation_draft(conn, claimed)
+            message = persistence.render_interpretation_confirmation(draft)
+            response = provider.send_message(
+                claimed["address"], message, getattr(provider, "sender_id", None), token,
+            )
+            status, provider_message_id = _interpretation_confirmation_send_result(response)
+        except ProviderRejectedError:
+            persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "failed")
+            result["failed"] += 1
+        except Exception:
+            persistence.finish_interpretation_confirmation(conn, claimed["interpretation_id"], "unknown")
+            result["unknown"] += 1
+        else:
+            if status == "accepted":
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "accepted", provider_message_id,
+                )
+                result["accepted"] += 1
+            elif status == "failed":
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "failed", provider_message_id,
+                )
+                result["failed"] += 1
+            else:
+                persistence.finish_interpretation_confirmation(
+                    conn, claimed["interpretation_id"], "unknown", provider_message_id,
+                )
+                result["unknown"] += 1
+    return result
+
+
+def _interpretation_confirmation_send_result(response: object) -> tuple[str, Optional[str]]:
+    """Classify only the exact typed provider completion contract.
+
+    The final-send reservation is already durable when this runs.  Anything
+    other than a bounded typed accepted/failed result is therefore terminally
+    unknown; callers must never re-open it for a resend.
+    """
+    if not isinstance(response, SendResult):
+        return "unknown", None
+    provider_message_id = response.provider_message_id
+    if (
+        not isinstance(provider_message_id, str)
+        or not provider_message_id
+        or len(provider_message_id) > 512
+    ):
+        return "unknown", None
+    if response.status == "accepted":
+        return "accepted", provider_message_id
+    if response.status == "failed":
+        return "failed", provider_message_id
+    return "unknown", provider_message_id
+
+
 def process_pending_communication_media(
     conn: sqlite3.Connection, provider: CommunicationsProvider, receipt_key: str,
 ) -> Dict[str, int]:
@@ -284,7 +413,10 @@ def process_pending_communication_media(
     fetch never leaks the URL and cannot make a candidate publishable; transient
     failures remain eligible for the next worker run.
     """
-    if not getattr(provider, "whatsapp_capability_enabled", False):
+    # The worker handles only receipts already authenticated and sealed by the
+    # direct ingress. It needs transport capability for attachment downloads,
+    # but does not repeat HTTP webhook authentication.
+    if not getattr(provider, "whatsapp_transport_enabled", False):
         return {"retained": 0, "retryable": 0, "failed": 0}
     retained = 0
     retryable = 0
@@ -311,6 +443,217 @@ def process_pending_communication_media(
             persistence.record_attachment_attempt(conn, attachment["id"], "attachment retrieval failed", failed=False)
             retryable += 1
     return {"retained": retained, "retryable": retryable, "failed": failed}
+
+
+def process_pending_interpretations(
+    conn: sqlite3.Connection,
+    provider: Optional[CommunicationsProvider],
+    receipt_key: str,
+    interpreter: Any,
+) -> Dict[str, int]:
+    """Produce only sender-confirmable drafts from retained image/audio evidence.
+
+    This is intentionally downstream of media retention and upstream of every
+    candidate/canonical write.  Text and transcripts are never sent to the
+    interpreter: a no-media job is a human-review item, not a degraded model
+    request.  ``provider`` is reserved for the worker's consistent injected
+    seam; this function makes no provider I/O.
+    """
+    del provider
+    counts = {"drafted": 0, "review_required": 0, "waiting_for_evidence": 0}
+    if not getattr(interpreter, "enabled", False):
+        return counts
+    # A remote model call is non-idempotent.  If a worker crashes after
+    # leasing a job, review it instead of making a second call after expiry.
+    counts["review_required"] += persistence.expire_interpretation_claims(conn)
+    for queued in persistence.pending_interpretation_jobs(conn):
+        job = persistence.claim_interpretation_job(conn, queued["id"])
+        if job is None:
+            continue
+        # Claim returns the authoritative mutable row; retain the private
+        # joined context selected before the claim for revalidation below.
+        job = {**queued, **job}
+        outcome = _interpret_claimed_job(conn, receipt_key, interpreter, job)
+        if outcome is not None:
+            counts[outcome] += 1
+    return counts
+
+
+def _interpret_claimed_job(
+    conn: sqlite3.Connection, receipt_key: str, interpreter: Any, job: Dict[str, Any],
+) -> Optional[str]:
+    """Evaluate one leased job, converting every insufficiency to review.
+
+    No exception path can create a candidate or retry a model result.  A lease
+    is cleared with a terminal review state so a malformed/failed model cannot
+    be replayed into a different draft under the same input version.
+    """
+    token = job.get("claim_token")
+    if not isinstance(token, str):
+        return None
+    refs: list[Dict[str, str]] = []
+    try:
+        if not persistence.interpretation_context_is_current(conn, job):
+            return _finish_review(conn, job, token, refs)
+        # A production event always has a sealed receipt.  Verify its
+        # integrity inside this private worker but deliberately discard raw
+        # text/transcript/payload before the model boundary.
+        receipts = conn.execute(
+            "SELECT ciphertext, status FROM communication_receipts WHERE event_id = ?", (job["event_id"],),
+        ).fetchall()
+        if len(receipts) != 1 or receipts[0]["status"] != "processed" or not receipt_key:
+            return _finish_review(conn, job, token, refs)
+        if type(private.open_receipt(receipt_key, receipts[0]["ciphertext"])) is not dict:
+            return _finish_review(conn, job, token, refs)
+        attachments = conn.execute(
+            """SELECT attachment.id, attachment.media_type, attachment.status,
+                      artifact.id AS evidence_id, artifact.content_hash, artifact.storage_reference
+               FROM communication_attachments attachment
+               LEFT JOIN communication_evidence_links link ON link.attachment_id = attachment.id
+               LEFT JOIN evidence_artifacts artifact ON artifact.id = link.evidence_artifact_id
+               WHERE attachment.event_id = ? ORDER BY attachment.created_at, attachment.id""",
+            (job["event_id"],),
+        ).fetchall()
+        if not attachments:
+            return _finish_review(conn, job, token, refs)
+        if any(row["status"] == "failed" for row in attachments):
+            return _finish_review(conn, job, token, refs)
+        if any(row["status"] == "unavailable" for row in attachments):
+            completed = persistence.finish_interpretation_job(
+                conn, job["id"], token, status="waiting_for_evidence", evidence_refs=refs,
+            )
+            return "waiting_for_evidence" if completed else None
+        if any(row["status"] != "retained" or not row["evidence_id"] for row in attachments):
+            return _finish_review(conn, job, token, refs)
+        store = evidence_store_from_environment()
+        media: list[InterpretationEvidence] = []
+        for attachment in attachments:
+            # ``InterpretationEvidence`` is the canonical allow-list and
+            # byte-size guard; unsupported retained media remains human-only.
+            content = store.get_content_addressed(
+                attachment["storage_reference"], attachment["content_hash"],
+            )
+            item = InterpretationEvidence(attachment["evidence_id"], attachment["media_type"], content)
+            media.append(item)
+            refs.append({
+                "evidence_id": item.evidence_id, "media_type": item.media_type,
+                "sha256": item.sha256,
+            })
+        request = InterpretationRequest(
+            event_id=job["event_id"], allocation_id=job["allocation_id"],
+            actor_role=_actor_role(conn, job), evidence=tuple(media),
+        )
+        evidence_digest = hashlib.sha256(
+            json.dumps(refs, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        input_digest = hashlib.sha256(
+            json.dumps({"event_id": job["event_id"], "allocation_id": job["allocation_id"],
+                        "actor_role": request.actor_role, "evidence_digest": evidence_digest},
+                       sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        adapter_version, model = _interpreter_metadata(interpreter)
+        # Re-resolve exact profile/endpoint/allocation/reflection bindings and
+        # persist a durable input/version fence immediately before I/O.
+        if not persistence.interpretation_context_is_current(conn, job):
+            return _finish_review(conn, job, token, refs)
+        if not persistence.record_interpretation_attempt(
+            conn, job["id"], token, evidence_refs=refs, evidence_digest=evidence_digest,
+            input_digest=input_digest, interpreter_version=adapter_version, model=model,
+        ):
+            return None
+        if not persistence.interpretation_claim_is_current(conn, job["id"], token):
+            return None
+        result = interpreter.interpret(request)
+        if type(result) is not InterpretationResult:
+            return _finish_review(conn, job, token, refs)
+        if result.model != model or result.adapter_version != adapter_version:
+            return _finish_review(conn, job, token, refs)
+        if not _media_only_citations(result, refs):
+            return _finish_review(conn, job, token, refs)
+        projection = _draft_projection(result)
+        output_digest = hashlib.sha256(
+            json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+        ).hexdigest()
+        completed = persistence.finish_interpretation_job(
+            conn, job["id"], token, status="awaiting_confirmation", evidence_refs=refs,
+            evidence_digest=evidence_digest, input_digest=input_digest, output_digest=output_digest,
+            draft_json=projection, interpreter_version=adapter_version, model=model,
+        )
+        return "drafted" if completed else None
+    except Exception:
+        return _finish_review(conn, job, token, refs)
+
+
+def _finish_review(
+    conn: sqlite3.Connection, job: Dict[str, Any], token: str, refs: list[Dict[str, str]],
+) -> Optional[str]:
+    completed = persistence.finish_interpretation_job(
+        conn, job["id"], token, status="review_required", evidence_refs=refs,
+    )
+    return "review_required" if completed else None
+
+
+_INTERPRETER_METADATA = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+
+
+def _interpreter_metadata(interpreter: Any) -> tuple[str, str]:
+    """Capture distinct finite-safe adapter and model identities before I/O.
+
+    ``version`` remains a compatibility fallback only for older adapters' *own*
+    version.  It is never used as a model identity: model and adapter changes
+    are distinct audit events and must remain independently fenceable.
+    """
+    adapter_version = getattr(interpreter, "adapter_version", getattr(interpreter, "version", None))
+    model = getattr(interpreter, "model", None)
+    if not isinstance(adapter_version, str) or _INTERPRETER_METADATA.fullmatch(adapter_version) is None:
+        raise ValueError("interpreter adapter version is required before model I/O")
+    if not isinstance(model, str) or _INTERPRETER_METADATA.fullmatch(model) is None:
+        raise ValueError("interpreter model is required before model I/O")
+    return adapter_version, model
+
+
+def _media_only_citations(result: InterpretationResult, refs: list[Dict[str, str]]) -> bool:
+    """Require all v1 claim citations to name retained media, never event text."""
+    allowed = {reference["evidence_id"] for reference in refs}
+    citations = result.draft.citations.values()
+    uncertainty_citations = (item.citations for item in result.draft.uncertainties)
+    return all(set(group) <= allowed for group in (*citations, *uncertainty_citations))
+
+
+def _actor_role(conn: sqlite3.Connection, job: Dict[str, Any]) -> str:
+    row = conn.execute(
+        """SELECT membership.portal_role FROM portal_memberships membership
+           JOIN communication_profiles profile ON profile.portal_id = membership.portal_id
+             AND profile.person_id = membership.person_id
+           WHERE profile.id = ? AND membership.person_id = ? AND membership.membership_status = 'active'""",
+        (job["profile_id"], job["actor_person_id"]),
+    ).fetchone()
+    if row is None or row["portal_role"] not in {"farmer", "field_worker"}:
+        raise ValueError("interpretation actor is no longer eligible")
+    return str(row["portal_role"])
+
+
+def _draft_projection(result: InterpretationResult) -> Dict[str, Any]:
+    """Serialize only the already validated, code-rendered typed draft."""
+    draft = result.draft
+    preference = draft.communication_preference
+    return {
+        "summary": draft.summary,
+        "crop_stage": draft.crop_stage,
+        "work_change": draft.work_change,
+        "condition": draft.condition,
+        "problem_type": draft.problem_type,
+        "work_status": draft.work_status,
+        "support_requested": draft.support_requested,
+        "citations": {key: list(value) for key, value in draft.citations.items()},
+        "uncertainties": [{"code": item.code, "citations": list(item.citations)} for item in draft.uncertainties],
+        "confidence": draft.confidence,
+        "communication_preference": None if preference is None else {
+            "kind": preference.kind, "value": preference.value,
+        },
+        "requires_sender_confirmation": draft.requires_sender_confirmation,
+        "requires_admin_publication": draft.requires_admin_publication,
+    }
 
 
 def reconcile_outbound_messages(conn: sqlite3.Connection, provider: CommunicationsProvider) -> int:
@@ -345,6 +688,18 @@ def reconcile_outbound_messages(conn: sqlite3.Connection, provider: Communicatio
             continue
         if status is None:
             persistence.create_reconciliation(conn, prompt["id"], "lookup_unavailable", prompt["provider_message_id"])
+            continue
+        try:
+            returned_message_id = status.provider_message_id
+        except Exception:
+            returned_message_id = None
+        if (
+            not isinstance(returned_message_id, str)
+            or not identifiers_match(returned_message_id, prompt["provider_message_id"])
+        ):
+            persistence.create_reconciliation(
+                conn, prompt["id"], "lookup_unavailable", prompt["provider_message_id"],
+            )
             continue
         persistence.create_reconciliation(
             conn, prompt["id"], "reconciled", status.provider_message_id, status.status, status.error_code,
@@ -417,17 +772,21 @@ def _process_event(
             # Compatibility for messages dispatched before interaction runs
             # existed.  New sends never put a prompt identifier in passthrough.
             prompt = persistence.find_prompt_for_passthrough(conn, event.get("passthrough"), provider.name, event["contact"])
+        if prompt is None and interaction is None:
+            # A lifecycle callback with no exact provider-message or protected
+            # token correlation is observational only.  Never let a contact or
+            # provider status create consent, endpoint, candidate, or work state.
+            persistence.update_event_status(conn, stored["id"], "review_required")
+            return
         if prompt is not None:
             lifecycle = {"message_failed": "failed", "message_delivered": "delivered", "message_scheduled": "scheduled", "unknown": "unknown"}
             try:
                 persistence.update_prompt(conn, prompt["id"], lifecycle[event["event_type"]], event["message_id"] or None)
             except ValueError:
                 pass
-            if event["event_type"] == "message_failed" and event["raw"].get("error_code") == 500:
-                _suppress_opted_out_endpoint(conn, prompt["endpoint_id"], "LoopMessage error_code 500")
         persistence.update_event_status(conn, stored["id"], "processed")
         return
-    if event["event_type"] != "message_inbound":
+    if event["event_type"] not in {"message_inbound", "message_reaction"}:
         persistence.update_event_status(conn, stored["id"], "processed")
         return
 
@@ -508,6 +867,13 @@ def retain_inbound_attachment(
         conn, content, media_type, original_filename=None, source_uri=None,
         created_by_person_id=row["person_id"], directory=directory,
     )
+    # Provider envelopes use coarse labels (for example ``attachments``).
+    # Once bytes are retained, the evidence artifact's validated MIME type is
+    # the only media classification permitted at the interpretation boundary.
+    conn.execute(
+        "UPDATE communication_attachments SET media_type = ? WHERE id = ?",
+        (artifact.media_type, attachment_id),
+    )
     persistence.link_retained_evidence(conn, attachment_id, artifact.id)
     return artifact.id
 
@@ -519,20 +885,21 @@ def accept_candidate(
     signal_values: Optional[Dict[str, Any]] = None, evidence_artifact_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     candidate = persistence.get_candidate(conn, candidate_id)
-    if candidate is None or candidate["status"] != "review":
+    if candidate is None:
         raise ValueError("reviewable communication candidate not found")
-    if not candidate["allocation_id"] or not candidate["endpoint_id"]:
-        raise ValueError("candidate identity or farm context is ambiguous")
-    endpoint = conn.execute("SELECT * FROM communication_endpoints WHERE id = ?", (candidate["endpoint_id"],)).fetchone()
-    event = conn.execute("SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],)).fetchone()
-    if endpoint is None or event is None:
-        raise ValueError("candidate linkage is incomplete")
-    draft = _candidate_draft(candidate)
-    observed_at = draft.get("observed_at") or event["received_at"]
-    if draft.get("attachment_ids"):
-        if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(conn, candidate["event_id"], evidence_artifact_id):
-            raise ValueError("communication attachment requires retained evidence linked to this communication")
     if candidate["kind"] == "exception":
+        if candidate["status"] != "review":
+            raise ValueError("reviewable communication candidate not found")
+        if not candidate["allocation_id"] or not candidate["endpoint_id"]:
+            raise ValueError("candidate identity or farm context is ambiguous")
+        event = conn.execute("SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],)).fetchone()
+        if event is None:
+            raise ValueError("candidate linkage is incomplete")
+        draft = _candidate_draft(candidate)
+        observed_at = draft.get("observed_at") or event["received_at"]
+        if draft.get("attachment_ids"):
+            if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(conn, candidate["event_id"], evidence_artifact_id):
+                raise ValueError("communication attachment requires retained evidence linked to this communication")
         if not exception_owner_id or not exception_fallback_owner_id:
             raise ValueError("exception acceptance requires owner and fallback owner")
         record = operations.report_exception(
@@ -540,15 +907,84 @@ def accept_candidate(
             exception_owner_id, exception_fallback_owner_id, observed_at, "communication-candidate:" + candidate["id"],
         )
         return persistence.review_candidate(conn, candidate_id, "accepted", reviewer_id, "exception_record", record.id)
+    if candidate["status"] == "accepted":
+        if candidate["accepted_record_type"] == "field_signal" and candidate["accepted_record_id"]:
+            linked = conn.execute("SELECT 1 FROM field_signals WHERE id = ?", (candidate["accepted_record_id"],)).fetchone()
+            if linked is not None:
+                return candidate
+        raise ValueError("accepted communication candidate link is unavailable")
+    if candidate["status"] != "review":
+        raise ValueError("reviewable communication candidate not found")
     if not signal_template_id or signal_template_version is None:
         raise ValueError("signal acceptance requires template id and version")
     if signal_values is None:
         raise ValueError("signal acceptance requires reviewed signal values")
-    record = season.record_field_signal(
-        conn, candidate["allocation_id"], signal_template_id, signal_template_version, observed_at,
-        endpoint["person_id"], signal_values, evidence_artifact_id=evidence_artifact_id, status="submitted",
-    )
-    return persistence.review_candidate(conn, candidate_id, "accepted", reviewer_id, "field_signal", record.id)
+
+    # The same conditional no-op update is both a PostgreSQL row claim and,
+    # after BEGIN IMMEDIATE, a SQLite single-writer claim.  No durable field
+    # signal exists until the candidate link and record commit together.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        claimed_row = conn.execute(
+            """UPDATE communication_candidates SET status = 'review'
+               WHERE id = ? AND status = 'review'
+               RETURNING *""",
+            (candidate_id,),
+        ).fetchone()
+        if claimed_row is None:
+            replay = persistence.get_candidate(conn, candidate_id)
+            if (
+                replay is not None
+                and replay["status"] == "accepted"
+                and replay["accepted_record_type"] == "field_signal"
+                and replay["accepted_record_id"]
+                and conn.execute("SELECT 1 FROM field_signals WHERE id = ?", (replay["accepted_record_id"],)).fetchone() is not None
+            ):
+                conn.commit()
+                return replay
+            raise ValueError("reviewable communication candidate not found")
+        candidate = dict(claimed_row)
+        if not candidate["allocation_id"] or not candidate["endpoint_id"]:
+            raise ValueError("candidate identity or farm context is ambiguous")
+        endpoint = conn.execute(
+            "SELECT * FROM communication_endpoints WHERE id = ?", (candidate["endpoint_id"],),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT * FROM communication_events WHERE id = ?", (candidate["event_id"],),
+        ).fetchone()
+        if endpoint is None or event is None:
+            raise ValueError("candidate linkage is incomplete")
+        if conn.execute("SELECT 1 FROM people WHERE id = ?", (reviewer_id,)).fetchone() is None:
+            raise ValueError("invalid communication candidate review")
+        draft = _candidate_draft(candidate)
+        observed_at = draft.get("observed_at") or event["received_at"]
+        if draft.get("attachment_ids"):
+            if evidence_artifact_id is None or not persistence.evidence_is_linked_to_event(
+                conn, candidate["event_id"], evidence_artifact_id,
+            ):
+                raise ValueError("communication attachment requires retained evidence linked to this communication")
+        record = season.record_field_signal(
+            conn, candidate["allocation_id"], signal_template_id, signal_template_version, observed_at,
+            endpoint["person_id"], signal_values, evidence_artifact_id=evidence_artifact_id,
+            status="submitted", commit=False,
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        accepted_row = conn.execute(
+            """UPDATE communication_candidates
+               SET status = 'accepted', accepted_record_type = 'field_signal',
+                   accepted_record_id = ?, reviewed_by_person_id = ?, reviewed_at = ?
+               WHERE id = ? AND status = 'review'
+               RETURNING *""",
+            (record.id, reviewer_id, now, candidate_id),
+        ).fetchone()
+        if accepted_row is None:
+            raise RuntimeError("communication candidate publication claim was lost")
+        accepted = dict(accepted_row)
+        conn.commit()
+        return accepted
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def reject_candidate(conn: sqlite3.Connection, candidate_id: str, reviewer_id: str) -> Dict[str, Any]:

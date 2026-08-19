@@ -136,6 +136,25 @@ def manager_board_for_source(conn, *, source_key: str = SOURCE_KEY) -> dict[str,
         )
         if row["visit_task_id"]
     }
+    # Latest observed crop condition per visit, keyed by task. This is reported
+    # field evidence (a score/stage a worker recorded), never a verified health
+    # verdict — the map renders it as "latest observed condition".
+    visit_health_by_task = {
+        str(row["task_id"]): {
+            "crop_condition_score": float(row["crop_condition_score"]) if row["crop_condition_score"] is not None else None,
+            "crop_stage": row["crop_stage"],
+            "water_condition": row["water_condition"],
+            "kit_status": row["kit_status"],
+        }
+        for row in _rows(
+            conn,
+            """SELECT task_id, crop_stage, water_condition, crop_condition_score, kit_status
+               FROM trackwick_visits
+               WHERE source_id = ? AND data_quality_status = 'valid'""",
+            source.id,
+        )
+        if row["task_id"]
+    }
     input_kinds_by_task = _input_kinds_by_task(conn, source.id)
     inbox_rows = _inbox_rows(tasks, party_by_id)
     operating_snapshots = operating_enrichment.snapshot_index_for_source(conn, source.id)
@@ -152,6 +171,7 @@ def manager_board_for_source(conn, *, source_key: str = SOURCE_KEY) -> dict[str,
         operating_snapshots,
         disease_task_ids,
         input_kinds_by_task,
+        visit_health_by_task,
     )
     counts = {
         "farmers": len(farmers),
@@ -246,7 +266,7 @@ def command_centre_board_for_source(conn, *, source_key: str = SOURCE_KEY) -> di
         "daily_brief": board["daily_brief"],
         "map": {
             "points": [{key: point.get(key) for key in (
-                "id", "latitude", "longitude", "kind", "confidence", "observed_at", "label", "has_disease", "input_kinds", "input_approval", "related_farm", "subject",
+                "id", "latitude", "longitude", "kind", "confidence", "observed_at", "label", "has_disease", "health", "input_kinds", "input_approval", "related_farm", "subject",
             )} for point in board["map"]["points"]],
             "places": board["map"].get("places", []),
             "total_points": board["map"]["total_source_points"],
@@ -963,6 +983,7 @@ def _map_points(
     operating_snapshots: Mapping[tuple[str, str], Mapping[str, Any]],
     disease_task_ids: set[str],
     input_kinds_by_task: Mapping[str, list[str]],
+    visit_health_by_task: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], bool]:
     registration_by_id = {str(row["id"]): row for row in registrations}
     registrations_by_task = {
@@ -1015,6 +1036,9 @@ def _map_points(
             # use is never presented as a compliance conclusion.
             "input_kinds": input_kinds_by_task.get(str(task["id"]), []) if task is not None else [],
             "input_approval": None,
+            # Latest observed crop condition (score/stage/water/kit), or None.
+            # Evidence a worker recorded, not a verified field verdict.
+            "health": visit_health_by_task.get(str(task["id"])) if task is not None else None,
             "related_farm": _related_farm(related_registration, farmer),
             "subject": subject,
             "record_kind": "source_point",

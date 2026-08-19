@@ -1,6 +1,6 @@
 # Current product surface
 
-**Reviewed:** 09 August 2026  
+**Reviewed:** 11 August 2026
 **Purpose:** the short, current contract for the shipped AGRO CEO manager
 experience. It supplements the durable architecture and PRDs; it does not
 rewrite dated source inventories, plans, or discovery notes.
@@ -13,7 +13,7 @@ rewrite dated source inventories, plans, or discovery notes.
 | **Field** | See where field evidence is concentrated. | Switch one lens, filter to a cohort, inspect a location. | A claimed farm boundary or a diagnosis. |
 | **Farmers** | Find a reviewed or reported farmer relationship. | Open the right profile or filtered list. | A merged Farms/Farmers object or a copied CRM. |
 | **Insights** | Decide what changed and what evidence is still missing. | Follow a linked decision surface. | A generic analytics dashboard. |
-| **Campaigns** | Prepare a bounded, source-defined farmer audience. | Choose one reviewed communication cohort. | A marketing blast or an unreviewed contact list. |
+| **Campaigns** | Govern WhatsApp operations and prepare a bounded, source-defined farmer audience. | Review one farm reflection, resolve one escalation, or choose one reviewed cohort. | A marketing blast, conversation archive, or unreviewed contact list. |
 
 `/actions` is a supporting owner queue, reached from a decision link or the
 command bar. It is not a sixth primary navigation item. `/settings` governs
@@ -92,10 +92,32 @@ the 14-day coverage window; unmatched source codes remain aggregate-only.
 ## Command bar
 
 `⌘K` / `Ctrl+K` is the fastest way to find a farm, farmer, field worker, or
-reported place, or to jump to a useful filtered operating view. It is routing
-and search, not an autonomous agent: it does not create work, alter source
-facts, or answer with made-up analysis. Recent openings are local to the
+reported place, jump to a useful filtered operating view, or ask one common
+operating question. Ask maps ordinary language into the same finite,
+read-only projections used by the manager WhatsApp command boundary: operating
+summary, reported disease, visit coverage, or one exactly named reviewed farm.
+Every answer names its source, as-of time when available, limitations, and
+decision links. It cannot execute SQL, call arbitrary tools, create work, or
+alter a source fact. The server audits the selected intent and result without
+retaining raw question prose. Recent record openings remain local to the
 browser session and clear on logout.
+
+## Campaigns: the manager communication control plane
+
+Campaigns begins with one contact-free operations view: transport readiness,
+delivery attention, daily reflections awaiting human review, published/paused
+workflow versions, and open escalation resolution. A manager can view retained
+crop photos, play a private voice memo, record the three reviewed answers, and
+publish the reflection into the Farm timeline without re-keying evidence.
+Publishing atomically closes the reflection's underlying communication
+candidates so completed work does not remain as false inbox noise.
+
+The screen can pause a published workflow and resolve an escalation with a
+named note. It cannot activate an unproven transport, expose phone numbers, or
+search raw conversations. Readiness distinguishes safe inbound processing from
+proactive outbound eligibility: the current LoopMessage adapter keeps outbound
+locked until its exact proactive-template request contract is implemented from
+sandbox evidence.
 
 ## Browser and source safety
 

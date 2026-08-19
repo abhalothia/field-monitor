@@ -122,6 +122,69 @@ class _OutboxRawConnection:
         pass
 
 
+class _WebhookRawConnection:
+    """Stateful PostgreSQL stand-in for conflict-safe webhook replay."""
+
+    def __init__(self):
+        self.calls = []
+        self.event = None
+        self.receipt_event_ids = set()
+        self.commits = 0
+        self.rollbacks = 0
+
+    def execute(self, sql, params):
+        self.calls.append((sql, params))
+        if sql == "SELECT 1":
+            return _OutboxCursor(1, {"?column?": 1})
+        if sql.startswith("INSERT INTO agro_communication_events"):
+            assert "ON CONFLICT(provider, provider_event_id) DO NOTHING" in sql
+            assert sql.rstrip().endswith("RETURNING *")
+            if self.event is not None:
+                return _OutboxCursor(0)
+            (
+                identifier,
+                provider,
+                provider_event_id,
+                provider_message_id,
+                event_type,
+                contact_fingerprint,
+                endpoint_id,
+                envelope_json,
+                received_at,
+            ) = params
+            self.event = {
+                "id": identifier,
+                "provider": provider,
+                "provider_event_id": provider_event_id,
+                "provider_message_id": provider_message_id,
+                "event_type": event_type,
+                "contact_fingerprint": contact_fingerprint,
+                "endpoint_id": endpoint_id,
+                "envelope_json": envelope_json,
+                "status": "received",
+                "received_at": received_at,
+            }
+            return _OutboxCursor(1, self.event)
+        if sql.startswith("SELECT * FROM agro_communication_events"):
+            assert self.event is not None
+            return _OutboxCursor(1, self.event)
+        if sql.startswith("INSERT INTO agro_communication_receipts"):
+            self.receipt_event_ids.add(params[0])
+            return _OutboxCursor(1)
+        if sql.startswith("UPDATE agro_communication_receipts"):
+            return _OutboxCursor(0)
+        raise AssertionError("unexpected SQL: " + sql)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+    def close(self):
+        pass
+
+
 def test_legacy_sqlite_paths_remain_the_default_target(monkeypatch):
     monkeypatch.delenv("FFL_DATABASE_URL", raising=False)
     monkeypatch.delenv("FFL_POSTGRES_DATABASE_URL", raising=False)
@@ -276,6 +339,41 @@ def test_create_outbox_entry_uses_postgres_adapter_for_first_and_duplicate_reser
     inserts = [statement for statement, _params in raw.calls if statement.startswith("INSERT")]
     assert all(statement.startswith("INSERT INTO agro_communication_outbox") for statement in inserts)
     assert all("ON CONFLICT DO NOTHING" in statement for statement in inserts)
+
+
+def test_postgres_duplicate_webhook_replay_uses_conflict_returning_without_aborted_transaction():
+    from ffl.communications.persistence import record_event_with_receipt
+    from ffl.persistence.database import PostgresConnection
+
+    raw = _WebhookRawConnection()
+    conn = PostgresConnection(raw)
+    arguments = (
+        "loopmessage",
+        "official-webhook-id",
+        "official-message-id",
+        "message_inbound",
+        "+15550000001",
+        None,
+        {"message_type": "text"},
+        "protected-receipt",
+    )
+
+    first, first_created = record_event_with_receipt(conn, *arguments)
+    duplicate, duplicate_created = record_event_with_receipt(conn, *arguments)
+
+    assert first_created is True
+    assert duplicate_created is False
+    assert duplicate["id"] == first["id"]
+    assert raw.receipt_event_ids == {first["id"]}
+    assert raw.commits == 2
+    assert raw.rollbacks == 0
+    event_inserts = [sql for sql, _params in raw.calls if sql.startswith("INSERT INTO agro_communication_events")]
+    assert len(event_inserts) == 2
+    assert all(
+        "ON CONFLICT(provider, provider_event_id) DO NOTHING RETURNING *"
+        in " ".join(sql.split())
+        for sql in event_inserts
+    )
 
 
 def test_postgres_batch_writes_translate_conflict_safe_repository_sql_without_a_network_call():

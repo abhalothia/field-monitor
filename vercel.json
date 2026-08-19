@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "index.py": {
-      "maxDuration": 60,
+      "maxDuration": 300,
       "includeFiles": "{ffl/static/**,db/postgres/*.sql}"
     }
   },
@@ -10,6 +10,10 @@
     {
       "path": "/api/v1/trackwick/cron-refresh",
       "schedule": "15 2 * * *"
+    },
+    {
+      "path": "/api/v1/communications/cron",
+      "schedule": "* * * * *"
     }
   ]
 }

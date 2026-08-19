@@ -96,6 +96,11 @@ def test_resolution_requires_verified_endpoint_active_membership_and_scope(ffl_d
     assert resolution.endpoint_id == endpoint["id"]
     assert resolution.allocation_ids == (portal_context.allocation_id,)
     assert resolution.locale == "hi-IN"
+    formatted = resolve_communication_endpoint(
+        ffl_db, "loopmessage", "+91 98765-43210", portal_context.id,
+        received_at="2026-08-07T08:00:00Z",
+    )
+    assert formatted == resolution
 
     ffl_db.execute(
         "UPDATE portal_memberships SET membership_status = 'suspended' WHERE portal_id = ? AND person_id = ?",
@@ -105,6 +110,22 @@ def test_resolution_requires_verified_endpoint_active_membership_and_scope(ffl_d
         ffl_db, "loopmessage", address, portal_context.id,
     ).state == "known_ineligible"
     assert profile["portal_id"] == portal_context.id
+
+
+def test_phone_endpoint_cannot_be_remapped_to_another_person(ffl_db, portal_context):
+    address = "+919876543219"
+    farmer_endpoint = create_endpoint(
+        ffl_db, portal_context.people["farmer"].id,
+        "loopmessage", address, "hi-IN",
+    )
+
+    with pytest.raises(ValueError, match="already mapped to another person"):
+        create_endpoint(
+            ffl_db, portal_context.people["admin"].id,
+            "loopmessage", "+91 98765 43219", "hi-IN",
+        )
+
+    assert farmer_endpoint["person_id"] == portal_context.people["farmer"].id
 
 
 @pytest.mark.parametrize("role", ["owner", "admin", "farmer", "field_worker"])

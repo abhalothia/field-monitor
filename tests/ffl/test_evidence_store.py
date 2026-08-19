@@ -4,6 +4,8 @@ import pytest
 
 from ffl.services import evidence
 from ffl.services.evidence_store import (
+    EvidenceStoreError,
+    LocalEvidenceStore,
     EvidenceStoreUnavailable,
     SupabasePrivateEvidenceStore,
     evidence_store_from_environment,
@@ -58,6 +60,46 @@ def test_supabase_store_refuses_overwrite_and_verifies_a_concurrent_object():
     assert "/storage/v1/object/agro-evidence/sha256/" in calls[0][1]
     assert calls[1][0] == "GET"
     assert "/storage/v1/object/authenticated/agro-evidence/sha256/" in calls[1][1]
+
+
+def test_private_stores_read_only_the_exact_content_address(tmp_path):
+    content = b"private crop voice memo"
+    digest = hashlib.sha256(content).hexdigest()
+    local = LocalEvidenceStore(tmp_path / "evidence")
+    reference = local.put_content_addressed(digest, content, "audio/wav")
+
+    assert local.get_content_addressed(reference, digest) == content
+    with pytest.raises(EvidenceStoreError, match="reference is invalid"):
+        local.get_content_addressed(str(tmp_path / "different"), digest)
+
+
+def test_supabase_private_read_checks_reference_and_digest():
+    content = b"private crop photo"
+    digest = hashlib.sha256(content).hexdigest()
+
+    def requester(method, url, body, headers):
+        assert method == "GET"
+        assert body is None
+        assert "/storage/v1/object/authenticated/agro-evidence/" in url
+        return 200, content
+
+    store = SupabasePrivateEvidenceStore(
+        "https://example.supabase.co", "server-only-key", "agro-evidence", requester=requester,
+    )
+    reference = "supabase://agro-evidence/sha256/{0}/{1}".format(digest[:2], digest)
+
+    assert store.get_content_addressed(reference, digest) == content
+    with pytest.raises(EvidenceStoreError, match="reference is invalid"):
+        store.get_content_addressed("supabase://wrong/" + digest, digest)
+
+
+def test_voice_note_media_types_are_allowed(ffl_db, owner, tmp_path):
+    artifact = evidence.retain_evidence(
+        ffl_db, b"RIFF-test-voice", "audio/wav", created_by_person_id=owner.id,
+        store=LocalEvidenceStore(tmp_path / "evidence"),
+    )
+
+    assert artifact.media_type == "audio/wav"
 
 
 def test_vercel_evidence_configuration_fails_closed(monkeypatch):

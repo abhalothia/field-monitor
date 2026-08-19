@@ -11,6 +11,27 @@ const formStatus = document.querySelector("#form-status");
 let accessToken = null;
 let assignment = null;
 
+// Hindi-first display. English subtitles are opt-in via the EN toggle so a
+// field worker sees one clean language, not two lines of text per label.
+// Kept in-memory only: the field surface deliberately persists nothing on the
+// device (shared field phones). Each open starts Hindi-first; EN is per-session.
+const langToggle = document.querySelector("#lang-toggle");
+function applyLanguage(showEnglish) {
+  document.body.classList.toggle("show-en", showEnglish);
+  if (langToggle) {
+    langToggle.textContent = showEnglish ? "हिं" : "EN";
+    langToggle.setAttribute("aria-pressed", String(showEnglish));
+  }
+}
+let showEnglish = false;
+applyLanguage(showEnglish);
+if (langToggle) {
+  langToggle.addEventListener("click", () => {
+    showEnglish = !showEnglish;
+    applyLanguage(showEnglish);
+  });
+}
+
 function tokenFromFragment() {
   const parameters = new URLSearchParams(window.location.hash.slice(1));
   const token = parameters.get("capture");

@@ -59,6 +59,93 @@ class DisabledPortalOtpProvider:
         raise PortalOtpError("phone sign-in is not configured")
 
 
+class LoopMessagePhoneOtpProvider:
+    """Deliver the sign-in code over the same LoopMessage WhatsApp sender as the
+    assistant, so login is cohesive with the Fortune conversation.
+
+    The 6-digit code is stored only as an HMAC hash with a short epoch expiry and
+    a bounded attempt count. Delivery still runs behind the caller's private
+    eligibility check, so codes are only ever sent to explicitly invited phones.
+    """
+
+    delivery_channel = "whatsapp"
+
+    def __init__(self, *, loop_provider, database_target, pepper: str, ttl_seconds: int = 300, max_attempts: int = 5) -> None:
+        self._loop = loop_provider
+        self._target = database_target
+        self._pepper = pepper
+        self._ttl = ttl_seconds
+        self._max_attempts = max_attempts
+        self.configured = True
+
+    @classmethod
+    def from_environment(cls, *, loop_provider, database_target):
+        if os.environ.get("FFL_PORTAL_OTP_CHANNEL", "").strip().lower() != "loopmessage":
+            return None
+        pepper = (os.environ.get("FFL_PORTAL_OTP_PEPPER") or os.environ.get("FFL_MANAGER_SESSION_SECRET") or "").strip()
+        if loop_provider is None or not getattr(loop_provider, "whatsapp_transport_enabled", False) or len(pepper) < 16:
+            return None
+        return cls(loop_provider=loop_provider, database_target=database_target, pepper=pepper)
+
+    def _hash(self, phone_e164: str, code: str) -> str:
+        return hmac.new(self._pepper.encode("utf-8"), (phone_e164 + ":" + code).encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _open(self):
+        from ffl.persistence.database import open_connection
+
+        return open_connection(self._target, check_same_thread=False)
+
+    def request_code(self, phone_e164: str) -> None:
+        import secrets
+
+        code = "{:06d}".format(secrets.randbelow(1_000_000))
+        now = int(time.time())
+        conn = self._open()
+        try:
+            conn.execute("DELETE FROM communication_login_codes WHERE phone = ?", (phone_e164,))
+            conn.execute(
+                "INSERT INTO communication_login_codes (phone, code_hash, expires_epoch, attempts, created_epoch) "
+                "VALUES (?, ?, ?, 0, ?)",
+                (phone_e164, self._hash(phone_e164, code), now + self._ttl, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        try:
+            self._loop.send_message(
+                phone_e164,
+                "Your Fortune sign-in code is {}. It expires in 5 minutes. If you didn't request it, ignore this message.".format(code),
+                None, "login-otp",
+            )
+        except Exception as error:  # provider/transport failure stays generic
+            raise PortalOtpError("phone sign-in is temporarily unavailable") from error
+
+    def verify_code(self, phone_e164: str, code: str) -> VerifiedPhone:
+        conn = self._open()
+        try:
+            row = conn.execute(
+                "SELECT code_hash, expires_epoch, attempts FROM communication_login_codes WHERE phone = ?",
+                (phone_e164,),
+            ).fetchone()
+            if row is None:
+                raise PortalOtpError("phone code could not be verified")
+            now = int(time.time())
+            if int(row["attempts"]) >= self._max_attempts or int(row["expires_epoch"]) < now:
+                conn.execute("DELETE FROM communication_login_codes WHERE phone = ?", (phone_e164,))
+                conn.commit()
+                raise PortalOtpError("phone code could not be verified")
+            if not hmac.compare_digest(str(row["code_hash"]), self._hash(phone_e164, code or "")):
+                conn.execute("UPDATE communication_login_codes SET attempts = attempts + 1 WHERE phone = ?", (phone_e164,))
+                conn.commit()
+                raise PortalOtpError("phone code could not be verified")
+            conn.execute("DELETE FROM communication_login_codes WHERE phone = ?", (phone_e164,))
+            conn.commit()
+        finally:
+            conn.close()
+        subject = "loopmessage-phone:" + hashlib.sha256((self._pepper + ":" + phone_e164).encode("utf-8")).hexdigest()
+        return VerifiedPhone(auth_subject=subject, phone_e164=phone_e164)
+
+
 class SupabasePhoneOtpProvider:
     """Server-side proxy to Supabase Auth's phone OTP endpoints.
 

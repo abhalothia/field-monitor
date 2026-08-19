@@ -10,12 +10,12 @@ from ffl.manager_session_auth import active_manager_session
 from ffl.password_identity import active_password_principal
 from ffl.launch_auth import SESSION_FLAG
 from ffl.portal import (
-    customer_portal_for_hostname,
     hostname_from_host_header,
     portal_host_is_under_base,
     portal_principal_for_membership,
+    resolve_portal,
 )
-from ffl.portal_auth import active_portal_session
+from ffl.portal_auth import active_portal_session, end_portal_session
 
 
 MANAGER_ROLES = {"farm_manager", "operations_lead", "agronomist"}
@@ -31,6 +31,15 @@ def require_operating_read(request: Request) -> str:
     try:
         return require_manager(request)
     except HTTPException:
+        # A phone (portal) session that no longer resolves to a live principal
+        # — its membership was suspended or removed — must lose the shell read
+        # immediately.  Clear the stale flag instead of falling through to the
+        # launch-password fallback, which would otherwise keep granting reads
+        # until the 12h session expiry.
+        if active_portal_session(request.app, request.session) is not None and active_portal_principal(request) is None:
+            request.session.pop(SESSION_FLAG, None)
+            end_portal_session(request.session)
+            raise
         portal_host = portal_host_is_under_base(
             hostname_from_host_header(request.headers.get("host")),
             getattr(request.app.state, "portal_base_domain", "agroceo.com"),
@@ -53,11 +62,14 @@ def active_portal_principal(request: Request):
     """
 
     hostname = hostname_from_host_header(request.headers.get("host"))
-    base_domain = getattr(request.app.state, "portal_base_domain", "agroceo.com")
-    if not portal_host_is_under_base(hostname, base_domain):
-        return None
-    connection = getattr(request.state, "conn", request.app.state.conn)
-    portal = customer_portal_for_hostname(connection, hostname)
+    state = request.app.state
+    connection = getattr(request.state, "conn", state.conn)
+    portal = resolve_portal(
+        connection, hostname,
+        base_domain=getattr(state, "portal_base_domain", "agroceo.com"),
+        primary_hosts=getattr(state, "portal_primary_hosts", frozenset()),
+        default_slug=getattr(state, "portal_default_slug", "fortune"),
+    )
     session = active_portal_session(request.app, request.session)
     if portal is None or session is None or session["portal_id"] != portal.id:
         return None
@@ -67,15 +79,21 @@ def active_portal_principal(request: Request):
 
 
 def require_manager(request: Request) -> str:
+    # A verified phone owner/admin is a manager on any host that resolves a
+    # portal (a customer subdomain, or a primary manager host such as the app's
+    # own domain).  This is the primary sign-in path for everyone.
     portal_principal = active_portal_principal(request)
-    portal_hostname = hostname_from_host_header(request.headers.get("host"))
-    portal_host = portal_host_is_under_base(
-        portal_hostname, getattr(request.app.state, "portal_base_domain", "agroceo.com"),
-    )
-    if portal_host:
-        if portal_principal is None or not portal_principal.is_manager:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="manager authorization is required")
+    if portal_principal is not None and portal_principal.is_manager:
         return portal_principal.person_id
+    portal_hostname = hostname_from_host_header(request.headers.get("host"))
+    if portal_host_is_under_base(
+        portal_hostname, getattr(request.app.state, "portal_base_domain", "agroceo.com"),
+    ):
+        # A customer subdomain has exactly one manager path: a verified phone
+        # session for an owner/admin of that tenant.  No password fallback here.
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="manager authorization is required")
+    # Primary manager hosts and internal hosts keep password identity and the
+    # short-lived manager session as the backup path behind phone sign-in.
     expected = request.app.state.manager_api_token
     manager_id = request.app.state.manager_person_id
     presented = request.headers.get("x-ffl-manager-token")

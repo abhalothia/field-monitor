@@ -4,7 +4,7 @@ from ffl.app import create_app
 
 
 def test_health_endpoint_reports_ffl_service():
-    client = TestClient(create_app())
+    client = TestClient(create_app(":memory:"))
 
     response = client.get("/health")
 
@@ -13,7 +13,7 @@ def test_health_endpoint_reports_ffl_service():
 
 
 def test_blank_field_manifest_template_is_an_explicitly_allowed_csv_asset():
-    client = TestClient(create_app())
+    client = TestClient(create_app(":memory:"))
 
     response = client.get("/assets/first-field-manifest.csv")
 
@@ -28,7 +28,7 @@ def test_blank_field_manifest_template_is_an_explicitly_allowed_csv_asset():
 
 
 def test_v1_operating_routes_are_mounted_on_the_app():
-    client = TestClient(create_app())
+    client = TestClient(create_app(":memory:"))
 
     evidence = client.post(
         "/api/v1/evidence", json={"content_base64": "not base64", "media_type": "text/plain"}

@@ -10,10 +10,16 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ffl.communications.ports import (
-    AttachmentContent, MessageStatus, NormalizedInboundEvent, ProviderAmbiguousError,
-    ProviderRejectedError, SendResult,
+from ffl.communications.loopmessage_client import LoopMessageApiClient
+from ffl.communications.loopmessage_contract import (
+    AudienceStatus, PresenceRequest, ReactionRequest, SendMessageRequest,
+    SenderDetails, VoiceMessageRequest, WebhookEnvelope, require_e164,
+    identifiers_match, require_public_https_url,
 )
+from ffl.communications.ports import (
+    AttachmentContent, MessageStatus, NormalizedInboundEvent, SendResult,
+)
+from ffl.communications.proof_references import is_bounded_proof_reference
 
 
 MAX_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -26,6 +32,8 @@ class LoopMessageProvider:
         self, organization_api_key: Optional[str] = None, webhook_authorization: Optional[str] = None,
         sender_id: Optional[str] = None, api_base_url: Optional[str] = None, whatsapp_channel_enabled: bool = False,
         whatsapp_capability_proof: Optional[str] = None, whatsapp_capability_proof_ref: Optional[str] = None,
+        ordinary_proactive_proof: Optional[str] = None, ordinary_proactive_proof_ref: Optional[str] = None,
+        api_client: Optional[LoopMessageApiClient] = None,
     ) -> None:
         self.organization_api_key = organization_api_key
         self.webhook_authorization = webhook_authorization
@@ -34,6 +42,9 @@ class LoopMessageProvider:
         self.whatsapp_channel_enabled = whatsapp_channel_enabled
         self.whatsapp_capability_proof = whatsapp_capability_proof
         self.whatsapp_capability_proof_ref = whatsapp_capability_proof_ref
+        self.ordinary_proactive_proof = ordinary_proactive_proof
+        self.ordinary_proactive_proof_ref = ordinary_proactive_proof_ref
+        self._configured_api_client = api_client
 
     @classmethod
     def from_environment(cls) -> "LoopMessageProvider":
@@ -45,51 +56,119 @@ class LoopMessageProvider:
             whatsapp_channel_enabled=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CHANNEL_ENABLED") == "true",
             whatsapp_capability_proof=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF"),
             whatsapp_capability_proof_ref=os.environ.get("FFL_LOOPMESSAGE_WHATSAPP_CAPABILITY_PROOF_REF"),
+            ordinary_proactive_proof=os.environ.get("FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF"),
+            ordinary_proactive_proof_ref=os.environ.get("FFL_LOOPMESSAGE_ORDINARY_PROACTIVE_PROOF_REF"),
+        )
+
+    @property
+    def whatsapp_transport_enabled(self) -> bool:
+        return bool(
+            self.organization_api_key
+            and self.whatsapp_channel_enabled
+            and self.sender_id
+            and self.whatsapp_capability_proof == "sandbox-verified"
+            and is_bounded_proof_reference(self.whatsapp_capability_proof_ref)
         )
 
     @property
     def whatsapp_capability_enabled(self) -> bool:
+        """Complete direct-provider lane, retained for backwards compatibility."""
+        return bool(self.webhook_authorization and self.whatsapp_transport_enabled)
+
+    @property
+    def whatsapp_template_transport_enabled(self) -> bool:
+        """Stay false until the exact provider template wire contract exists.
+
+        A capability-proof environment flag cannot make an unimplemented
+        request shape safe.  The manager readiness surface consumes this fact
+        so it cannot claim that proactive outbound traffic is executable while
+        ``send_template`` still refuses every call.
+        """
+        return False
+
+    @property
+    def ordinary_workflow_transport_enabled(self) -> bool:
+        """Whether reviewed ordinary WhatsApp workflow sends are permitted."""
         return bool(
-            self.organization_api_key
-            and self.webhook_authorization
-            and self.whatsapp_channel_enabled
-            and self.sender_id
-            and self.whatsapp_capability_proof == "sandbox-verified"
-            and self.whatsapp_capability_proof_ref
+            self.whatsapp_transport_enabled
+            and self.ordinary_proactive_proof == "conversation-window-proven"
+            and is_bounded_proof_reference(self.ordinary_proactive_proof_ref)
         )
+
+    @property
+    def ordinary_workflow_health_required(self) -> bool:
+        """Production ordinary sends need a fresh private sender-health read."""
+        return True
 
     def verify_webhook(self, authorization: Optional[str]) -> bool:
         if not self.webhook_authorization or authorization is None:
             return False
         return hmac.compare_digest(self.webhook_authorization, authorization)
 
-    def send_message(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> SendResult:
+    def _require_transport(self) -> None:
         if not self.organization_api_key:
             raise RuntimeError("LoopMessage credentials are not configured")
-        if not self.whatsapp_capability_enabled:
+        if not self.whatsapp_transport_enabled:
             raise RuntimeError("validated WhatsApp capability is not configured")
-        payload = self.build_send_payload(contact, text, sender, passthrough)
-        response = httpx.post(
-            self.api_base_url + "/api/v1/message/send/",
-            headers={"Authorization": self.organization_api_key, "Content-Type": "application/json"},
-            json=payload, timeout=15.0,
+        if not self.sender_id:
+            raise RuntimeError("configured WhatsApp sender is required")
+
+    def send_message(
+        self, contact: str, text: str, sender: Optional[str], passthrough: str,
+        *, attachments: tuple[str, ...] = (), reply_to_id: Optional[str] = None,
+    ) -> SendResult:
+        self._require_transport()
+        request = SendMessageRequest(
+            contact=contact, sender=self.sender_id, text=text,
+            attachments=attachments, reply_to_id=reply_to_id,
+            passthrough=_outbound_passthrough(passthrough),
         )
-        body = _json_body(response)
-        # A 5xx can occur after the provider accepted the request.  It must be
-        # reconciled, not converted into a decisive rejection and re-sent.
-        if 500 <= response.status_code <= 599:
-            raise ProviderAmbiguousError("LoopMessage send response was ambiguous")
-        # Only a client-side HTTP rejection, or a structured rejection in an
-        # otherwise successful response, is decisive.  Redirects and other
-        # unusual non-2xx outcomes do not prove that LoopMessage did not
-        # accept the send, so they enter the no-resend reconciliation path.
-        if 400 <= response.status_code <= 499 or body.get("success") is False:
-            raise ProviderRejectedError(_error_code(body))
-        if not response.is_success:
-            raise ProviderAmbiguousError("LoopMessage send response was ambiguous")
-        if not body.get("message_id"):
-            raise RuntimeError("LoopMessage did not accept the send request")
-        return SendResult(provider_message_id=str(body["message_id"]), status="accepted")
+        request.to_payload()
+        return self._api_client().send_message(request)
+
+    def send_voice_message(self, request: VoiceMessageRequest) -> SendResult:
+        self._require_transport()
+        if not isinstance(request, VoiceMessageRequest):
+            raise TypeError("send_voice_message requires VoiceMessageRequest")
+        request = VoiceMessageRequest(
+            contact=request.contact, sender=self.sender_id, audio_url=request.audio_url,
+            reply_to_id=request.reply_to_id, passthrough=request.passthrough,
+        )
+        request.to_payload()
+        return self._api_client().send_voice_message(request)
+
+    def send_reaction(self, request: ReactionRequest) -> SendResult:
+        self._require_transport()
+        if not isinstance(request, ReactionRequest):
+            raise TypeError("send_reaction requires ReactionRequest")
+        request = ReactionRequest(
+            contact=request.contact, sender=self.sender_id, message_id=request.message_id,
+            reaction=request.reaction, passthrough=request.passthrough,
+        )
+        request.to_payload()
+        return self._api_client().send_reaction(request)
+
+    def send_presence(self, request: PresenceRequest) -> bool:
+        self._require_transport()
+        if not isinstance(request, PresenceRequest):
+            return False
+        request = PresenceRequest(
+            message_id=request.message_id, contact=request.contact,
+            sender=self.sender_id, typing_seconds=request.typing_seconds, read=request.read,
+        )
+        request.to_payload()
+        return self._api_client().send_presence(request)
+
+    def get_audience_status(self, contact: str) -> AudienceStatus:
+        self._require_transport()
+        require_e164(contact)
+        return self._api_client().get_audience_status(contact)
+
+    def get_sender_details(self, sender_id: str) -> SenderDetails:
+        self._require_transport()
+        if sender_id != self.sender_id:
+            raise ValueError("sender does not match configured sender")
+        return self._api_client().get_sender_details(self.sender_id)
 
     def send_template(
         self, contact: str, sender: str, template_id: str, locale: str,
@@ -100,21 +179,8 @@ class LoopMessageProvider:
 
     def get_message_status(self, provider_message_id: str) -> Optional[MessageStatus]:
         """Use LoopMessage's documented status endpoint for an accepted message."""
-        if not self.organization_api_key:
-            raise RuntimeError("LoopMessage credentials are not configured")
-        response = httpx.get(
-            self.api_base_url + "/v1/message/status/{0}/".format(provider_message_id),
-            headers={"Authorization": self.organization_api_key, "Content-Type": "application/json"}, timeout=15.0,
-        )
-        body = _json_body(response)
-        if response.status_code == 404:
-            return None
-        if not response.is_success or body.get("success") is False:
-            raise ProviderRejectedError(_error_code(body))
-        value = body.get("status")
-        if not isinstance(value, str) or value.lower() not in {"processing", "failed", "delivered", "unknown"}:
-            raise RuntimeError("LoopMessage returned an invalid message status")
-        return MessageStatus(str(body.get("message_id") or provider_message_id), value.lower(), _error_code(body))
+        self._require_transport()
+        return self._api_client().get_message_status(provider_message_id)
 
     def download_inbound_attachment(self, url: str) -> AttachmentContent:
         """Retrieve a documented inbound attachment URL without retaining the URL.
@@ -123,6 +189,7 @@ class LoopMessageProvider:
         as untrusted input: HTTPS only, no credentials/redirects, no private IP
         targets, and a bounded response body.
         """
+        self._require_transport()
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("inbound attachment URL is not an allowed HTTPS URL")
@@ -142,83 +209,89 @@ class LoopMessageProvider:
         return AttachmentContent(bytes(content), media_type)
 
     def build_send_payload(self, contact: str, text: str, sender: Optional[str], passthrough: str) -> Dict[str, Any]:
-        if not self.whatsapp_capability_enabled:
-            raise RuntimeError("validated WhatsApp capability is not configured")
-        payload: Dict[str, Any] = {
-            "contact": contact,
-            "text": text,
-            "passthrough": passthrough,
-            "channel": "whatsapp",
-        }
-        selected_sender = sender or self.sender_id
-        if selected_sender:
-            payload["sender"] = selected_sender
-        return payload
+        self._require_transport()
+        return SendMessageRequest(
+            contact=contact, sender=self.sender_id, text=text,
+            passthrough=_outbound_passthrough(passthrough),
+        ).to_payload()
 
     def normalize_webhook(self, payload: Dict[str, Any]) -> NormalizedInboundEvent:
-        webhook_id = payload.get("webhook_id")
-        event = payload.get("event")
-        contact = payload.get("contact")
-        if not isinstance(webhook_id, str) or not isinstance(event, str) or not isinstance(contact, str):
-            raise ValueError("LoopMessage webhook requires webhook_id, event, and contact")
-        attachments = payload.get("attachments") or []
-        if not isinstance(attachments, list) or not all(isinstance(item, str) for item in attachments):
-            raise ValueError("LoopMessage attachments must be URL strings")
-        channel = payload.get("channel")
-        if channel is not None and channel != "whatsapp":
+        envelope = WebhookEnvelope.from_payload(payload)
+        if envelope.channel is None and not self.whatsapp_transport_enabled:
+            raise ValueError("LoopMessage inbound channel is required outside reviewed sandbox proof")
+        if envelope.channel is not None and envelope.channel != "whatsapp":
             raise ValueError("LoopMessage inbound channel is not WhatsApp")
-        sender = payload.get("sender")
-        if self.whatsapp_capability_enabled:
-            if not isinstance(sender, str) or not sender:
-                raise ValueError("LoopMessage WhatsApp webhook requires sender")
-            if not hmac.compare_digest(sender, self.sender_id):
-                raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
+        # Field Monitor has a direct-message-only authority model.  A group
+        # message cannot prove which approved person supplied an observation
+        # or consented to its disclosure, so never admit it to the receipt
+        # workflow even when a perimeter selector was misconfigured.
+        if envelope.group_present:
+            raise ValueError("LoopMessage group messages are not supported")
+        if not envelope.sender:
+            raise ValueError("LoopMessage WhatsApp webhook requires sender")
+        if not identifiers_match(envelope.sender, self.sender_id):
+            raise ValueError("LoopMessage WhatsApp webhook sender does not match the configured sender")
+        receipt_fields: Dict[str, Any] = {}
+        api_version = payload.get("api_version")
+        if isinstance(api_version, str) and len(api_version) <= 35:
+            receipt_fields["api_version"] = api_version
+        if envelope.error_code is not None:
+            receipt_fields["error_code"] = envelope.error_code
         return {
-            "event_id": webhook_id,
-            "message_id": str(payload.get("message_id", "")),
-            "event_type": event,
-            "contact": contact,
-            "text": str(payload.get("text", "")),
-            "message_type": str(payload.get("message_type", "text")),
-            "attachments": attachments,
-            "attachment_references": [_attachment_reference(webhook_id, item) for item in attachments],
-            "channel": channel,
+            "event_id": envelope.webhook_id,
+            "message_id": envelope.message_id,
+            "event_type": envelope.event,
+            "contact": envelope.contact,
+            "text": envelope.text,
+            "message_type": envelope.message_type,
+            "attachments": list(envelope.attachments),
+            "attachment_references": [_attachment_reference(envelope.webhook_id, item) for item in envelope.attachments],
+            "channel": envelope.channel,
             # The private receipt retains the provider payload for recovery,
             # but ordinary event storage gets only this non-reversible marker.
-            "sender_fingerprint": _sender_fingerprint(sender) if isinstance(sender, str) else None,
-            "passthrough": payload.get("passthrough") if isinstance(payload.get("passthrough"), str) else None,
+            "sender_fingerprint": _sender_fingerprint(envelope.sender) if envelope.sender else None,
+            "passthrough": _inbound_passthrough(envelope.passthrough),
             # The provider correlation field is intentionally unmapped until
             # a non-production sandbox proves its exact wire location.
-            "reply_to_message_id": None,
+            # The documented reaction message_id identifies the message that
+            # received the reaction.  It is safe only as context resolution;
+            # the reaction itself remains review-only and never confirms work.
+            "reply_to_message_id": envelope.message_id if envelope.event == "message_reaction" else None,
             "intent": None,
-            "raw": payload,
+            "raw": receipt_fields,
         }
 
-
-def _json_body(response: httpx.Response) -> Dict[str, Any]:
-    try:
-        body = response.json()
-    except ValueError:
-        return {}
-    return body if isinstance(body, dict) else {}
-
-
-def _error_code(body: Dict[str, Any]) -> Optional[int]:
-    value = body.get("error_code")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
+    def _api_client(self) -> LoopMessageApiClient:
+        if self._configured_api_client is not None:
+            return self._configured_api_client
+        if not self.organization_api_key:
+            raise RuntimeError("LoopMessage credentials are not configured")
+        return LoopMessageApiClient(self.organization_api_key, self.api_base_url)
 
 
 def _sender_fingerprint(sender: str) -> str:
     return hashlib.sha256(("loopmessage:sender:" + sender).encode("utf-8")).hexdigest()
 
 
+def _is_e164_phone(value: str) -> bool:
+    return value.startswith("+") and value[1:].isascii() and value[1:].isdigit() and 8 <= len(value[1:]) <= 15 and value[1] != "0"
+
+
 def _attachment_reference(event_id: str, source: str) -> str:
     digest = hashlib.sha256(("loopmessage:attachment:" + event_id + ":" + source).encode("utf-8")).hexdigest()
     return "loopmessage-attachment:" + digest
+
+
+def _outbound_passthrough(value: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 996:
+        raise ValueError("LoopMessage passthrough is invalid")
+    return "ffl:" + value
+
+
+def _inbound_passthrough(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    return value[4:] if value.startswith("ffl:") else value
 
 
 def _require_public_host(hostname: str) -> None:

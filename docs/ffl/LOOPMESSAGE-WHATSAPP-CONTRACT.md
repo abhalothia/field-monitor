@@ -1,50 +1,92 @@
 # LoopMessage WhatsApp contract boundary
 
-Status: **BLOCKED — sandbox proof is unavailable.**
+**State: source-tested; sandbox, deployment, and live-canary proof are all
+pending.** Nothing in this document enables traffic.
 
-This repository does not contain credentials for a named non-production
-LoopMessage sandbox account or an authorized test contact. No message was sent
-while establishing this boundary. Public material did not provide an exact,
-verified WhatsApp template-send and reply wire contract, so the production
-adapter does not construct a template JSON payload and `send_template()` fails
-closed.
+Fortune owns a deliberately narrow direct LoopMessage adapter. The only
+receiving route is the Fortune Vercel ingress:
 
-## Required proof record
+```text
+POST /api/v1/communications/loopmessage/webhook
+```
 
-The table freezes the provider-neutral fields that downstream FFL code may use.
-It does not claim that the similarly named fields are LoopMessage JSON keys.
+The ingress authenticates the dashboard `Authorization` value, admits only the
+exact configured Fortune sender and direct WhatsApp shape, seals a minimal
+receipt, and deduplicates by `webhook_id`. It returns promptly; an authenticated Vercel Cron worker
+performs identity/context resolution, media retention, and all later work.
+Groups, other senders, non-WhatsApp channels, malformed payloads, and oversized
+bodies are quarantined. Unknown direct contacts are retained only for
+`identity_review` and gain no person, membership, endpoint, farm, or send
+authority.
 
-| Capability | Sandbox result | Required adapter field |
-|---|---|---|
-| Template send | BLOCKED — no sandbox account/test contact; provider message ID not observed | template ID, locale, parameter map, passthrough |
-| Inbound reply | BLOCKED — parent message/correlation field not observed | `reply_to_message_id` |
-| Delivery callback | BLOCKED — status and configured sender callback not observed | provider message ID, status, sender |
-| Media | BLOCKED — media retrieval flow not observed | opaque attachment reference |
-| Opt-out | BLOCKED — provider event/text behavior not observed | `opt_out` intent |
+## Evidence state is not activation state
 
-## Frozen internal behavior
+| Capability | Source-tested | Sandbox-proven | Deployed | Live canary |
+|---|---|---|---|---|
+| Authenticated direct receipt and deduplication | Yes | No | No proof recorded | No |
+| Direct text, image/audio receipt, reaction, lifecycle projection | Yes | No | No proof recorded | No |
+| Retained-media interpretation and exact sender confirmation | Yes | Not applicable to provider wire | No proof recorded | No |
+| Admin read command and ordinary direct reply | Yes | No | No proof recorded | No |
+| Ordinary proactive workflow send | Yes, gated | No | No proof recorded | No |
+| Provider campaigns/templates/destructive APIs | Deliberately absent | No | Off | Off |
 
-- `CommunicationsProvider.send_template()` accepts contact, sender, provider
-  template ID, locale, a string parameter map, and passthrough context.
-- `FakeLoopMessageProvider` preserves those values and returns deterministic
-  provider message IDs without network access.
-- A normalized inbound event carries an optional `reply_to_message_id`, one of
-  the constrained FFL intents (or no intent), and opaque attachment references.
-- The deterministic fake recognizes exact `STOP` text as `opt_out` and accepts
-  the fake-only top-level `reply_to_message_id` used by contract tests.
-- The real adapter deliberately returns no reply correlation or inferred intent
-  mapping and refuses template sends because the provider behaviors and
-  production wire locations remain unverified.
-- Raw payloads, contact addresses, and remote media URLs remain available only
-  during sealed-receipt processing; routine event storage receives redacted
-  metadata and opaque references.
+“Source-tested” means deterministic tests exercise the code and fake provider;
+it is not an account, DNS, secret, sender, or production claim. A sandbox proof
+must record a reviewed, non-secret reference before the corresponding live gate
+can be eligible. Deployment means the ingress, worker cron, migrations, and
+secret-store configuration have been independently evidenced. A live canary is
+one separately approved direct message with content-free receipt/worker
+evidence.
 
-## Evidence needed to unblock
+## Frozen direct wire subset
 
-Using a named, non-production LoopMessage sandbox account and authorized test
-contact, capture immutable non-secret evidence for all five rows above. Record
-the sandbox account label, UTC observation time, API/version reference, sanitized
-request/response field paths, configured sender callback behavior, and provider
-message/event IDs in redacted form. Only then may the real adapter map and send
-the verified template payload. Credentials, full phone numbers, message content,
-raw payloads, and remote media URLs must not be committed.
+The typed client follows LoopMessage's published
+[credentials](https://loopmessage.com/apidocs/credentials),
+[send](https://loopmessage.com/apidocs/send-message),
+[webhooks](https://loopmessage.com/apidocs/conversation-api-webhooks), and
+[status](https://loopmessage.com/apidocs/statuses) references. Fortune uses a
+small, fail-closed subset: ordinary `send_message` with the exact configured
+sender and `whatsapp` channel; direct inbound, image/audio attachment
+references, reaction context, and lifecycle/status projections; sender-status
+lookup for worker-owned health; and the dashboard webhook authorization value.
+
+The adapter does not call campaign, template, audience mutation, sender
+mutation, contact-enrollment, or destructive provider APIs. It never infers a
+provider opt-out from ordinary prose. A reaction is context only: it cannot
+confirm a draft, close work, establish consent, or write farm truth.
+
+Raw contacts, message text, provider payloads, attachment URLs, credentials,
+and secret values are sealed/private and do not enter normal event records,
+metrics, readiness, manager routes, or this repository.
+
+The published inbound webhook examples do not establish a direct-reply
+correlation field for WhatsApp. The production adapter deliberately discards
+an inbound `reply_to_message_id`; only reaction `message_id` is projected, and
+that is review-only context. A future sandbox proof must capture the exact
+WhatsApp wire location, sender echo, and one-to-one semantics before Fortune
+maps a direct reply to an outbound interaction. Until then media can be
+retained under verified endpoint/scope or held for human review, but it cannot
+be linked to a daily reflection or treated as a farm-timeline canary.
+
+## Governed interpretation and confirmation
+
+Only retained image/audio evidence may reach the optional Gemini boundary.
+Text and transcripts never cross that boundary; they route to human review.
+The model emits a bounded finite observation draft, not prose, advice, or a
+write. Every observation draft requires an exact sender `yes`/`no` confirmation.
+`yes` creates a normal review candidate only after current endpoint, membership,
+role, relationship, allocation, and linked-context checks. `no`, a reaction,
+free text, a wrong token, or an ambiguous open draft creates no candidate.
+
+Neither interpretation nor confirmation creates a signal, reflection event,
+outbound workflow, or canonical farm fact. On a portal host, an active portal
+`owner`/`admin` uses the existing reviewed, audited publication path. The
+private manager/API boundary instead requires its configured named operational
+manager role; portal membership is not a cross-host credential.
+
+## Proactive boundary
+
+Proactive workflow sends are disabled for this pilot. The weekly group agent,
+transport-edge groups, broad enrollment, campaigns/templates, legacy daily
+scheduling, and automatic farm-truth writes remain off. A later proactive
+activation requires its own reviewed proof and deployment change.

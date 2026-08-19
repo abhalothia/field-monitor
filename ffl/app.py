@@ -15,6 +15,7 @@ from ffl.api.farm_profile_routes import router as farm_profile_router
 from ffl.api.farm_truth_routes import router as farm_truth_router
 from ffl.api.farm_candidate_review_routes import router as farm_candidate_review_router
 from ffl.api.agent_routes import router as agent_router
+from ffl.api.admin_question_routes import router as admin_question_router
 from ffl.api.operating_language_routes import router as operating_language_router
 from ffl.api.field_information_request_routes import router as field_information_request_router
 from ffl.api.field_capture_routes import router as field_capture_router
@@ -34,12 +35,14 @@ from ffl.api.trackolap_routes import router as trackolap_router
 from ffl.api.trackwick_routes import router as trackwick_router
 from ffl.api.portal_routes import router as portal_router
 from ffl.api.password_identity_routes import router as password_identity_router
+from ffl.api.communications_cron_routes import router as communications_cron_router
 from ffl.communications.loopmessage import LoopMessageProvider
 from ffl.communications.persistence import create_communications_schema
 from ffl.communications.auth import configured_manager_person_id, configured_manager_token
 from ffl.manager_session_auth import configured_manager_session_max_age_seconds, configured_manager_session_secret
-from ffl.portal import customer_portal_for_hostname, hostname_from_host_header, normalise_hostname, portal_host_is_under_base
+from ffl.portal import customer_portal_for_hostname, host_allows_portal_auth, hostname_from_host_header, normalise_hostname, normalise_primary_hosts, portal_host_is_under_base
 from ffl.portal_auth import (
+    LoopMessagePhoneOtpProvider,
     SupabasePhoneOtpProvider,
     configured_portal_session_max_age_seconds,
     configured_portal_session_secret,
@@ -173,10 +176,21 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.conn.close()
 
 
-def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None) -> FastAPI:
+def create_app(database_path: Optional[str] = None, communication_provider=None, manager_api_token=None, manager_person_id=None, communication_receipt_key=None, communication_context_token_key=None, launch_password=None, pilot_setup_approval_token=None, evidence_store=None, operating_profile=None, private_communications_worker_attested: Optional[bool] = None, manager_session_secret=None, manager_session_max_age_seconds: Optional[int] = None, field_capture_signing_key: Optional[str] = None, portal_auth_provider=None, portal_session_secret=None, portal_session_max_age_seconds: Optional[int] = None, portal_base_domain: Optional[str] = None, portal_primary_hosts=None, portal_default_slug: Optional[str] = None, communication_database_url: Optional[str] = None) -> FastAPI:
     app = FastAPI(title="FFL Operating Kernel", lifespan=_lifespan)
     app.state.database_path = database_path or FFL_DATABASE_PATH
     app.state.database_target = database_target(sqlite_path=app.state.database_path)
+    configured_communication_database_url = (
+        communication_database_url
+        if communication_database_url is not None
+        else os.environ.get("FFL_COMMUNICATION_DATABASE_URL")
+    )
+    app.state.communication_database_is_dedicated = bool(configured_communication_database_url)
+    app.state.communication_database_target = (
+        database_target(database_url=configured_communication_database_url)
+        if configured_communication_database_url
+        else app.state.database_target
+    )
     if app.state.database_target.dialect == "sqlite" and app.state.database_target.sqlite_path != ":memory:":
         Path(app.state.database_target.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
     app.state.conn = open_connection(app.state.database_target, check_same_thread=False)
@@ -194,7 +208,13 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         if manager_session_max_age_seconds is not None
         else configured_manager_session_max_age_seconds()
     )
-    app.state.portal_auth_provider = portal_auth_provider or SupabasePhoneOtpProvider.from_environment()
+    app.state.portal_auth_provider = portal_auth_provider or (
+        LoopMessagePhoneOtpProvider.from_environment(
+            loop_provider=app.state.communication_provider,
+            database_target=app.state.communication_database_target,
+        )
+        or SupabasePhoneOtpProvider.from_environment()
+    )
     app.state.portal_session_secret = (
         portal_session_secret if portal_session_secret is not None else configured_portal_session_secret()
     )
@@ -209,7 +229,23 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         )
     except ValueError as error:
         raise RuntimeError("FFL_PORTAL_BASE_DOMAIN must be a lower-case hostname") from error
+    # Primary manager hosts (e.g. the Next app's own host) may resolve to the
+    # single default portal so staff and farmers sign in by phone there too.
+    # Customer subdomains under the base keep resolving only to their own tenant.
+    _primary_raw = portal_primary_hosts if portal_primary_hosts is not None else os.environ.get("FFL_PORTAL_PRIMARY_HOSTS", "")
+    _primary = set(normalise_primary_hosts(_primary_raw))
+    _own_host = hostname_from_host_header(urlparse(os.environ.get("FFL_PUBLIC_ORIGIN", "https://www.agroceo.co")).netloc)
+    if _own_host:
+        _primary.add(_own_host)
+    _primary |= {"localhost", "127.0.0.1"}
+    app.state.portal_primary_hosts = frozenset(_primary)
+    app.state.portal_default_slug = (portal_default_slug if portal_default_slug is not None else os.environ.get("FFL_PORTAL_DEFAULT_SLUG", "fortune"))
     app.state.communication_receipt_key = communication_receipt_key if communication_receipt_key is not None else os.environ.get("FFL_COMMUNICATION_RECEIPT_KEY")
+    app.state.communication_context_token_key = (
+        communication_context_token_key
+        if communication_context_token_key is not None
+        else os.environ.get("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
+    )
     # A browser, webhook, or Vercel preview can never attest a private recovery
     # worker.  Production composition may set this trusted fact only on the
     # dedicated private worker-hosted deployment after the runbook is complete.
@@ -217,8 +253,16 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         bool(private_communications_worker_attested)
         if private_communications_worker_attested is not None
         else (
-            not bool(os.environ.get("VERCEL"))
-            and os.environ.get("FFL_PRIVATE_COMMUNICATIONS_WORKER_ATTESTED") == "true"
+            (
+                os.environ.get("VERCEL") == "1"
+                and os.environ.get("FFL_VERCEL_COMMUNICATIONS_WORKER_ENABLED") == "true"
+                and bool(os.environ.get("CRON_SECRET"))
+                and app.state.communication_database_is_dedicated
+            )
+            or (
+                not bool(os.environ.get("VERCEL"))
+                and os.environ.get("FFL_PRIVATE_COMMUNICATIONS_WORKER_ATTESTED") == "true"
+            )
         )
     )
     app.state.launch_password = launch_password if launch_password is not None else configured_launch_password()
@@ -238,7 +282,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     app.state.evidence_store = evidence_store if evidence_store is not None else evidence_store_from_environment()
     # This is a separate server-only identity authority for native field
     # capture passes.  It is never a browser-managed person id and is not a
-    # LoopMessage/Hermes credential or fallback.
+    # messaging credential or fallback.
     app.state.field_capture_signing_key = (
         field_capture_signing_key
         if field_capture_signing_key is not None
@@ -272,6 +316,13 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         portal_hostname = hostname_from_host_header(request.headers.get("host"))
         portal_host = portal_host_is_under_base(portal_hostname, app.state.portal_base_domain)
         webhook = path == "/api/v1/communications/loopmessage/webhook" and request.method == "POST"
+        # Machine endpoints authenticate themselves (webhook authorization header,
+        # cron secrets) and must never sit behind the human launch/portal shell,
+        # regardless of which subdomain they arrive on. Exempt them first so a
+        # portal base domain that also covers the API host cannot 401 the
+        # provider webhook.
+        if webhook or path in {"/api/v1/communications/cron", "/api/v1/trackwick/cron-refresh"}:
+            return await call_next(request)
         public_paths = {
             "/",
             "/health",
@@ -283,6 +334,7 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
             "/api/v1/launch/login",
             "/api/v1/launch/logout",
             "/api/v1/trackwick/cron-refresh",
+            "/api/v1/communications/cron",
             "/api/v1/identity/login",
             "/api/v1/identity/logout",
             "/api/v1/identity/session",
@@ -293,8 +345,20 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
             "/", "/portal", "/login",
             "/api/v1/portal/bootstrap", "/api/v1/portal/session",
             "/api/v1/portal/auth/request-code", "/api/v1/portal/auth/verify-code",
-            "/api/v1/portal/auth/logout",
+            "/api/v1/portal/auth/logout", "/api/v1/portal/my/overview",
         }
+        # Phone-OTP is the primary sign-in on customer subdomains AND on the
+        # primary manager hosts (the go-forward app host).  Its bootstrap +
+        # auth endpoints must be reachable before any session exists on every
+        # host that resolves a portal — otherwise the launch shell 401s the very
+        # login flow it is gating.  They run their own tenant + membership
+        # checks, so exposing them past this shell is safe; the password/launch
+        # fallback below still applies to everything else on a primary host.
+        if not portal_host and host_allows_portal_auth(
+            portal_hostname, base_domain=app.state.portal_base_domain,
+            primary_hosts=app.state.portal_primary_hosts,
+        ) and path in portal_public_paths:
+            return await call_next(request)
         if portal_host:
             # Customer subdomains are phone-first.  The shared pilot password
             # is never a fallback login there; every protected request still
@@ -461,10 +525,12 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
     app.include_router(farm_truth_router)
     app.include_router(farm_candidate_review_router)
     app.include_router(agent_router)
+    app.include_router(admin_question_router)
     app.include_router(operating_language_router)
     app.include_router(farm_profile_router)
     app.include_router(portal_router)
     app.include_router(password_identity_router)
+    app.include_router(communications_cron_router)
     return app
 
 

@@ -5,7 +5,7 @@
 
 export type MapViewKind = "all" | "reported_farm" | "farmer" | "field_worker";
 export type MapFocus = "all" | "disease" | "no_disease" | "visited_l7d" | "recent_checked" | "open_tasks";
-export type MapLens = "disease" | "active" | "compliance";
+export type MapLens = "disease" | "health" | "active" | "compliance";
 
 export type MapRoute = {
   query: string;
@@ -50,7 +50,7 @@ export function mapRouteFromSearch(search: string): MapRoute {
     days: days === "all" || days === "7" || days === "30" ? days : "30",
     show: requestedFocus.length && !requestedFocus.includes("all") ? [...new Set(requestedFocus)] : ["all"],
     date: params.get("date") || "",
-    lens: lens === "active" || lens === "compliance" ? lens : "disease",
+    lens: lens === "health" || lens === "active" || lens === "compliance" ? lens : "disease",
   };
 }
 

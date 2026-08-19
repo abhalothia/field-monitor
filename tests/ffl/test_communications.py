@@ -1,24 +1,32 @@
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import sqlite3
+import threading
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from ffl.app import create_app
+from ffl.api import routes as routes_module
 from ffl.communications import persistence
 from ffl.communications import private
+from ffl.communications import service as communications_service
 from ffl.communications.fake import FakeLoopMessageProvider
-from ffl.communications import loopmessage as loopmessage_module
 from ffl.communications.loopmessage import LoopMessageProvider
+from ffl.communications.loopmessage_client import LoopMessageApiClient
 from ffl.communications.ports import AttachmentContent, MessageStatus, ProviderAmbiguousError, ProviderRejectedError
 from ffl.communications.service import (
-    process_pending_communications, reconcile_outbound_messages, retain_inbound_attachment, send_work_prompt,
+    accept_candidate, process_pending_communication_media, process_pending_communications,
+    reconcile_outbound_messages, refresh_provider_health,
+    retain_inbound_attachment, send_work_prompt,
 )
 from ffl.communications.worker import run_once
 from ffl.persistence.schema import create_schema
 from ffl.persistence import repository
+from ffl.persistence.database import open_connection
 from ffl.seed import seed_pilot
 from ffl.services.evidence import retain_evidence
 from ffl.services.operations import create_work_item
@@ -107,6 +115,180 @@ def _inbound(client, provider, event_id, message_id="inbound-1", **additional):
     return response
 
 
+def _create_signal_candidate(conn, seed, endpoint, suffix):
+    event, _created = persistence.record_event_with_receipt(
+        conn,
+        "loopmessage",
+        "atomic-webhook-" + suffix,
+        "atomic-message-" + suffix,
+        "message_inbound",
+        endpoint["address"],
+        endpoint["id"],
+        {"message_type": "text"},
+        "protected-receipt-" + suffix,
+    )
+    candidate = persistence.create_candidate(
+        conn,
+        event["id"],
+        None,
+        seed["allocation_id"],
+        None,
+        endpoint["id"],
+        "signal",
+        {"observed_at": event["received_at"], "attachment_ids": []},
+    )
+    signal_template = conn.execute(
+        "SELECT id, version FROM signal_templates WHERE name = 'crop_exception'",
+    ).fetchone()
+    return candidate, signal_template
+
+
+def _accept_signal(conn, candidate, signal_template, reviewer_id):
+    return accept_candidate(
+        conn,
+        candidate["id"],
+        reviewer_id,
+        signal_template_id=signal_template["id"],
+        signal_template_version=signal_template["version"],
+        signal_values={"severity": "high", "photo_url": "reviewed-in-app"},
+    )
+
+
+def test_sqlite_duplicate_webhook_replay_returns_the_original_event(ffl_db):
+    persistence.create_communications_schema(ffl_db)
+    arguments = (
+        "loopmessage",
+        "official-webhook-id",
+        "official-message-id",
+        "message_inbound",
+        "+15550000001",
+        None,
+        {"message_type": "text"},
+        "protected-receipt",
+    )
+
+    first, first_created = persistence.record_event_with_receipt(ffl_db, *arguments)
+    duplicate, duplicate_created = persistence.record_event_with_receipt(ffl_db, *arguments)
+
+    assert first_created is True
+    assert duplicate_created is False
+    assert duplicate["id"] == first["id"]
+    assert ffl_db.execute("SELECT count(*) FROM communication_events").fetchone()[0] == 1
+    assert ffl_db.execute("SELECT count(*) FROM communication_receipts").fetchone()[0] == 1
+
+
+def test_signal_candidate_publication_rolls_back_the_record_after_a_crash(tmp_path, monkeypatch):
+    for _client, conn, _provider, seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        candidate, signal_template = _create_signal_candidate(conn, seed, endpoint, "crash")
+        real_record = communications_service.season.record_field_signal
+        commit_arguments = []
+
+        def crash_after_record(*args, **kwargs):
+            commit_arguments.append(kwargs.get("commit", True))
+            real_record(*args, **kwargs)
+            raise RuntimeError("simulated publication crash")
+
+        monkeypatch.setattr(communications_service.season, "record_field_signal", crash_after_record)
+        with pytest.raises(RuntimeError, match="simulated publication crash"):
+            _accept_signal(conn, candidate, signal_template, seed["manager_id"])
+
+        assert commit_arguments == [False]
+        assert conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 0
+        stored = persistence.get_candidate(conn, candidate["id"])
+        assert stored is not None
+        assert stored["status"] == "review"
+        assert stored["accepted_record_id"] is None
+
+
+def test_signal_candidate_publication_replay_returns_one_recoverable_record(tmp_path):
+    for _client, conn, _provider, seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        candidate, signal_template = _create_signal_candidate(conn, seed, endpoint, "replay")
+
+        first = _accept_signal(conn, candidate, signal_template, seed["manager_id"])
+        replay = _accept_signal(conn, candidate, signal_template, seed["manager_id"])
+
+        assert replay["id"] == first["id"]
+        assert replay["accepted_record_id"] == first["accepted_record_id"]
+        assert conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 1
+        linked = conn.execute(
+            "SELECT id FROM field_signals WHERE id = ?",
+            (first["accepted_record_id"],),
+        ).fetchone()
+        assert linked is not None
+
+
+def test_concurrent_managers_publish_exactly_one_signal_for_a_candidate(tmp_path, monkeypatch):
+    for _client, conn, _provider, seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        candidate, signal_template = _create_signal_candidate(conn, seed, endpoint, "concurrent")
+        database_path = str(tmp_path / "communications.db")
+        rendezvous = threading.Barrier(2)
+        thread_state = threading.local()
+        real_get_candidate = communications_service.persistence.get_candidate
+
+        def synchronized_first_read(connection, candidate_id):
+            row = real_get_candidate(connection, candidate_id)
+            if not getattr(thread_state, "initial_read_complete", False):
+                thread_state.initial_read_complete = True
+                rendezvous.wait(timeout=5)
+            return row
+
+        monkeypatch.setattr(communications_service.persistence, "get_candidate", synchronized_first_read)
+
+        def publish():
+            worker_conn = open_connection(database_path)
+            try:
+                return _accept_signal(worker_conn, candidate, signal_template, seed["manager_id"])
+            finally:
+                worker_conn.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = [future.result(timeout=10) for future in (pool.submit(publish), pool.submit(publish))]
+
+        assert {outcome["accepted_record_id"] for outcome in outcomes} == {
+            outcomes[0]["accepted_record_id"],
+        }
+        assert conn.execute("SELECT count(*) FROM field_signals").fetchone()[0] == 1
+
+
+def test_candidate_to_record_link_is_unique_in_sqlite_and_forward_postgres_migration(tmp_path):
+    for _client, conn, _provider, seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        first, _signal_template = _create_signal_candidate(conn, seed, endpoint, "unique-first")
+        second, _signal_template = _create_signal_candidate(conn, seed, endpoint, "unique-second")
+        conn.execute(
+            """UPDATE communication_candidates
+               SET status = 'accepted', accepted_record_type = 'field_signal', accepted_record_id = 'record-one'
+               WHERE id = ?""",
+            (first["id"],),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """UPDATE communication_candidates
+                   SET status = 'accepted', accepted_record_type = 'field_signal', accepted_record_id = 'record-one'
+                   WHERE id = ?""",
+                (second["id"],),
+            )
+        conn.rollback()
+        conn.execute(
+            """UPDATE communication_candidates
+               SET status = 'accepted', accepted_record_type = 'farm_reflection',
+                   accepted_record_id = 'shared-reflection'
+               WHERE id IN (?, ?)""",
+            (first["id"], second["id"]),
+        )
+        conn.commit()
+        assert conn.execute(
+            """SELECT count(*) FROM communication_candidates
+               WHERE accepted_record_type = 'farm_reflection'
+                 AND accepted_record_id = 'shared-reflection'""",
+        ).fetchone()[0] == 2
+
+    migration = Path("db/postgres/0043_agro_communication_candidate_record_link.sql").read_text(encoding="utf-8")
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS agro_idx_communication_candidates_accepted_record" in migration
+    assert "ON agro_communication_candidates (accepted_record_type, accepted_record_id)" in migration
+    assert "WHERE accepted_record_type = 'field_signal' AND accepted_record_id IS NOT NULL" in migration
+    assert "0043-agro-communication-candidate-record-link" in migration
+
+
 def test_consent_backed_prompt_inbound_attachment_replay_and_human_exception_acceptance(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         prompt = _send_prompt(client, work, endpoint, template, seed)
@@ -115,9 +297,7 @@ def test_consent_backed_prompt_inbound_attachment_replay_and_human_exception_acc
         assert replayed_prompt["id"] == prompt["id"]
         assert len(provider.sent) == 1
         assert provider.sent[0]["contact"] == "+15550000001"
-        assert provider.sent[0]["template_id"] == "fake-whatsapp-template-v1"
-        assert provider.sent[0]["locale"] == "hi-IN"
-        assert provider.sent[0]["parameters"] == {}
+        assert provider.sent[0]["text"] == "FFL: सिंचाई जांच / Inspect irrigation. Reply REPORT_DEVIATION if needed."
 
         first = _inbound(
             client, provider, "webhook-inbound-1",
@@ -240,6 +420,145 @@ def test_invalid_signature_opt_out_and_delivery_failure_remain_visible(tmp_path)
         assert len(provider.sent) == 1
 
 
+@pytest.mark.parametrize(("event", "expected"), [
+    ("message_scheduled", "scheduled"),
+    ("message_delivered", "delivered"),
+    ("message_failed", "failed"),
+    ("unknown", "unknown"),
+])
+def test_lifecycle_callback_reconciles_once_without_domain_side_effects(tmp_path, event, expected):
+    for client, conn, provider, seed, work, endpoint, consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        before = {
+            "candidates": conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0],
+            "consents": conn.execute("SELECT count(*) FROM communication_consents").fetchone()[0],
+            "verifications": conn.execute(
+                "SELECT count(*) FROM communication_endpoint_verifications"
+            ).fetchone()[0],
+        }
+        payload = {
+            "event": event,
+            "contact": "+15550000001",
+            "text": "",
+            "message_id": prompt["provider_message_id"],
+            "webhook_id": "lifecycle-" + event,
+            "sender": "fake-whatsapp-sender",
+            "error_code": 500 if event == "message_failed" else None,
+        }
+        payload = {key: value for key, value in payload.items() if value is not None}
+
+        first = client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        )
+        assert first.status_code == 200
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
+        replay = client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        )
+        assert replay.json()["status"] == "duplicate"
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 0
+
+        assert conn.execute(
+            "SELECT status FROM communication_prompts WHERE id = ?", (prompt["id"],),
+        ).fetchone()[0] == expected
+        assert repository.get_work_item(conn, work.id).status == "planned"
+        assert conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0] == before["candidates"]
+        assert conn.execute("SELECT count(*) FROM communication_consents").fetchone()[0] == before["consents"]
+        assert conn.execute(
+            "SELECT count(*) FROM communication_endpoint_verifications"
+        ).fetchone()[0] == before["verifications"]
+        assert persistence.has_active_consent(conn, consent["endpoint_id"], "work_prompt") is True
+
+
+def test_uncorrelated_lifecycle_callback_is_review_only_and_error_code_has_no_provider_prose(tmp_path):
+    for client, conn, provider, _seed, work, endpoint, consent, _template in _setup(tmp_path):
+        payload = {
+            "event": "message_failed",
+            "contact": "+15550000001",
+            "text": "",
+            "message_id": "uncorrelated-provider-message",
+            "webhook_id": "uncorrelated-lifecycle",
+            "sender": "fake-whatsapp-sender",
+            "error_code": 500,
+            "provider_error_message": "private provider prose must stay sealed",
+        }
+        assert client.post(
+            "/api/v1/communications/loopmessage/webhook", json=payload,
+            headers={"Authorization": provider.webhook_authorization},
+        ).status_code == 200
+        assert process_pending_communications(conn, provider, "test-receipt-key") == 1
+
+        event = conn.execute(
+            "SELECT status, envelope_json FROM communication_events WHERE provider_event_id = 'uncorrelated-lifecycle'"
+        ).fetchone()
+        assert event["status"] == "review_required"
+        assert event["envelope_json"] == (
+            '{"api_version":null,"error_code":500,"message_type":"text",'
+            '"sender_fingerprint":"' + hashlib.sha256(
+                b"loopmessage:sender:fake-whatsapp-sender"
+            ).hexdigest() + '"}'
+        )
+        receipt = conn.execute(
+            """SELECT receipt.ciphertext FROM communication_receipts receipt
+               JOIN communication_events event ON event.id = receipt.event_id
+               WHERE event.provider_event_id = 'uncorrelated-lifecycle'"""
+        ).fetchone()
+        sealed = private.open_receipt("test-receipt-key", receipt["ciphertext"])
+        assert sealed["provider_error_message"] == "private provider prose must stay sealed"
+        assert "provider_error_message" not in event["envelope_json"]
+        assert conn.execute("SELECT count(*) FROM communication_candidates").fetchone()[0] == 0
+        assert persistence.has_active_consent(conn, consent["endpoint_id"], "work_prompt") is True
+        assert repository.get_work_item(conn, work.id).status == "planned"
+
+
+def test_audience_status_is_evidence_only_and_cannot_activate_an_endpoint_or_consent(tmp_path):
+    for _client, conn, provider, _seed, _work, endpoint, _consent, _template in _setup(tmp_path):
+        conn.execute("UPDATE communication_endpoints SET status = 'disabled' WHERE id = ?", (endpoint["id"],))
+        conn.execute(
+            "UPDATE communication_consents SET status = 'revoked', revoked_at = ? WHERE endpoint_id = ?",
+            ("2026-08-17T00:00:00+00:00", endpoint["id"]),
+        )
+        conn.commit()
+
+        audience = provider.get_audience_status("+15550000001")
+
+        assert audience.status == "unknown"
+        assert conn.execute(
+            "SELECT status FROM communication_endpoints WHERE id = ?", (endpoint["id"],),
+        ).fetchone()[0] == "disabled"
+        assert persistence.has_active_consent(conn, endpoint["id"], "work_prompt") is False
+
+
+def test_private_worker_records_only_redacted_sender_health(tmp_path):
+    for _client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
+        assert refresh_provider_health(conn, provider) is True
+        snapshot = persistence.provider_health(conn, provider.name)
+
+        assert snapshot is not None
+        assert snapshot["provider"] == "loopmessage"
+        assert snapshot["sender_found"] is True
+        assert snapshot["sender_active"] is True
+        assert snapshot["whatsapp_state"] == "active"
+        rendered = json.dumps(snapshot)
+        for protected in ("fake-whatsapp-sender", "+15550000001", "fake-loopmessage-organization-key"):
+            assert protected not in rendered
+
+
+def test_health_refresh_uses_a_domain_separated_sender_binding(tmp_path, monkeypatch):
+    from ffl.communications.provider_health import sender_fingerprint
+
+    monkeypatch.setenv("FFL_COMMUNICATION_PROVIDER_HEALTH_SENDER_FINGERPRINT_KEY", "s" * 32)
+    for _client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
+        assert refresh_provider_health(conn, provider) is True
+        snapshot = persistence.provider_health(conn, provider.name)
+
+        assert snapshot is not None
+        assert snapshot["sender_fingerprint"] == sender_fingerprint(provider.name, provider.sender_id)
+        assert snapshot["sender_fingerprint"] != sender_fingerprint("other-provider", provider.sender_id)
+
+
 def test_legacy_work_prompt_rechecks_scoped_policy_before_provider_call(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         conn.execute(
@@ -349,12 +668,12 @@ def test_loopmessage_adapter_builds_documented_payload_without_a_network_call():
         "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
         whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
     )
-    payload = provider.build_send_payload("+15550000001", "FFL work prompt", None, "ffl-prompt-1")
+    payload = provider.build_send_payload("+15550000001", "FFL work prompt", None, "prompt-1")
 
     assert provider.verify_webhook("webhook-token")
     assert not provider.verify_webhook("wrong")
     assert payload == {
-        "contact": "+15550000001", "text": "FFL work prompt", "passthrough": "ffl-prompt-1",
+        "contact": "+15550000001", "text": "FFL work prompt", "passthrough": "ffl:prompt-1",
         "channel": "whatsapp", "sender": "sender-1",
     }
     assert not LoopMessageProvider(
@@ -546,6 +865,18 @@ def test_private_worker_processes_receipts_and_retains_media_with_count_only_ale
         assert repository.get_work_item(conn, work.id).status == "planned"
 
 
+def test_private_worker_requires_context_token_key_before_scheduling(ffl_db, monkeypatch):
+    persistence.create_communications_schema(ffl_db)
+    monkeypatch.delenv("FFL_COMMUNICATION_CONTEXT_TOKEN_KEY")
+
+    with pytest.raises(ValueError, match="CONTEXT_TOKEN_KEY"):
+        run_once(ffl_db, FakeLoopMessageProvider(), "test-receipt-key")
+
+    assert ffl_db.execute(
+        "SELECT COUNT(*) AS count FROM communication_workflow_runs",
+    ).fetchone()["count"] == 0
+
+
 def test_private_worker_alerts_without_provider_content_when_media_is_terminal(tmp_path):
     for client, conn, provider, _seed, _work, _endpoint, _consent, _template in _setup(tmp_path):
         source_url = "https://evidence.example.invalid/not-allowed.bin"
@@ -609,6 +940,30 @@ def test_outbound_unknown_with_message_id_uses_status_lookup_without_a_resend(tm
         assert conn.execute("SELECT count(*) FROM communication_reconciliations WHERE outcome = 'reconciled'").fetchone()[0] == 1
 
 
+def test_legacy_prompt_reconciliation_treats_a_different_status_message_as_unavailable(tmp_path):
+    for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        persistence.update_prompt(conn, prompt["id"], "unknown")
+        provider.get_message_status = lambda _requested_id: MessageStatus(
+            "different-message", "delivered",
+        )
+
+        assert reconcile_outbound_messages(conn, provider) == 0
+        stored = conn.execute(
+            "SELECT status, provider_message_id FROM communication_prompts WHERE id = ?",
+            (prompt["id"],),
+        ).fetchone()
+        assert stored["status"] == "unknown"
+        assert stored["provider_message_id"] == prompt["provider_message_id"]
+        reconciliation = conn.execute(
+            "SELECT outcome, provider_message_id FROM communication_reconciliations WHERE prompt_id = ?",
+            (prompt["id"],),
+        ).fetchone()
+        assert reconciliation["outcome"] == "lookup_unavailable"
+        assert reconciliation["provider_message_id"] == prompt["provider_message_id"]
+        assert len(provider.sent) == 1
+
+
 def test_ambiguous_send_after_provider_acceptance_never_resends_the_logical_prompt(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         provider.ambiguous_after_accept = True
@@ -627,7 +982,7 @@ def test_ambiguous_send_after_provider_acceptance_never_resends_the_logical_prom
         assert conn.execute("SELECT count(*) FROM communication_deliveries WHERE status = 'unknown'").fetchone()[0] >= 1
 
 
-def test_work_prompt_rejects_enabled_flag_without_capability_proof_or_approved_provider_template(tmp_path):
+def test_work_prompt_requires_ordinary_proof_but_not_a_provider_template(tmp_path):
     for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
         # An operator cannot make the enabled flag sufficient by itself.
         provider.whatsapp_capability_proof = None
@@ -641,18 +996,20 @@ def test_work_prompt_rejects_enabled_flag_without_capability_proof_or_approved_p
         assert len(provider.sent) == 0
 
         provider.whatsapp_capability_proof = "sandbox-verified"
+        provider.ordinary_proactive_proof = "conversation-window-proven"
+        provider.ordinary_proactive_proof_ref = "reviewed-proof-1"
         missing_provider_template = persistence.create_template(
             conn, "missing_provider_template", 1, "hi-IN", "work_prompt", "Check field.", seed["manager_id"],
         )
         missing_provider_template = persistence.publish_template(conn, missing_provider_template["id"], seed["manager_id"])
-        unapproved = client.post(
+        ordinary = client.post(
             "/api/v1/work-items/{}/communication-prompts".format(work.id),
             json={"endpoint_id": endpoint["id"], "template_id": missing_provider_template["id"],
                   "idempotency_key": "unapproved:" + work.id},
         )
-        assert unapproved.status_code == 422
-        assert "approved external WhatsApp template" in unapproved.json()["detail"]
-        assert len(provider.sent) == 0
+        assert ordinary.status_code == 201
+        assert ordinary.json()["status"] == "accepted"
+        assert provider.sent[0]["text"] == "Check field."
 
 
 def test_inbound_requires_proven_whatsapp_capability_and_exact_configured_sender(tmp_path):
@@ -742,7 +1099,7 @@ def test_healthy_receipt_claim_cannot_be_stolen_by_replay_or_competing_worker(tm
         assert process_pending_communications(conn, provider, "test-receipt-key") == 1
 
 
-def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_error_before_raise(tmp_path, monkeypatch):
+def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_error_before_raise(tmp_path):
     class RejectedResponse:
         status_code = 400
         is_success = False
@@ -750,11 +1107,13 @@ def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_erro
         def json(self):
             return {"success": False, "error_code": 500}
 
-    monkeypatch.setattr(loopmessage_module.httpx, "post", lambda *args, **kwargs: RejectedResponse())
     with pytest.raises(ProviderRejectedError) as rejected:
         LoopMessageProvider(
             "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
             whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
+            api_client=LoopMessageApiClient(
+                "organization-key", request=lambda *args, **kwargs: RejectedResponse(),
+            ),
         ).send_message("+15550000001", "prompt", None, "passthrough")
     assert rejected.value.error_code == 500
 
@@ -766,7 +1125,7 @@ def test_synchronous_loopmessage_opt_out_revokes_consent_and_adapter_parses_erro
         assert len(provider.sent) == 0
 
 
-def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection(monkeypatch):
+def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection():
     class AmbiguousResponse:
         status_code = 503
         is_success = False
@@ -774,13 +1133,30 @@ def test_loopmessage_http_5xx_is_ambiguous_and_not_a_rejection(monkeypatch):
         def json(self):
             return {"success": False, "error_code": 500}
 
-    monkeypatch.setattr(loopmessage_module.httpx, "post", lambda *args, **kwargs: AmbiguousResponse())
+    provider = LoopMessageProvider(
+        "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
+        whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
+        api_client=LoopMessageApiClient(
+            "organization-key", request=lambda *args, **kwargs: AmbiguousResponse(),
+        ),
+    )
+    with pytest.raises(ProviderAmbiguousError):
+        provider.send_message("+15550000001", "prompt", None, "passthrough")
+
+
+def test_loopmessage_rejects_group_messages_and_unattributed_reactions():
     provider = LoopMessageProvider(
         "organization-key", "webhook-token", "sender-1", whatsapp_channel_enabled=True,
         whatsapp_capability_proof="sandbox-verified", whatsapp_capability_proof_ref="test-sandbox-proof",
     )
-    with pytest.raises(ProviderAmbiguousError):
-        provider.send_message("+15550000001", "prompt", None, "passthrough")
+    base = {
+        "channel": "whatsapp", "contact": "+15550000001", "webhook_id": "reaction-webhook",
+        "message_id": "reaction-message", "event": "message_reaction",
+    }
+    with pytest.raises(ValueError, match="requires sender"):
+        provider.normalize_webhook(base)
+    with pytest.raises(ValueError, match="group messages"):
+        provider.normalize_webhook({**base, "sender": "sender-1", "group": {"id": "group-1"}})
 
 
 def test_manager_candidate_detail_is_narrow_redacted_and_not_an_archive(tmp_path):
@@ -807,3 +1183,48 @@ def test_manager_candidate_detail_is_narrow_redacted_and_not_an_archive(tmp_path
         rejected = client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id))
         assert rejected.status_code == 200
         assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 404
+
+
+def test_portal_manager_cannot_read_or_mutate_another_portals_communications(tmp_path, monkeypatch):
+    for client, conn, provider, seed, work, endpoint, _consent, template in _setup(tmp_path):
+        prompt = _send_prompt(client, work, endpoint, template, seed)
+        _inbound(
+            client, provider, "tenant-isolation-event", text="REPORT_DEVIATION",
+            reply_to_message_id=prompt["provider_message_id"],
+        )
+        candidate_id = client.get("/api/v1/communications/inbox").json()["candidates"][0]["id"]
+        conn.execute(
+            "INSERT INTO customer_portals VALUES (?, ?, ?, ?, 'active', ?)",
+            ("other-portal", "other-portal", "Other Portal", "other.example.test", "2026-08-11T12:00:00+00:00"),
+        )
+        conn.commit()
+
+        monkeypatch.setattr(
+            routes_module, "active_portal_principal",
+            lambda request: SimpleNamespace(portal_id="other-portal"),
+        )
+        assert client.get("/api/v1/communications/inbox").json()["candidates"] == []
+        assert client.get("/api/v1/communications/health").json()["review_required_count"] == 0
+        assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 404
+        assert client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id)).status_code == 404
+        assert client.post("/api/v1/communications/prompts/{}/no-response".format(prompt["id"])).status_code == 404
+        assert client.post(
+            "/api/v1/communication-endpoints",
+            json={
+                "person_id": seed["operator_id"], "provider": "loopmessage",
+                "address": "+15550109999", "locale": "hi-IN",
+            },
+        ).status_code == 404
+        assert conn.execute(
+            "SELECT status FROM communication_candidates WHERE id = ?", (candidate_id,),
+        ).fetchone()["status"] == "review"
+
+        monkeypatch.setattr(
+            routes_module, "active_portal_principal",
+            lambda request: SimpleNamespace(portal_id="legacy-prompt-portal"),
+        )
+        visible = client.get("/api/v1/communications/inbox").json()["candidates"]
+        assert [item["id"] for item in visible] == [candidate_id]
+        assert client.get("/api/v1/communications/health").json()["review_required_count"] == 1
+        assert client.get("/api/v1/communications/candidates/{}".format(candidate_id)).status_code == 200
+        assert client.post("/api/v1/communications/candidates/{}/reject".format(candidate_id)).status_code == 200

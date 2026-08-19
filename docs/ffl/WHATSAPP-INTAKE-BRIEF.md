@@ -1,6 +1,6 @@
-# WhatsApp intake brief — draft only
+# WhatsApp intake brief
 
-**Status:** product contract for a later, separately approved WhatsApp rollout. It enables nothing: no number, credentials, template, webhook, message, or customer data is configured by this brief.
+**Status:** direct Fortune-owned LoopMessage transport is implemented dark; no production provider cutover, template send, customer import, or live campaign is enabled by this brief.
 
 ## The job
 
@@ -13,7 +13,11 @@ WhatsApp is an assistive operating channel. It is not the FFL system of record:
 - an accepted candidate still goes through the canonical signal/exception validation path;
 - a group chat is not an evidence source. Start with consented, individually attributable numbers only.
 
-FFL will use LoopMessage directly when this work is approved. Hermes/personal-assistant is learnings-only: no Hermes code, service dependency, authentication, user data, sender, number, or credentials enter FFL.
+The pilot uses a dedicated WhatsApp-capable LoopMessage sender whose webhook
+calls Fortune's private FFL ingress directly. Fortune authenticates the
+provider, seals and deduplicates every event, resolves its own RBAC/context,
+retains evidence, and owns replies/status checks. Unknown contacts enter
+identity review and receive no authority.
 
 ## First four asks
 
@@ -46,8 +50,12 @@ Voice, photo, and files must be retained through the private evidence lifecycle 
 ## Gates before a separate enablement PRD
 
 1. Named operating farm, block/allocation context, field-owner roster, and consent/opt-out history.
-2. A dedicated FFL sender, approved production WhatsApp template ID, sandbox capability proof, and sender binding on callbacks.
-3. Provider-specific webhook authorisation kept separate from provider API credentials; private durable receipt, atomic idempotency, recovery worker, and alerting.
+2. The exact Fortune LoopMessage sender, approved production template ID,
+   sandbox capability proof, sender binding on inbound, and `ffl:` passthrough
+   proof on callbacks.
+3. Provider webhook authorization terminates at the private FFL ingress.
+   Private durable receipt, atomic idempotency, recovery worker, and alerting
+   remain mandatory.
 4. Hindi/English template review by field operations; plain-text clarification and no-response fallback paths.
 5. Manager review route that exposes only linked, redacted context and evidence metadata—not a general conversation archive.
 6. Explicit pilot approval before any real outbound message or inbound production acceptance.
