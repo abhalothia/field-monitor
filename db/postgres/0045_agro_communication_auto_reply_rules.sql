@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS agro_communication_auto_reply_rules (
     match_type TEXT NOT NULL CHECK (match_type IN ('any', 'exact', 'contains', 'starts_with')),
     pattern TEXT,
     reply_text TEXT NOT NULL CHECK (length(reply_text) BETWEEN 1 AND 1000),
-    is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
     position INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
