@@ -882,6 +882,14 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mandi_prices_district ON mandi_prices(district, commodity, arrival_date)")
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS mandi_web_cache (
+            district TEXT PRIMARY KEY,
+            summary TEXT NOT NULL,
+            source TEXT,
+            fetched_date TEXT NOT NULL
+        )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS communication_login_codes (
             phone TEXT PRIMARY KEY,
             code_hash TEXT NOT NULL,
@@ -897,6 +905,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("operating-notes", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("rbac-phase4", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("mandi-prices", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("mandi-web-cache", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 

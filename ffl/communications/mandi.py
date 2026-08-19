@@ -92,19 +92,99 @@ def _cached_today(conn, district: str) -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def _grounded_summary(district: str, timeout: float = 25.0) -> Optional[Dict[str, str]]:
+    """Web-grounded mandi price via Gemini Google Search (no data.gov.in key needed)."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        return None
+    model = os.environ.get("FFL_AUTO_REPLY_AI_MODEL") or "gemini-2.5-flash"
+    question = (
+        f"Today's mandi (market) price for Basmati paddy (dhan, 1121/1718) in {district} "
+        "district, Uttar Pradesh, India. Give the modal price in Rs per quintal, the date it "
+        "is for, and the source site — one or two sentences. If today's is unavailable, give "
+        "the most recent and state its date. If you truly cannot find any, say exactly 'NO DATA'."
+    )
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 300},
+    }
+    try:
+        r = httpx.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
+            json=body, headers={"User-Agent": "AgroCEO/1.0"}, timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        cand = r.json()["candidates"][0]
+        text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
+        meta = cand.get("groundingMetadata", {})
+        chunks = meta.get("groundingChunks", []) or []
+        source = None
+        for c in chunks:
+            web = c.get("web", {})
+            source = web.get("title") or web.get("uri")
+            if source:
+                break
+    except Exception:
+        return None
+    low = text.lower()
+    if not text or "no data" in low or "could not find" in low or "couldn't find" in low or "sorry" in low:
+        return None
+    return {"summary": text[:600], "source": source or "public web"}
+
+
+def _web_cached(conn, district: str) -> Optional[str]:
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        row = conn.execute(
+            "SELECT summary, source, fetched_date FROM mandi_web_cache WHERE district = ?",
+            (district,),
+        ).fetchone()
+    except Exception:
+        return None
+    if row and str(row["fetched_date"]) == today:
+        src = f" (via {row['source']}, approximate — confirm at your mandi)" if row["source"] else " (approximate)"
+        return f"{district}: {row['summary']}{src}"
+    return None
+
+
+def _refresh_web(conn, district: str) -> Optional[str]:
+    grounded = _grounded_summary(district)
+    if not grounded:
+        return None
+    today = datetime.now(timezone.utc).date().isoformat()
+    try:
+        conn.execute(
+            "INSERT INTO mandi_web_cache (district, summary, source, fetched_date) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (district) DO UPDATE SET summary = excluded.summary, source = excluded.source, fetched_date = excluded.fetched_date",
+            (district, grounded["summary"], grounded["source"], today),
+        )
+        conn.commit()
+    except Exception:
+        pass
+    src = f" (via {grounded['source']}, approximate — confirm at your mandi)" if grounded["source"] else " (approximate)"
+    return f"{district}: {grounded['summary']}{src}"
+
+
 def price_summary_for_district(conn, district: str) -> Optional[str]:
-    """One clean line: today's basmati paddy rate at the district's mandi(s)."""
+    """One clean line: today's basmati paddy rate at the district's mandi(s).
+
+    Prefers the official data.gov.in feed (when FFL_DATAGOV_API_KEY is set);
+    falls back to a Gemini web-grounded, clearly-approximate summary.
+    """
     if not district:
         return None
     today = datetime.now(timezone.utc).date().isoformat()
+    have_key = bool((os.environ.get("FFL_DATAGOV_API_KEY") or "").strip())
     rows = _cached_today(conn, district)
-    fresh = [r for r in rows if str(r.get("fetched_at", ""))[:10] == today] if rows else []
-    if not any(str(r.get("arrival_date", ""))[:10] == today for r in rows):
-        # Stale or empty for today — refresh once, then re-read.
+    if have_key and not any(str(r.get("arrival_date", ""))[:10] == today for r in rows):
+        # Stale or empty for today — refresh the official feed once, then re-read.
         refresh_district(conn, district)
         rows = _cached_today(conn, district)
     if not rows:
-        return None
+        # No official data (or no key) — use the web-grounded fallback, cached daily.
+        return _web_cached(conn, district) or _refresh_web(conn, district)
 
     def best(commodity_key: str) -> Optional[Dict[str, Any]]:
         cands = [r for r in rows if commodity_key in (r.get("commodity") or "")]
