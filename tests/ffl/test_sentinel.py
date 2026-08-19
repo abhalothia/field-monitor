@@ -35,6 +35,28 @@ def test_hot_path_never_fetches(tmp_path, monkeypatch):
     conn.close()
 
 
+def test_batch_warmer_spaces_calls(tmp_path, monkeypatch):
+    conn = _conn(tmp_path)
+    cols = ("id", "party_id", "source_id", "provider_location_key", "location_kind",
+            "location_confidence", "latitude", "longitude", "observed_at", "source_fingerprint",
+            "mapping_version", "data_quality_status", "first_seen_at", "last_seen_at", "created_at")
+    for i in range(3):
+        conn.execute(
+            "INSERT INTO trackwick_location_observations (" + ",".join(cols) + ") VALUES (" + ",".join("?" * len(cols)) + ")",
+            (f"lo{i}", f"pid{i}", "src", f"k{i}", "visit_location", "high", 28.0 + i * 0.01, 78.0,
+             "2026-08-19", "fp", "v1", "ok", "2026-08-19", "2026-08-19", "2026-08-19"),
+        )
+    conn.commit()
+    monkeypatch.setattr(sentinel, "ndvi_for_point", lambda lat, lon, timeout=45.0: {"ndvi_mean": 0.4, "ndvi_class": "healthy", "window_to": "2026-08-19"})
+    sleeps = []
+    monkeypatch.setattr(sentinel.time, "sleep", lambda s: sleeps.append(s))
+    n = sentinel.refresh_stale_fields(conn, limit=3, delay_seconds=0.5)
+    assert n == 3
+    # spaced: a sleep between each fetch (2 gaps for 3 fields), never all at once
+    assert sleeps == [0.5, 0.5]
+    conn.close()
+
+
 def test_cache_and_negative_cache(tmp_path):
     conn = _conn(tmp_path)
     sentinel._record_attempt(conn, "p1", (28.0, 78.0), {"ndvi_mean": 0.42, "ndvi_class": "healthy", "window_to": "2026-08-19"})

@@ -203,13 +203,20 @@ def field_ndvi_summary(conn, party_id: str, allow_fetch: bool = False) -> Option
     return _format(result if result else row)
 
 
-def refresh_stale_fields(conn, limit: int = 25) -> int:
-    """Controlled batch warmer (for a weekly cron), hard-capped per run.
+def refresh_stale_fields(conn, limit: int = 25, delay_seconds: Optional[float] = None) -> int:
+    """Controlled batch warmer (for a weekly cron), hard-capped and SPACED OUT.
 
     Warms up to `limit` farmer fields whose NDVI cache is missing or older than a
-    week, so the hot path can stay read-only. Returns the number fetched.
+    week, sleeping between each fetch so we never burst Copernicus (all calls in
+    the same second). Delay is configurable via FFL_SENTINEL_FETCH_DELAY_SECONDS
+    (default 2s). Returns the number fetched.
     """
     limit = max(1, min(int(limit), 200))
+    if delay_seconds is None:
+        try:
+            delay_seconds = float(os.environ.get("FFL_SENTINEL_FETCH_DELAY_SECONDS", "2"))
+        except Exception:
+            delay_seconds = 2.0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=REFRESH_DAYS)).isoformat()
     try:
         rows = conn.execute(
@@ -222,11 +229,14 @@ def refresh_stale_fields(conn, limit: int = 25) -> int:
     except Exception:
         return 0
     done = 0
-    for r in rows:
+    for index, r in enumerate(rows):
         pid = r["pid"]
         point = _field_point(conn, pid)
         if point is None:
             continue
         _record_attempt(conn, pid, point, ndvi_for_point(point[0], point[1]))
         done += 1
+        # Space the calls: never fire the whole batch in one instant.
+        if delay_seconds > 0 and index < len(rows) - 1:
+            time.sleep(delay_seconds)
     return done
