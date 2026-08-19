@@ -94,22 +94,25 @@ def _cached_today(conn, district: str) -> List[Dict[str, Any]]:
 
 
 def _grounded_summary(district: str, timeout: float = 25.0) -> Optional[Dict[str, str]]:
-    """Web-grounded mandi price via Gemini Google Search (no data.gov.in key needed)."""
+    """Web-grounded mandi price via Gemini Google Search (no data.gov.in key needed).
+
+    Asks for only the price figure and parses it ourselves, so the reply carries a
+    clean, sanity-checked number — never the model's rough/garbled prose or date.
+    """
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         return None
     model = os.environ.get("FFL_AUTO_REPLY_AI_MODEL") or "gemini-2.5-flash"
     question = (
-        f"Today's mandi (market) price for Basmati paddy (dhan, 1121/1718) in {district} "
-        "district, Uttar Pradesh, India. Give the modal price in Rs per quintal, the date it "
-        "is for, and the source site — one or two sentences. If today's is unavailable, give "
-        "the most recent and state its date. If you truly cannot find any, say exactly 'NO DATA'."
+        f"What is the current mandi (market) price of Basmati paddy (dhan) in {district} "
+        "district, Uttar Pradesh, India, in rupees per quintal? Reply with ONLY the single most "
+        "representative modal price as a plain number of rupees per quintal (for example '3200'), "
+        "and nothing else. If you cannot find a price, reply exactly 'NO DATA'."
     )
     body = {
         "contents": [{"role": "user", "parts": [{"text": question}]}],
         "tools": [{"google_search": {}}],
-        # Generous budget: gemini-2.5-flash spends output tokens on reasoning, so
-        # a small cap truncates the actual answer.
+        # gemini-2.5-flash spends output tokens on reasoning; a small cap truncates the answer.
         "generationConfig": {"temperature": 0.0, "maxOutputTokens": 1200},
     }
     try:
@@ -122,23 +125,22 @@ def _grounded_summary(district: str, timeout: float = 25.0) -> Optional[Dict[str
         cand = r.json()["candidates"][0]
         text = "".join(p.get("text", "") for p in cand["content"]["parts"]).strip()
         meta = cand.get("groundingMetadata", {})
-        chunks = meta.get("groundingChunks", []) or []
         source = None
-        for c in chunks:
+        for c in (meta.get("groundingChunks", []) or []):
             web = c.get("web", {})
             source = web.get("title") or web.get("uri")
             if source:
                 break
     except Exception:
         return None
-    low = text.lower()
-    if not text or "no data" in low or "could not find" in low or "couldn't find" in low or "sorry" in low:
+    if not text or "no data" in text.lower():
         return None
-    # Financial data: only surface it if there's an actual price figure. A
-    # vague, numberless answer is worse than honestly saying we don't have it.
-    if not re.search(r"\d{3,}", text):
+    # Parse a plausible paddy price (₹1,000–₹9,000/quintal); ignore years/ids.
+    candidates = [int(n.replace(",", "")) for n in re.findall(r"\d[\d,]{2,}", text)]
+    prices = [n for n in candidates if 1000 <= n <= 9000]
+    if not prices:
         return None
-    return {"summary": " ".join(text.split())[:600], "source": source or "public web"}
+    return {"summary": f"basmati paddy ≈ ₹{prices[0]:,}/quintal", "source": source or "public web"}
 
 
 def _web_cached(conn, district: str) -> Optional[str]:
