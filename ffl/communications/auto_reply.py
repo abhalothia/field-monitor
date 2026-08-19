@@ -185,10 +185,26 @@ def maybe_auto_reply(conn, provider, payload: Dict[str, Any], created: bool) -> 
     contact = event.get("contact")
     if not contact:
         return None
+    inbound_text = event.get("text")
+    # 1) Admin-authored rules are hard overrides (e.g. STOP / opt-out, canned
+    #    answers). 2) Otherwise fall back to a contextual AI reply grounded in
+    #    the Fortune profile and per-contact context.
+    reply_text: Optional[str] = None
+    source = "rule"
     try:
-        reply_text = match_reply(conn, event.get("text"))
+        reply_text = match_reply(conn, inbound_text)
     except Exception:
-        return None
+        reply_text = None
+    if not reply_text:
+        try:
+            from ffl.communications import ai_auto_reply
+
+            reply_text = ai_auto_reply.contextual_reply_for(
+                conn, getattr(provider, "name", "loopmessage"), contact, inbound_text or "",
+            )
+            source = "ai"
+        except Exception:
+            reply_text = None
     if not reply_text:
         return None
     passthrough = ("auto-reply:" + str(event.get("event_id") or uuid.uuid4()))[:996]
@@ -199,5 +215,6 @@ def maybe_auto_reply(conn, provider, payload: Dict[str, Any], created: bool) -> 
     return {
         "contact": contact,
         "reply_text": reply_text,
+        "source": source,
         "provider_message_id": getattr(result, "provider_message_id", None),
     }

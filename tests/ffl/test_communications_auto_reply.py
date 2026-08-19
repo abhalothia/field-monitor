@@ -180,3 +180,68 @@ def test_rules_require_manager_auth(client):
         "/api/v1/communications/auto-reply/rules", headers={"X-FFL-Manager-Token": "wrong"}
     )
     assert unauth.status_code == 403
+
+
+# --- contextual AI layer --------------------------------------------------
+
+def test_ai_provider_selection_and_gate(monkeypatch):
+    from ffl.communications import ai_auto_reply as ai
+
+    for var in ("FFL_AUTO_REPLY_AI_PROVIDER", "GEMINI_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "FFL_AUTO_REPLY_AI_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
+    assert ai.ai_enabled() is False
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    assert ai._selected_provider() == "openai"
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    assert ai._selected_provider() == "gemini"  # gemini preferred
+    monkeypatch.setenv("FFL_AUTO_REPLY_AI_PROVIDER", "xai")
+    monkeypatch.setenv("XAI_API_KEY", "x")
+    assert ai._selected_provider() == "xai"  # explicit override wins
+    monkeypatch.setenv("FFL_AUTO_REPLY_AI_ENABLED", "false")
+    assert ai.ai_enabled() is False
+
+
+def test_ai_system_prompt_grounds_on_profile_and_contact():
+    from ffl.communications import ai_auto_reply as ai
+
+    profile = {"display_name": "Fortune Rice Limited", "coverage_label": "Contract farming in Western UP"}
+    known = ai._system_prompt(profile, {"phone": "+1", "known": True, "name": "Asha", "role": "field_operator"})
+    assert "Fortune Rice Limited" in known and "Asha" in known
+    unknown = ai._system_prompt(profile, {"phone": "+1", "known": False})
+    assert "not yet a verified contact" in unknown
+
+
+def test_ai_reply_generation_parses_gemini(monkeypatch):
+    from ffl.communications import ai_auto_reply as ai
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("FFL_AUTO_REPLY_AI_PROVIDER", raising=False)
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "Hi from Fortune!"}]}}]}
+
+    monkeypatch.setattr(ai.httpx, "post", lambda *a, **k: FakeResponse())
+    reply = ai.generate_contextual_reply(
+        inbound_text="hello", profile={"display_name": "Fortune"}, contact={"phone": "+1", "known": False},
+    )
+    assert reply == "Hi from Fortune!"
+
+
+def test_ai_reply_returns_none_on_http_error(monkeypatch):
+    from ffl.communications import ai_auto_reply as ai
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+    class FakeResponse:
+        status_code = 429
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(ai.httpx, "post", lambda *a, **k: FakeResponse())
+    assert ai.generate_contextual_reply(
+        inbound_text="hello", profile={}, contact={"phone": "+1", "known": False},
+    ) is None
