@@ -691,6 +691,15 @@ input { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius
 .account-form label { display: grid; gap: 7px; }
 .account-form select { min-height: 46px; border: 1px solid rgba(20, 61, 45, .35); border-radius: 2px; background: rgba(255, 253, 244, .7); color: var(--ink); padding: 10px 12px; }
 .account-form .primary-action { grid-column: 1 / -1; justify-self: start; margin-top: 0; }
+.auto-reply-form { grid-template-columns: 1fr; }
+.auto-reply-form textarea { min-height: 70px; border: 1px solid rgba(20, 61, 45, .35); border-radius: 2px; background: rgba(255, 253, 244, .7); color: var(--ink); padding: 10px 12px; resize: vertical; font: inherit; }
+.auto-reply-rule-list { margin: 16px 0 4px; }
+.auto-reply-rule-row { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
+.auto-reply-rule-row > div:first-child { display: grid; gap: 3px; min-width: 0; }
+.auto-reply-rule-row strong { color: var(--ink-soft); font-size: .73rem; }
+.auto-reply-rule-row > div:first-child > span { color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
+.auto-reply-rule-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
+.auto-reply-delete { color: #8a3a2a; }
 .account-list { display: grid; list-style: none; margin: 20px 0 0; padding: 0; }
 .account-list li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; border-top: 1px solid rgba(20, 61, 45, .14); color: var(--muted); font-size: .68rem; padding: 10px 0; }
 .account-list span:first-child { color: var(--ink); font-weight: 800; }

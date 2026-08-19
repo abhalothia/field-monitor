@@ -3234,8 +3234,91 @@ function SettingsView({ state, managerBusy, logout }: {
       <div><p className="eyebrow">Account</p><h2>Fortune Farms</h2><p>Private workspace</p></div>
       <div className="settings-account-actions"><span className="settings-session-status">Signed in</span><button className="quiet-button settings-logout" type="button" disabled={managerBusy} onClick={() => void logout()}>{managerBusy ? "Logging out…" : "Log out"}</button></div>
     </section>
-    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /></div> : null}
+    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /><AutoReplyRules /></div> : null}
   </section>;
+}
+
+type AutoReplyRule = {
+  id: string;
+  match_type: "any" | "exact" | "contains" | "starts_with";
+  pattern: string | null;
+  reply_text: string;
+  is_enabled: boolean;
+  position: number;
+};
+
+const AUTO_REPLY_MATCH_LABELS: Record<AutoReplyRule["match_type"], string> = {
+  any: "Any message (catch-all)",
+  exact: "Exactly matches",
+  contains: "Contains",
+  starts_with: "Starts with",
+};
+
+function AutoReplyRules() {
+  const [rules, setRules] = useState<AutoReplyRule[] | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [matchType, setMatchType] = useState<AutoReplyRule["match_type"]>("contains");
+  const [pattern, setPattern] = useState("");
+  const [replyText, setReplyText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const response = await fetch("/api/v1/communications/auto-reply/rules", { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error("unavailable");
+      const payload = await response.json() as { rules: AutoReplyRule[] };
+      setRules(payload.rules); setUnavailable(false);
+    } catch {
+      setUnavailable(true);
+    }
+  }
+
+  useEffect(() => { void load(); }, []);
+
+  async function addRule(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const body = { match_type: matchType, reply_text: replyText, pattern: matchType === "any" ? null : pattern };
+      const response = await fetch("/api/v1/communications/auto-reply/rules", {
+        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The rule could not be saved.");
+      setPattern(""); setReplyText("");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The rule could not be saved.");
+    } finally { setBusy(false); }
+  }
+
+  async function toggleRule(rule: AutoReplyRule) {
+    await fetch("/api/v1/communications/auto-reply/rules/" + rule.id, {
+      method: "PATCH", credentials: "same-origin", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ is_enabled: !rule.is_enabled }),
+    }).catch(() => undefined);
+    await load();
+  }
+
+  async function removeRule(rule: AutoReplyRule) {
+    await fetch("/api/v1/communications/auto-reply/rules/" + rule.id, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
+    await load();
+  }
+
+  return <details className="password-changer auto-reply-rules" open>
+    <summary>WhatsApp auto-reply · rules</summary>
+    <p className="profile-context">When someone messages Fortune, the first enabled rule that matches their text sends one automatic reply. Rules are checked top to bottom; keep a catch-all “Any message” rule last.</p>
+    {rules ? (rules.length ? <ul className="entity-link-list auto-reply-rule-list">{rules.map((rule) => <li key={rule.id}><div className="context-link auto-reply-rule-row"><div><strong>{AUTO_REPLY_MATCH_LABELS[rule.match_type]}{rule.pattern ? `: “${rule.pattern}”` : ""}</strong><span>{rule.reply_text}</span></div><div className="auto-reply-rule-actions"><button type="button" className="quiet-button" aria-pressed={rule.is_enabled} onClick={() => void toggleRule(rule)}>{rule.is_enabled ? "Enabled" : "Disabled"}</button><button type="button" className="quiet-button auto-reply-delete" onClick={() => void removeRule(rule)}>Delete</button></div></div></li>)}</ul> : <p className="empty-copy">No auto-reply rules yet. Add one below.</p>) : unavailable ? <p className="empty-copy">Auto-reply rules are unavailable.</p> : <p className="empty-copy">Loading rules…</p>}
+    <form className="account-form auto-reply-form" onSubmit={addRule}>
+      <label htmlFor="auto-reply-match">When a message…<select id="auto-reply-match" value={matchType} onChange={(event) => setMatchType(event.target.value as AutoReplyRule["match_type"])}>{(Object.keys(AUTO_REPLY_MATCH_LABELS) as AutoReplyRule["match_type"][]).map((key) => <option key={key} value={key}>{AUTO_REPLY_MATCH_LABELS[key]}</option>)}</select></label>
+      {matchType !== "any" ? <label htmlFor="auto-reply-pattern">Text<input id="auto-reply-pattern" type="text" value={pattern} onChange={(event) => setPattern(event.target.value)} maxLength={200} required placeholder="e.g. price" /></label> : null}
+      <label htmlFor="auto-reply-text">Reply with<textarea id="auto-reply-text" value={replyText} onChange={(event) => setReplyText(event.target.value)} maxLength={1000} required placeholder="Thanks — Fortune received your message." /></label>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+      <button type="submit" className="primary-action" disabled={busy}>{busy ? "Saving…" : "Add rule"}</button>
+    </form>
+  </details>;
 }
 
 function WhatsAppAdmins() {
