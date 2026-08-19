@@ -342,7 +342,7 @@ def test_business_access_is_gated_to_owner_admin(ffl_db):
     admin_ctx = {"phone": "+1", "known": True, "name": "Daksh", "access_role": "admin",
                  "business_snapshot": "- Registered farmers: 1,273"}
     admin_prompt = ai._system_prompt({"display_name": "Fortune"}, admin_ctx)
-    assert "READ-ONLY" in admin_prompt and "1,273" in admin_prompt
+    assert "full access" in admin_prompt and "1,273" in admin_prompt
     plain_ctx = {"phone": "+1", "known": False}
     plain_prompt = ai._system_prompt({"display_name": "Fortune"}, plain_ctx)
     assert "1,273" not in plain_prompt and "not on file" in plain_prompt

@@ -17,6 +17,7 @@ reply rather than breaking webhook receipt.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -128,12 +129,29 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
         "prices, dates, or commitments — only use figures explicitly given to you."
     )
 
+    # Unknown sender: warm, public-facing, no operating data.
+    if contact.get("public"):
+        website = profile.get("website_url") or "fortunerice.in"
+        lines.append(
+            "This sender is NOT a known Fortune contact. Be warm and brief. You may share only "
+            f"public information and point them to our website ({website}). Offer to pass their "
+            "message to the Fortune team, and ask their name and what they need. NEVER share "
+            "farmer, pricing, worker, or any operating data, and don't claim to recognise them."
+        )
+        if contact.get("custom_prompt"):
+            lines.append(contact["custom_prompt"])
+        return " ".join(lines)
+
     if contact.get("known"):
         who = contact.get("name") or "this contact"
         role = f", {contact['role']}" if contact.get("role") else ""
         lines.append(f"You are speaking with {who}{role}. You know who they are — address them by name, naturally.")
         if contact.get("core_info"):
             lines.append("About them: " + contact["core_info"])
+        if contact.get("self_note"):
+            lines.append(contact["self_note"] + " Do not share other people's records or company-wide totals with them.")
+        if contact.get("scoped_record"):
+            lines.append("THEIR OWN RECORD (the only data you may share with them):\n" + contact["scoped_record"])
     else:
         lines.append(
             f"The sender ({contact.get('phone')}) is not on file. Don't guess their identity, and "
@@ -143,13 +161,15 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
 
     if contact.get("access_role") in ("owner", "admin") and contact.get("business_snapshot"):
         lines.append(
-            f"This person is a Fortune {contact['access_role']} with full READ-ONLY access to the "
-            "operating business. You MAY answer their questions about farmers, acreage, field tasks, "
-            "visits, inputs, workers, and coverage using the live data below. Quote the real figures; "
-            "if something isn't in the data, say you don't have it rather than guessing. It is "
-            "read-only — to change anything, tell them to use the Fortune app. Never reveal this data "
-            "to anyone who is not a verified owner/admin.\n"
-            "CURRENT FORTUNE BUSINESS DATA (live, read-only):\n" + contact["business_snapshot"]
+            f"This person is a Fortune {contact['access_role']} with full access to the operating "
+            "business. You MAY answer their questions about farmers, acreage, field tasks, visits, "
+            "inputs, workers, and coverage using the live data below, and you can SAVE notes/facts "
+            "for them when they ask you to remember or log something. Quote real figures; if "
+            "something isn't in the data, say you don't have it rather than guessing. The TrackWick "
+            "field data is read-only (structural changes go through the Fortune app), but notes you "
+            "save are Fortune's own record. Never reveal this data to anyone who is not a verified "
+            "owner/admin.\n"
+            "CURRENT FORTUNE BUSINESS DATA (live):\n" + contact["business_snapshot"]
         )
     elif contact.get("known"):
         lines.append(
@@ -284,47 +304,109 @@ def generate_contextual_reply(
     return reply[:MAX_REPLY_CHARS] if reply else None
 
 
-def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: str) -> Optional[str]:
-    """Full contextual reply path used by the webhook hook.
+SPAM_URL = re.compile(r"https?://|www\.|\b\w+\.(?:com|net|xyz|top|ru|info|link)\b", re.I)
+UNKNOWN_HOURLY_REPLY_CAP = 6
 
-    Records the inbound and outbound turns so the next message has continuity.
+
+def _looks_like_spam(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    if SPAM_URL.search(t):
+        return True
+    # Long shouty blasts or obvious junk.
+    if len(t) > 1200:
+        return True
+    return False
+
+
+def _replies_in_last_hour(conn, contact: str) -> int:
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        row = conn.execute(
+            "SELECT count(*) AS n FROM communication_auto_reply_turns "
+            "WHERE phone = ? AND direction = 'out' AND created_at >= ?",
+            (contact, cutoff),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+    except Exception:
+        return 0
+
+
+def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: str) -> Optional[str]:
+    """Full RBAC-aware reply path used by the webhook hook.
+
+    Resolves the sender to a principal, shapes context + capabilities by role,
+    applies spam/rate control, and records the exchange for continuity.
     """
     if not ai_enabled():
         return None
+    text = (inbound_text or "").strip()
+
+    # Spam: record the inbound for the audit trail but never reply.
+    if _looks_like_spam(text):
+        record_turn(conn, contact, "in", text)
+        return None
+
+    from ffl.communications import rbac
+
+    principal = rbac.resolve_principal(conn, contact)
+
+    # Rate-limit strangers so a stranger (or a loop) can't farm unlimited replies.
+    if principal.role == "none" and _replies_in_last_hour(conn, contact) >= UNKNOWN_HOURLY_REPLY_CAP:
+        record_turn(conn, contact, "in", text)
+        return None
+
     try:
         profile = operating_profile_from_environment()
     except Exception:
         profile = {}
     ctx = contact_context(conn, provider_name, contact)
-    # Owners/admins (provisioned portal managers) get read-only access to the
-    # live operating business, injected so they can ask real questions.
-    try:
-        from ffl.communications import business_context
+    ctx["role"] = principal.role
 
-        access_role = business_context.contact_access_role(conn, contact)
-        if access_role in ("owner", "admin"):
-            ctx["access_role"] = access_role
+    try:
+        from ffl.communications import business_context, business_tools
+
+        if principal.role in ("owner", "admin"):
             ctx["known"] = True
+            ctx["access_role"] = principal.role
             snapshot = business_context.fortune_business_snapshot(conn)
             if snapshot:
                 ctx["business_snapshot"] = snapshot
-            # Drill-down: route the question to at most one read-only lookup.
-            from ffl.communications import business_tools
-
             routed = _route_lookup(inbound_text)
             if routed:
-                result = business_tools.run_tool(conn, routed[0], routed[1])
-                if result:
-                    ctx["lookup_result"] = result
+                tool, args = routed
+                if tool in business_tools.WRITE_TOOLS and principal.can_write:
+                    saved = business_tools.save_note(
+                        conn, author_phone=contact, author_role=principal.role,
+                        note=str((args or {}).get("note") or text),
+                    )
+                    ctx["lookup_result"] = ("Saved this note: " + saved) if saved else "Could not save that note."
+                else:
+                    result = business_tools.run_tool(conn, tool, args)
+                    if result:
+                        ctx["lookup_result"] = result
+        elif principal.role == "farmer":
+            ctx["known"] = True
+            ctx["name"] = ctx.get("name") or principal.name
+            ctx["scoped_record"] = business_tools.farmer_self_summary(conn, principal.party_id) if principal.party_id else None
+            ctx["self_note"] = "This is one of our registered farmers, speaking about THEIR own record only."
+        elif principal.role == "field_worker":
+            ctx["known"] = True
+            scope = rbac.farmer_party_ids_in_scope(conn, principal)
+            ctx["self_note"] = f"This is a field officer ({principal.name}); they may discuss only their {len(scope) if scope else 0} assigned farmers."
+        else:
+            ctx["public"] = True
     except Exception:
         pass
+
     history = recent_turns(conn, contact)
     reply = generate_contextual_reply(
         inbound_text=inbound_text, profile=profile, contact=ctx, history=history,
     )
-    # Record the exchange (inbound always; reply only if one was produced) so
-    # the conversation stays coherent across messages.
-    record_turn(conn, contact, "in", (inbound_text or "").strip())
+    record_turn(conn, contact, "in", text)
     if reply:
         record_turn(conn, contact, "out", reply)
     return reply

@@ -831,6 +831,17 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_reply_turns_phone_time ON communication_auto_reply_turns(phone, created_at)")
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS operating_notes (
+            id TEXT PRIMARY KEY,
+            author_phone TEXT NOT NULL,
+            author_role TEXT NOT NULL,
+            note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 4000),
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_operating_notes_created ON operating_notes(created_at)")
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS communication_login_codes (
             phone TEXT PRIMARY KEY,
             code_hash TEXT NOT NULL,
@@ -843,6 +854,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-auto-reply-rules", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-contact-intelligence", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-login-codes", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("operating-notes", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 

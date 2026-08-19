@@ -195,6 +195,74 @@ def crop_health(conn, args: Dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+def recall_notes(conn, args: Dict[str, Any]) -> str:
+    q = str(args.get("query") or "").strip()
+
+    def fetch(filter_q: str):
+        where, params = "WHERE status = 'active'", ()
+        if filter_q:
+            where += " AND LOWER(note) LIKE LOWER(?)"
+            params = ("%" + filter_q + "%",)
+        return _rows(conn, f"SELECT note, author_role, created_at FROM operating_notes {where} ORDER BY created_at DESC LIMIT 15", params)
+
+    rows = fetch(q)
+    # A specific query the model guessed often won't literally appear; fall back
+    # to recent notes rather than falsely claiming there are none.
+    if not rows and q:
+        rows = fetch("")
+    if not rows:
+        return "No saved notes yet."
+    return "Saved Fortune notes:\n" + "\n".join(
+        f"- {r['note']} ({r['author_role']}, {str(r['created_at'])[:10]})" for r in rows)
+
+
+def farmer_self_summary(conn, party_id: str) -> Optional[str]:
+    """A farmer's own record, looked up by party id (works even with no registration)."""
+    rows = _rows(conn, """
+        SELECT p.display_name AS name, r.reported_total_area_acres AS acres,
+               r.village_name AS village, r.block_name AS block,
+               r.district_name AS district, r.registration_status AS status
+        FROM trackwick_parties p
+        LEFT JOIN trackwick_registrations r ON r.farmer_party_id = p.id
+        WHERE p.id = ? LIMIT 1
+    """, (party_id,))
+    if not rows:
+        return None
+    r = rows[0]
+    tasks = _rows(conn, "SELECT count(*) AS n, count(*) FILTER (WHERE task_status = 'completed') AS done FROM trackwick_tasks WHERE farmer_party_id = ?", (party_id,))
+    parts = [f"Name: {r['name']}"]
+    if r["acres"] is not None:
+        parts.append(f"Land: {_n(r['acres'])} acres")
+    if r["village"] or r["district"]:
+        parts.append(f"Location: {r['village'] or '?'}, {r['block'] or '?'}, {r['district'] or '?'}")
+    if r["status"]:
+        parts.append(f"Registration: {r['status']}")
+    if tasks and tasks[0]["n"]:
+        parts.append(f"Field tasks: {_n(tasks[0]['n'])} ({_n(tasks[0]['done'])} completed)")
+    return "; ".join(parts)
+
+
+def save_note(conn, *, author_phone: str, author_role: str, note: str) -> Optional[str]:
+    """Write one Fortune-owned note. Returns the saved text, or None on failure."""
+    import uuid
+    from datetime import datetime, timezone
+
+    text = (note or "").strip()
+    if not text:
+        return None
+    text = text[:4000]
+    try:
+        conn.execute(
+            "INSERT INTO operating_notes (id, author_phone, author_role, note, status, created_at) "
+            "VALUES (?, ?, ?, ?, 'active', ?)",
+            (str(uuid.uuid4()), author_phone, author_role, text, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        return None
+    return text
+
+
 # name -> (description with args, function)
 TOOLS: Dict[str, Dict[str, Any]] = {
     "farmer_lookup": {"desc": "Find a specific farmer by name or code. args: {query}", "run": farmer_lookup},
@@ -206,7 +274,13 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "officer_performance": {"desc": "Field officers ranked by task load and completions. args: {limit, order: desc|asc}", "run": officer_performance},
     "field_findings": {"desc": "Field issues/observations officers logged, by kind and severity (pest/disease/crop). args: {kind (optional filter)}", "run": field_findings},
     "crop_health": {"desc": "Crop health & field conditions from visits — avg condition score, low-scoring/at-risk count, water status (flooded/wet/dry), and crop growth stage. Use for any water/flooding/drought/crop-stage/risk question. args: {}", "run": crop_health},
+    "recall_notes": {"desc": "Read back Fortune's own saved notes (decisions, procurement facts, reminders). args: {query (optional filter)}", "run": recall_notes},
+    "save_note": {"desc": "Save a Fortune note the user is asking to remember/record (e.g. 'note that...', 'remember...', 'log that we paid...'). args: {note: the text to save}", "run": None},
 }
+
+# Tools that mutate; executed only for principals with write access, via the
+# assistant (which supplies the authenticated author), never through run_tool.
+WRITE_TOOLS = frozenset({"save_note"})
 
 
 def catalog_text() -> str:
@@ -215,7 +289,7 @@ def catalog_text() -> str:
 
 def run_tool(conn, name: str, args: Optional[Dict[str, Any]]) -> Optional[str]:
     spec = TOOLS.get(name)
-    if spec is None:
+    if spec is None or name in WRITE_TOOLS or spec.get("run") is None:
         return None
     try:
         return spec["run"](conn, args or {})
