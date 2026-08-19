@@ -187,11 +187,11 @@ def _route_lookup(inbound_text: str, provider: Optional[str] = None, model: Opti
     )
     try:
         if provider == "gemini":
-            raw = _call_gemini(system, [], inbound_text, os.environ["GEMINI_API_KEY"], model, timeout)
+            raw = _call_gemini(system, [], inbound_text, os.environ["GEMINI_API_KEY"], model, timeout, temperature=0.0)
         elif provider == "openai":
-            raw = _call_openai_compatible("https://api.openai.com/v1/chat/completions", system, [], inbound_text, os.environ["OPENAI_API_KEY"], model, timeout)
+            raw = _call_openai_compatible("https://api.openai.com/v1/chat/completions", system, [], inbound_text, os.environ["OPENAI_API_KEY"], model, timeout, temperature=0.0)
         elif provider == "xai":
-            raw = _call_openai_compatible("https://api.x.ai/v1/chat/completions", system, [], inbound_text, os.environ["XAI_API_KEY"], model, timeout)
+            raw = _call_openai_compatible("https://api.x.ai/v1/chat/completions", system, [], inbound_text, os.environ["XAI_API_KEY"], model, timeout, temperature=0.0)
         else:
             return None
     except Exception:
@@ -217,7 +217,7 @@ def _route_lookup(inbound_text: str, provider: Optional[str] = None, model: Opti
 
 # --- model calls (with conversation history) ------------------------------
 
-def _call_gemini(system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float) -> Optional[str]:
+def _call_gemini(system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float, temperature: float = 0.5) -> Optional[str]:
     contents = []
     for turn in history:
         role = "model" if turn["direction"] == "out" else "user"
@@ -227,7 +227,7 @@ def _call_gemini(system: str, history: List[Dict[str, str]], user: str, key: str
     body = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": contents,
-        "generationConfig": {"maxOutputTokens": 300, "temperature": 0.5},
+        "generationConfig": {"maxOutputTokens": 300, "temperature": temperature},
     }
     r = httpx.post(url, json=body, timeout=timeout)
     if r.status_code != 200:
@@ -235,13 +235,13 @@ def _call_gemini(system: str, history: List[Dict[str, str]], user: str, key: str
     return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
-def _call_openai_compatible(base_url: str, system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float) -> Optional[str]:
+def _call_openai_compatible(base_url: str, system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float, temperature: float = 0.5) -> Optional[str]:
     messages = [{"role": "system", "content": system}]
     for turn in history:
         messages.append({"role": "assistant" if turn["direction"] == "out" else "user", "content": turn["body"]})
     messages.append({"role": "user", "content": user})
     r = httpx.post(
-        base_url, json={"model": model, "messages": messages, "max_tokens": 300, "temperature": 0.5},
+        base_url, json={"model": model, "messages": messages, "max_tokens": 300, "temperature": temperature},
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, timeout=timeout,
     )
     if r.status_code != 200:
