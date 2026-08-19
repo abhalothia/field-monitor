@@ -300,6 +300,19 @@ def pending_updates(conn, args: Dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+FORTUNE_DISTRICTS = ["Aligarh", "Bulandshahr", "Mathura", "Gautam Buddha Nagar", "Hathras"]
+
+
+def mandi_price(conn, args: Dict[str, Any]) -> str:
+    from ffl.communications import mandi
+
+    district = str(args.get("district") or "").strip()
+    if district:
+        summary = mandi.price_summary_for_district(conn, district)
+        return summary or f"No mandi paddy price available for {district} right now (may be out of season)."
+    return mandi.owner_price_table(conn, FORTUNE_DISTRICTS)
+
+
 # name -> (description with args, function)
 TOOLS: Dict[str, Dict[str, Any]] = {
     "farmer_lookup": {"desc": "Find a specific farmer by name or code. args: {query}", "run": farmer_lookup},
@@ -314,6 +327,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "recall_notes": {"desc": "Read back Fortune's own saved notes (decisions, procurement facts, reminders). args: {query (optional filter)}", "run": recall_notes},
     "save_note": {"desc": "Save a Fortune note the user is asking to remember/record (e.g. 'note that...', 'remember...', 'log that we paid...'). args: {note: the text to save}", "run": None},
     "pending_updates": {"desc": "List pending record-update requests submitted by farmers/field officers, for owner/admin review. args: {}", "run": pending_updates},
+    "mandi_price": {"desc": "Today's mandi (market) paddy price. args: {district (optional — omit for a table of all Fortune districts)}. Use for any question about price/rate/mandi/market/₹ per quintal.", "run": mandi_price},
     "request_update": {"desc": "A farmer or field officer wants to update/correct a record in their own scope (e.g. 'my number changed to...', 'mark my visit done', 'update the acreage to...'). Capture it for review. args: {subject: what they want changed}", "run": None},
 }
 

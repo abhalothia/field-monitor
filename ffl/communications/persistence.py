@@ -865,6 +865,23 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_record_update_requests_status ON record_update_requests(status, created_at)")
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS mandi_prices (
+            id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            district TEXT NOT NULL,
+            market TEXT NOT NULL,
+            commodity TEXT NOT NULL,
+            variety TEXT,
+            min_price INTEGER,
+            max_price INTEGER,
+            modal_price INTEGER,
+            arrival_date TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            UNIQUE (state, district, market, commodity, arrival_date)
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mandi_prices_district ON mandi_prices(district, commodity, arrival_date)")
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS communication_login_codes (
             phone TEXT PRIMARY KEY,
             code_hash TEXT NOT NULL,
@@ -879,6 +896,7 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-login-codes", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("operating-notes", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("rbac-phase4", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("mandi-prices", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 

@@ -152,6 +152,8 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
             lines.append(contact["self_note"] + " Do not share other people's records or company-wide totals with them.")
         if contact.get("scoped_record"):
             lines.append("THEIR OWN RECORD (the only data you may share with them):\n" + contact["scoped_record"])
+        if contact.get("mandi_price"):
+            lines.append("Today's local mandi price you may share if they ask about rate/price:\n" + contact["mandi_price"])
     else:
         lines.append(
             f"The sender ({contact.get('phone')}) is not on file. Don't guess their identity, and "
@@ -396,6 +398,19 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
             if principal.role == "farmer":
                 ctx["scoped_record"] = business_tools.farmer_self_summary(conn, principal.party_id) if principal.party_id else None
                 ctx["self_note"] = "This is one of our registered farmers, speaking about THEIR own record only."
+                # Their own district's mandi price — one clean line, no noise.
+                try:
+                    from ffl.communications import mandi
+
+                    drow = conn.execute(
+                        "SELECT district_name FROM trackwick_registrations "
+                        "WHERE farmer_party_id = ? AND district_name IS NOT NULL LIMIT 1",
+                        (principal.party_id,),
+                    ).fetchone()
+                    if drow and drow["district_name"]:
+                        ctx["mandi_price"] = mandi.price_summary_for_district(conn, drow["district_name"])
+                except Exception:
+                    pass
             else:
                 scope = rbac.farmer_party_ids_in_scope(conn, principal)
                 ctx["self_note"] = f"This is a field officer ({principal.name}); they may discuss only their {len(scope) if scope else 0} assigned farmers."
