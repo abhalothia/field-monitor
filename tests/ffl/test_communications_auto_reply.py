@@ -208,7 +208,7 @@ def test_ai_system_prompt_grounds_on_profile_and_contact():
     known = ai._system_prompt(profile, {"phone": "+1", "known": True, "name": "Asha", "role": "field_operator"})
     assert "Fortune Rice Limited" in known and "Asha" in known
     unknown = ai._system_prompt(profile, {"phone": "+1", "known": False})
-    assert "don't have their details on file" in unknown
+    assert "not on file" in unknown
 
 
 def test_ai_reply_generation_parses_gemini(monkeypatch):
@@ -330,6 +330,22 @@ def test_history_is_passed_to_model(monkeypatch, ffl_db):
     )
     roles = [c["role"] for c in captured["contents"]]
     assert roles == ["user", "model", "user"]  # history + new message
+
+
+def test_business_access_is_gated_to_owner_admin(ffl_db):
+    from ffl.communications import ai_auto_reply as ai, business_context
+
+    _schema(ffl_db)
+    # An unknown phone has no business access.
+    assert business_context.contact_access_role(ffl_db, "+14155550123") is None
+    # The system prompt only carries operating data when access_role is set.
+    admin_ctx = {"phone": "+1", "known": True, "name": "Daksh", "access_role": "admin",
+                 "business_snapshot": "- Registered farmers: 1,273"}
+    admin_prompt = ai._system_prompt({"display_name": "Fortune"}, admin_ctx)
+    assert "READ-ONLY" in admin_prompt and "1,273" in admin_prompt
+    plain_ctx = {"phone": "+1", "known": False}
+    plain_prompt = ai._system_prompt({"display_name": "Fortune"}, plain_ctx)
+    assert "1,273" not in plain_prompt and "not on file" in plain_prompt
 
 
 def test_contact_profile_api_roundtrip(client):

@@ -115,36 +115,48 @@ def record_turn(conn, contact: str, direction: str, body: str) -> None:
 
 def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
     name = profile.get("display_name") or "Fortune Rice Limited"
-    lines = [f"You are the WhatsApp assistant for {name}."]
-    if profile.get("coverage_label"):
-        lines.append(profile["coverage_label"] + ".")
+    coverage = profile.get("coverage_label") or "a contract-farming network in Western Uttar Pradesh"
+    lines = [f"You are the WhatsApp assistant for {name} — {coverage}."]
     if profile.get("network_summary"):
         lines.append(profile["network_summary"] + ".")
-    if profile.get("website_url"):
-        lines.append(f"Website: {profile['website_url']}.")
 
     lines.append(
-        "Style: reply on WhatsApp like a warm, competent human colleague — natural, "
-        "specific, and brief (1-2 short sentences). Do NOT open with 'Hello! Welcome to "
-        "Fortune Rice Limited' or greet on every message; greet only once at the very start "
-        "of a conversation, then continue naturally from the messages so far. Never repeat "
-        "yourself. Never invent prices, quantities, dates, payments, or commitments; for "
-        "anything needing an action, quote, payment, or field decision, say a Fortune team "
-        "member will follow up. Reply in the same language the person is using."
+        "Voice: reply like a sharp, warm human colleague on WhatsApp — 1-3 short sentences, "
+        "specific and useful, zero corporate filler. Greet only at the very start of a "
+        "conversation; after that continue naturally from the history and NEVER re-introduce "
+        "yourself or repeat a greeting. Match the sender's language. Never invent numbers, "
+        "prices, dates, or commitments — only use figures explicitly given to you."
     )
 
     if contact.get("known"):
         who = contact.get("name") or "this contact"
-        role = f" (role: {contact['role']})" if contact.get("role") else ""
-        lines.append(f"You ARE talking to {who}{role} — you know who they are; address them naturally.")
+        role = f", {contact['role']}" if contact.get("role") else ""
+        lines.append(f"You are speaking with {who}{role}. You know who they are — address them by name, naturally.")
         if contact.get("core_info"):
-            lines.append("What you know about them: " + contact["core_info"])
+            lines.append("About them: " + contact["core_info"])
     else:
         lines.append(
-            f"The sender's number is {contact.get('phone')} but you don't have their details on "
-            "file yet. Don't pretend to recognize them; if helpful, briefly ask who they are so "
-            "the team can follow up, and never disclose farmer, price, or operating-record details."
+            f"The sender ({contact.get('phone')}) is not on file. Don't guess their identity, and "
+            "never share farmer, pricing, or operating details with them; if useful, ask who they "
+            "are so the team can follow up."
         )
+
+    if contact.get("access_role") in ("owner", "admin") and contact.get("business_snapshot"):
+        lines.append(
+            f"This person is a Fortune {contact['access_role']} with full READ-ONLY access to the "
+            "operating business. You MAY answer their questions about farmers, acreage, field tasks, "
+            "visits, inputs, workers, and coverage using the live data below. Quote the real figures; "
+            "if something isn't in the data, say you don't have it rather than guessing. It is "
+            "read-only — to change anything, tell them to use the Fortune app. Never reveal this data "
+            "to anyone who is not a verified owner/admin.\n"
+            "CURRENT FORTUNE BUSINESS DATA (live, read-only):\n" + contact["business_snapshot"]
+        )
+    elif contact.get("known"):
+        lines.append(
+            "For anything needing an action, quote, payment, or field decision, say a Fortune team "
+            "member will follow up rather than promising it yourself."
+        )
+
     if contact.get("custom_prompt"):
         lines.append(contact["custom_prompt"])
     return " ".join(lines)
@@ -231,6 +243,20 @@ def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: s
     except Exception:
         profile = {}
     ctx = contact_context(conn, provider_name, contact)
+    # Owners/admins (provisioned portal managers) get read-only access to the
+    # live operating business, injected so they can ask real questions.
+    try:
+        from ffl.communications import business_context
+
+        access_role = business_context.contact_access_role(conn, contact)
+        if access_role in ("owner", "admin"):
+            ctx["access_role"] = access_role
+            ctx["known"] = True
+            snapshot = business_context.fortune_business_snapshot(conn)
+            if snapshot:
+                ctx["business_snapshot"] = snapshot
+    except Exception:
+        pass
     history = recent_turns(conn, contact)
     reply = generate_contextual_reply(
         inbound_text=inbound_text, profile=profile, contact=ctx, history=history,
