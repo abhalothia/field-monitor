@@ -208,7 +208,7 @@ def test_ai_system_prompt_grounds_on_profile_and_contact():
     known = ai._system_prompt(profile, {"phone": "+1", "known": True, "name": "Asha", "role": "field_operator"})
     assert "Fortune Rice Limited" in known and "Asha" in known
     unknown = ai._system_prompt(profile, {"phone": "+1", "known": False})
-    assert "not yet a verified contact" in unknown
+    assert "don't have their details on file" in unknown
 
 
 def test_ai_reply_generation_parses_gemini(monkeypatch):
@@ -245,3 +245,101 @@ def test_ai_reply_returns_none_on_http_error(monkeypatch):
     assert ai.generate_contextual_reply(
         inbound_text="hello", profile={}, contact={"phone": "+1", "known": False},
     ) is None
+
+
+# --- per-contact profiles + conversation memory ---------------------------
+
+def _schema(conn):
+    from ffl.communications.persistence import create_communications_schema
+
+    create_communications_schema(conn)
+
+
+def test_contact_profile_upsert_and_context(ffl_db):
+    from ffl.communications import ai_auto_reply as ai, contact_profiles
+
+    _schema(ffl_db)
+    contact_profiles.upsert(
+        ffl_db, phone="+16092975251", display_name="Daksh Bhatia",
+        core_info="Operations lead, procurement in Western UP.",
+        custom_prompt="Greet by first name.",
+    )
+    # unknown number -> generic
+    unknown = ai.contact_context(ffl_db, "loopmessage", "+15550009999")
+    assert unknown["known"] is False
+    # known number -> merged profile
+    ctx = ai.contact_context(ffl_db, "loopmessage", "+16092975251")
+    assert ctx["known"] is True and ctx["name"] == "Daksh Bhatia"
+    assert "procurement" in ctx["core_info"] and ctx["custom_prompt"] == "Greet by first name."
+    prompt = ai._system_prompt({"display_name": "Fortune"}, ctx)
+    assert "Daksh Bhatia" in prompt and "procurement" in prompt and "Greet by first name." in prompt
+
+
+def test_contact_profile_upsert_is_idempotent_by_phone(ffl_db):
+    from ffl.communications import contact_profiles
+
+    _schema(ffl_db)
+    a = contact_profiles.upsert(ffl_db, phone="+16092975251", display_name="D")
+    b = contact_profiles.upsert(ffl_db, phone="+16092975251", display_name="Daksh", core_info="lead")
+    assert a["id"] == b["id"] and b["display_name"] == "Daksh"
+    assert len(contact_profiles.list_profiles(ffl_db)) == 1
+
+
+def test_contact_profile_rejects_bad_phone(ffl_db):
+    from ffl.communications import contact_profiles
+
+    _schema(ffl_db)
+    with pytest.raises(ValueError):
+        contact_profiles.upsert(ffl_db, phone="not-a-phone", display_name="x")
+
+
+def test_conversation_memory_records_and_orders(ffl_db):
+    from ffl.communications import ai_auto_reply as ai
+
+    _schema(ffl_db)
+    ai.record_turn(ffl_db, "+16092975251", "in", "hi")
+    ai.record_turn(ffl_db, "+16092975251", "out", "Hello Daksh!")
+    ai.record_turn(ffl_db, "+16092975251", "in", "what do you buy")
+    turns = ai.recent_turns(ffl_db, "+16092975251")
+    assert [t["direction"] for t in turns] == ["in", "out", "in"]
+    assert turns[-1]["body"] == "what do you buy"
+
+
+def test_history_is_passed_to_model(monkeypatch, ffl_db):
+    from ffl.communications import ai_auto_reply as ai
+
+    _schema(ffl_db)
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.delenv("FFL_AUTO_REPLY_AI_PROVIDER", raising=False)
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+
+    def fake_post(url, json=None, **k):
+        captured["contents"] = json.get("contents")
+        return FakeResponse()
+
+    monkeypatch.setattr(ai.httpx, "post", fake_post)
+    ai.generate_contextual_reply(
+        inbound_text="again", profile={}, contact={"phone": "+1", "known": False},
+        history=[{"direction": "in", "body": "hi"}, {"direction": "out", "body": "hey"}],
+    )
+    roles = [c["role"] for c in captured["contents"]]
+    assert roles == ["user", "model", "user"]  # history + new message
+
+
+def test_contact_profile_api_roundtrip(client):
+    created = client.put(
+        "/api/v1/communications/contact-profiles",
+        json={"phone": "+16092975251", "display_name": "Daksh", "core_info": "ops lead"},
+    )
+    assert created.status_code == 200
+    profile = created.json()
+    assert profile["display_name"] == "Daksh"
+    listed = client.get("/api/v1/communications/contact-profiles").json()["profiles"]
+    assert len(listed) == 1
+    assert client.delete("/api/v1/communications/contact-profiles/" + profile["id"]).status_code == 204

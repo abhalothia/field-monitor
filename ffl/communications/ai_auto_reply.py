@@ -1,32 +1,38 @@
 """Contextual AI auto-reply for inbound WhatsApp messages.
 
-The reply is grounded in two things:
+The reply is grounded in:
 
-1. The Fortune operating profile (who the business is), and
-2. Per-contact context (whether this phone maps to a known person/role), which
-   is looked up read-only and only used when a verified endpoint exists.
+1. The Fortune operating profile (who the business is),
+2. Per-contact intelligence — an admin-authored profile (name, core info, an
+   optional custom prompt) and/or a verified endpoint that maps the phone to a
+   person, and
+3. Recent conversation history for this phone, so replies have continuity
+   instead of re-greeting on every message.
 
-Provider-flexible: uses Gemini, OpenAI, or xAI depending on which API key is
-configured (override with ``FFL_AUTO_REPLY_AI_PROVIDER``).  Everything here is
-best-effort: any error returns ``None`` so the caller sends no reply rather than
-breaking webhook receipt.  The model is instructed never to invent prices,
-commitments, or field facts and to defer to a human for anything requiring action.
+Provider-flexible: Gemini, OpenAI, or xAI (``FFL_AUTO_REPLY_AI_PROVIDER``).
+Everything is best-effort: any error returns ``None`` so the caller sends no
+reply rather than breaking webhook receipt.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 import httpx
 
-from ffl.communications import persistence
+from ffl.communications import contact_profiles, persistence
 from ffl.services.operating_profile import operating_profile_from_environment
 
 
 MAX_REPLY_CHARS = 900
+HISTORY_TURNS = 10
 DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "openai": "gpt-4o-mini", "xai": "grok-4.5"}
 
+
+# --- provider selection ---------------------------------------------------
 
 def _selected_provider() -> Optional[str]:
     override = os.environ.get("FFL_AUTO_REPLY_AI_PROVIDER", "").strip().lower()
@@ -47,25 +53,68 @@ def ai_enabled() -> bool:
     return _selected_provider() is not None
 
 
+# --- per-contact context + memory ----------------------------------------
+
 def contact_context(conn, provider_name: str, contact: str) -> Dict[str, Any]:
-    """Safe, read-only per-contact context. Empty when the phone is unknown."""
-    context: Dict[str, Any] = {"phone": contact, "known": False}
+    """Merge an admin profile with any verified endpoint->person mapping."""
+    ctx: Dict[str, Any] = {"phone": contact, "known": False}
+    try:
+        profile = contact_profiles.get_by_phone(conn, contact)
+        if profile:
+            if profile.get("display_name"):
+                ctx["name"] = profile["display_name"]
+            if profile.get("core_info"):
+                ctx["core_info"] = profile["core_info"]
+            if profile.get("custom_prompt"):
+                ctx["custom_prompt"] = profile["custom_prompt"]
+            ctx["known"] = bool(profile.get("display_name") or profile.get("core_info"))
+    except Exception:
+        pass
     try:
         endpoint = persistence.find_endpoint(conn, provider_name, contact)
-        if not endpoint or not endpoint.get("person_id"):
-            return context
-        row = conn.execute(
-            "SELECT name, role FROM people WHERE id = ?", (endpoint["person_id"],)
-        ).fetchone()
-        if row is not None:
-            context.update({"known": True, "name": row["name"], "role": row["role"]})
+        if endpoint and endpoint.get("person_id"):
+            row = conn.execute(
+                "SELECT name, role FROM people WHERE id = ?", (endpoint["person_id"],)
+            ).fetchone()
+            if row is not None:
+                ctx.setdefault("name", row["name"])
+                ctx["role"] = row["role"]
+                ctx["known"] = True
     except Exception:
-        return {"phone": contact, "known": False}
-    return context
+        pass
+    return ctx
 
+
+def recent_turns(conn, contact: str, limit: int = HISTORY_TURNS) -> List[Dict[str, str]]:
+    try:
+        rows = conn.execute(
+            "SELECT direction, body FROM communication_auto_reply_turns "
+            "WHERE phone = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            (contact, limit),
+        ).fetchall()
+    except Exception:
+        return []
+    return [{"direction": r["direction"], "body": r["body"]} for r in reversed(rows)]
+
+
+def record_turn(conn, contact: str, direction: str, body: str) -> None:
+    if direction not in ("in", "out") or not body:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO communication_auto_reply_turns (id, phone, direction, body, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), contact, direction, body[:4000], datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        pass
+
+
+# --- prompt ---------------------------------------------------------------
 
 def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
-    name = profile.get("display_name") or "Fortune Rice"
+    name = profile.get("display_name") or "Fortune Rice Limited"
     lines = [f"You are the WhatsApp assistant for {name}."]
     if profile.get("coverage_label"):
         lines.append(profile["coverage_label"] + ".")
@@ -73,56 +122,71 @@ def _system_prompt(profile: Dict[str, Any], contact: Dict[str, Any]) -> str:
         lines.append(profile["network_summary"] + ".")
     if profile.get("website_url"):
         lines.append(f"Website: {profile['website_url']}.")
+
+    lines.append(
+        "Style: reply on WhatsApp like a warm, competent human colleague — natural, "
+        "specific, and brief (1-2 short sentences). Do NOT open with 'Hello! Welcome to "
+        "Fortune Rice Limited' or greet on every message; greet only once at the very start "
+        "of a conversation, then continue naturally from the messages so far. Never repeat "
+        "yourself. Never invent prices, quantities, dates, payments, or commitments; for "
+        "anything needing an action, quote, payment, or field decision, say a Fortune team "
+        "member will follow up. Reply in the same language the person is using."
+    )
+
     if contact.get("known"):
-        lines.append(
-            f"You are talking to {contact.get('name')} (role: {contact.get('role')}), "
-            "a known contact in the operating record."
-        )
+        who = contact.get("name") or "this contact"
+        role = f" (role: {contact['role']})" if contact.get("role") else ""
+        lines.append(f"You ARE talking to {who}{role} — you know who they are; address them naturally.")
+        if contact.get("core_info"):
+            lines.append("What you know about them: " + contact["core_info"])
     else:
         lines.append(
-            "The sender is not yet a verified contact — do not assume their identity, "
-            "and never disclose farmer, price, or operating record details to them."
+            f"The sender's number is {contact.get('phone')} but you don't have their details on "
+            "file yet. Don't pretend to recognize them; if helpful, briefly ask who they are so "
+            "the team can follow up, and never disclose farmer, price, or operating-record details."
         )
-    lines.append(
-        "Reply in the sender's language, briefly (WhatsApp style, 1-3 sentences). "
-        "Be warm and helpful. Never invent prices, quantities, dates, or commitments. "
-        "For anything that needs an action, a quote, a payment, or a field decision, "
-        "say a Fortune team member will follow up rather than promising it yourself."
-    )
+    if contact.get("custom_prompt"):
+        lines.append(contact["custom_prompt"])
     return " ".join(lines)
 
 
-def _call_gemini(system: str, user: str, key: str, model: str, timeout: float) -> Optional[str]:
+# --- model calls (with conversation history) ------------------------------
+
+def _call_gemini(system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float) -> Optional[str]:
+    contents = []
+    for turn in history:
+        role = "model" if turn["direction"] == "out" else "user"
+        contents.append({"role": role, "parts": [{"text": turn["body"]}]})
+    contents.append({"role": "user", "parts": [{"text": user}]})
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
     body = {
         "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {"maxOutputTokens": 300, "temperature": 0.4},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": 300, "temperature": 0.5},
     }
-    response = httpx.post(url, json=body, timeout=timeout)
-    if response.status_code != 200:
+    r = httpx.post(url, json=body, timeout=timeout)
+    if r.status_code != 200:
         return None
-    return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
-def _call_openai_compatible(base_url: str, system: str, user: str, key: str, model: str, timeout: float) -> Optional[str]:
-    body = {
-        "model": model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": 300, "temperature": 0.4,
-    }
-    response = httpx.post(
-        base_url, json=body,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-        timeout=timeout,
+def _call_openai_compatible(base_url: str, system: str, history: List[Dict[str, str]], user: str, key: str, model: str, timeout: float) -> Optional[str]:
+    messages = [{"role": "system", "content": system}]
+    for turn in history:
+        messages.append({"role": "assistant" if turn["direction"] == "out" else "user", "content": turn["body"]})
+    messages.append({"role": "user", "content": user})
+    r = httpx.post(
+        base_url, json={"model": model, "messages": messages, "max_tokens": 300, "temperature": 0.5},
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}, timeout=timeout,
     )
-    if response.status_code != 200:
+    if r.status_code != 200:
         return None
-    return response.json()["choices"][0]["message"]["content"]
+    return r.json()["choices"][0]["message"]["content"]
 
 
 def generate_contextual_reply(
     *, inbound_text: str, profile: Dict[str, Any], contact: Dict[str, Any],
+    history: Optional[List[Dict[str, str]]] = None,
     provider: Optional[str] = None, model: Optional[str] = None, timeout: float = 15.0,
 ) -> Optional[str]:
     text = (inbound_text or "").strip()
@@ -133,19 +197,18 @@ def generate_contextual_reply(
         return None
     model = model or os.environ.get("FFL_AUTO_REPLY_AI_MODEL") or DEFAULT_MODELS.get(provider)
     system = _system_prompt(profile, contact)
+    history = history or []
     try:
         if provider == "gemini":
-            reply = _call_gemini(system, text, os.environ["GEMINI_API_KEY"], model, timeout)
+            reply = _call_gemini(system, history, text, os.environ["GEMINI_API_KEY"], model, timeout)
         elif provider == "openai":
             reply = _call_openai_compatible(
-                "https://api.openai.com/v1/chat/completions", system, text,
-                os.environ["OPENAI_API_KEY"], model, timeout,
-            )
+                "https://api.openai.com/v1/chat/completions", system, history, text,
+                os.environ["OPENAI_API_KEY"], model, timeout)
         elif provider == "xai":
             reply = _call_openai_compatible(
-                "https://api.x.ai/v1/chat/completions", system, text,
-                os.environ["XAI_API_KEY"], model, timeout,
-            )
+                "https://api.x.ai/v1/chat/completions", system, history, text,
+                os.environ["XAI_API_KEY"], model, timeout)
         else:
             return None
     except Exception:
@@ -157,12 +220,24 @@ def generate_contextual_reply(
 
 
 def contextual_reply_for(conn, provider_name: str, contact: str, inbound_text: str) -> Optional[str]:
-    """Full contextual reply path used by the webhook hook."""
+    """Full contextual reply path used by the webhook hook.
+
+    Records the inbound and outbound turns so the next message has continuity.
+    """
     if not ai_enabled():
         return None
     try:
         profile = operating_profile_from_environment()
     except Exception:
         profile = {}
-    context = contact_context(conn, provider_name, contact)
-    return generate_contextual_reply(inbound_text=inbound_text, profile=profile, contact=context)
+    ctx = contact_context(conn, provider_name, contact)
+    history = recent_turns(conn, contact)
+    reply = generate_contextual_reply(
+        inbound_text=inbound_text, profile=profile, contact=ctx, history=history,
+    )
+    # Record the exchange (inbound always; reply only if one was produced) so
+    # the conversation stays coherent across messages.
+    record_turn(conn, contact, "in", (inbound_text or "").strip())
+    if reply:
+        record_turn(conn, contact, "out", reply)
+    return reply

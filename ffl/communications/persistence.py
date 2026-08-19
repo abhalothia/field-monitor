@@ -806,8 +806,33 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
             )
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS communication_contact_profiles (
+            id TEXT PRIMARY KEY,
+            phone TEXT NOT NULL UNIQUE,
+            display_name TEXT,
+            core_info TEXT,
+            custom_prompt TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            created_by_person_id TEXT REFERENCES people(id),
+            CHECK (core_info IS NULL OR length(core_info) <= 4000),
+            CHECK (custom_prompt IS NULL OR length(custom_prompt) <= 4000)
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS communication_auto_reply_turns (
+            id TEXT PRIMARY KEY,
+            phone TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_reply_turns_phone_time ON communication_auto_reply_turns(phone, created_at)")
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-auto-reply-rules", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-contact-intelligence", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 

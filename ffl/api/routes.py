@@ -10,6 +10,7 @@ from ffl.persistence import repository
 from ffl.communications import persistence as communications_persistence
 from ffl.communications import service as communications_service
 from ffl.communications import auto_reply as communications_auto_reply
+from ffl.communications import contact_profiles as communications_contact_profiles
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
 from ffl.communications.loopmessage_ingress import decode_loopmessage_webhook
 from ffl.communications.auth import active_portal_principal, require_manager
@@ -634,6 +635,49 @@ def delete_auto_reply_rule(
     _require_internal_communication_configuration(request)
     try:
         communications_auto_reply.delete_rule(_connection(request), rule_id)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+class ContactProfileRequest(BaseModel):
+    phone: str
+    display_name: Optional[str] = None
+    core_info: Optional[str] = None
+    custom_prompt: Optional[str] = None
+
+
+@router.get("/communications/contact-profiles")
+def list_contact_profiles(request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    del manager_id
+    _require_internal_communication_configuration(request)
+    return {"profiles": communications_contact_profiles.list_profiles(_connection(request))}
+
+
+@router.put("/communications/contact-profiles")
+def upsert_contact_profile(
+    payload: ContactProfileRequest, request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    _require_internal_communication_configuration(request)
+    try:
+        return communications_contact_profiles.upsert(
+            _connection(request), phone=payload.phone, display_name=payload.display_name,
+            core_info=payload.core_info, custom_prompt=payload.custom_prompt,
+            created_by_person_id=manager_id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.delete("/communications/contact-profiles/{profile_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_contact_profile(
+    profile_id: str, request: Request, manager_id: str = Depends(require_manager),
+) -> Response:
+    del manager_id
+    _require_internal_communication_configuration(request)
+    try:
+        communications_contact_profiles.delete(_connection(request), profile_id)
     except ValueError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
     return Response(status_code=status.HTTP_204_NO_CONTENT)

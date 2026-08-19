@@ -3234,7 +3234,7 @@ function SettingsView({ state, managerBusy, logout }: {
       <div><p className="eyebrow">Account</p><h2>Fortune Farms</h2><p>Private workspace</p></div>
       <div className="settings-account-actions"><span className="settings-session-status">Signed in</span><button className="quiet-button settings-logout" type="button" disabled={managerBusy} onClick={() => void logout()}>{managerBusy ? "Logging out…" : "Log out"}</button></div>
     </section>
-    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /><AutoReplyRules /></div> : null}
+    {session?.authenticated ? <div className="settings-options"><PasswordChanger /><AccountManager /><WhatsAppAdmins /><ContactProfiles /><AutoReplyRules /></div> : null}
   </section>;
 }
 
@@ -3317,6 +3317,79 @@ function AutoReplyRules() {
       <label htmlFor="auto-reply-text">Reply with<textarea id="auto-reply-text" value={replyText} onChange={(event) => setReplyText(event.target.value)} maxLength={1000} required placeholder="Thanks — Fortune received your message." /></label>
       {error ? <p className="form-error" role="alert">{error}</p> : null}
       <button type="submit" className="primary-action" disabled={busy}>{busy ? "Saving…" : "Add rule"}</button>
+    </form>
+  </details>;
+}
+
+type ContactProfile = {
+  id: string;
+  phone: string;
+  display_name: string | null;
+  core_info: string | null;
+  custom_prompt: string | null;
+};
+
+function ContactProfiles() {
+  const [profiles, setProfiles] = useState<ContactProfile[] | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [phone, setPhone] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [coreInfo, setCoreInfo] = useState("");
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function load() {
+    try {
+      const response = await fetch("/api/v1/communications/contact-profiles", { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error("unavailable");
+      const payload = await response.json() as { profiles: ContactProfile[] };
+      setProfiles(payload.profiles); setUnavailable(false);
+    } catch {
+      setUnavailable(true);
+    }
+  }
+
+  useEffect(() => { void load(); }, []);
+
+  function edit(profile: ContactProfile) {
+    setPhone(profile.phone); setDisplayName(profile.display_name ?? "");
+    setCoreInfo(profile.core_info ?? ""); setCustomPrompt(profile.custom_prompt ?? "");
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true); setError(null);
+    try {
+      const response = await fetch("/api/v1/communications/contact-profiles", {
+        method: "PUT", credentials: "same-origin", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ phone, display_name: displayName, core_info: coreInfo, custom_prompt: customPrompt }),
+      });
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
+      if (!response.ok) throw new Error(payload?.detail || "The profile could not be saved.");
+      setPhone(""); setDisplayName(""); setCoreInfo(""); setCustomPrompt("");
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "The profile could not be saved.");
+    } finally { setBusy(false); }
+  }
+
+  async function remove(profile: ContactProfile) {
+    await fetch("/api/v1/communications/contact-profiles/" + profile.id, { method: "DELETE", credentials: "same-origin" }).catch(() => undefined);
+    await load();
+  }
+
+  return <details className="password-changer auto-reply-rules" open>
+    <summary>Who Fortune knows · contact profiles</summary>
+    <p className="profile-context">Tell the assistant who a number belongs to. It uses the name and core info to reply personally, and applies any custom instructions only for that contact.</p>
+    {profiles ? (profiles.length ? <ul className="entity-link-list auto-reply-rule-list">{profiles.map((profile) => <li key={profile.id}><div className="context-link auto-reply-rule-row"><div><strong>{profile.display_name || profile.phone}{profile.display_name ? ` · ${profile.phone}` : ""}</strong>{profile.core_info ? <span>{profile.core_info}</span> : null}{profile.custom_prompt ? <span>↳ {profile.custom_prompt}</span> : null}</div><div className="auto-reply-rule-actions"><button type="button" className="quiet-button" onClick={() => edit(profile)}>Edit</button><button type="button" className="quiet-button auto-reply-delete" onClick={() => void remove(profile)}>Delete</button></div></div></li>)}</ul> : <p className="empty-copy">No contact profiles yet. Add one below.</p>) : unavailable ? <p className="empty-copy">Contact profiles are unavailable.</p> : <p className="empty-copy">Loading profiles…</p>}
+    <form className="account-form auto-reply-form" onSubmit={save}>
+      <label htmlFor="contact-phone">Phone (E.164)<input id="contact-phone" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} required placeholder="+16092975251" /></label>
+      <label htmlFor="contact-name">Name<input id="contact-name" type="text" value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder="Daksh Bhatia" /></label>
+      <label htmlFor="contact-core">Core info the assistant should know<textarea id="contact-core" value={coreInfo} onChange={(event) => setCoreInfo(event.target.value)} maxLength={4000} placeholder="Operations lead. Handles procurement in Western UP. Prefers Hindi." /></label>
+      <label htmlFor="contact-prompt">Custom instructions for this contact (optional)<textarea id="contact-prompt" value={customPrompt} onChange={(event) => setCustomPrompt(event.target.value)} maxLength={4000} placeholder="Always greet by first name and share the internal procurement dashboard link." /></label>
+      {error ? <p className="form-error" role="alert">{error}</p> : null}
+      <button type="submit" className="primary-action" disabled={busy}>{busy ? "Saving…" : "Save profile"}</button>
     </form>
   </details>;
 }
