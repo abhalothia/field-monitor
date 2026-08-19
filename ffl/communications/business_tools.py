@@ -139,6 +139,62 @@ def input_usage(conn, args: Dict[str, Any]) -> str:
     return "Input usage (times applied):\n" + "\n".join(f"- {r['product']}: {_n(r['n'])}" for r in rows)
 
 
+def officer_performance(conn, args: Dict[str, Any]) -> str:
+    try:
+        limit = min(max(int(args.get("limit", 8)), 1), 20)
+    except Exception:
+        limit = 8
+    order = "ASC" if str(args.get("order") or "").lower() in ("asc", "least", "bottom", "lowest") else "DESC"
+    rows = _rows(conn, f"""
+        SELECT p.display_name AS name, count(*) AS tasks,
+               count(*) FILTER (WHERE t.task_status = 'completed') AS done
+        FROM trackwick_tasks t
+        JOIN trackwick_parties p ON p.id = t.field_worker_party_id
+        GROUP BY p.display_name ORDER BY tasks {order} LIMIT ?
+    """, (limit,))
+    if not rows:
+        return "No officer task data found."
+    return "Field officers by task load:\n" + "\n".join(
+        f"- {r['name']}: {_n(r['tasks'])} tasks ({_n(r['done'])} completed)" for r in rows)
+
+
+def field_findings(conn, args: Dict[str, Any]) -> str:
+    kind = str(args.get("kind") or args.get("issue") or "").strip()
+    where, params = "", ()
+    if kind:
+        where = "WHERE LOWER(finding_kind) LIKE LOWER(?)"
+        params = ("%" + kind + "%",)
+    rows = _rows(conn, f"""
+        SELECT finding_kind AS kind, count(*) AS n FROM trackwick_visit_findings {where}
+        GROUP BY finding_kind ORDER BY n DESC LIMIT 12
+    """, params)
+    if not rows:
+        return "No field findings recorded" + (f" for '{kind}'." if kind else ".")
+    sev = _rows(conn, f"SELECT declared_severity AS s, count(*) AS n FROM trackwick_visit_findings {where} GROUP BY declared_severity ORDER BY n DESC LIMIT 6", params)
+    out = ["Field findings" + (f" matching '{kind}'" if kind else "") + ":"]
+    out += [f"- {r['kind'] or 'unknown'}: {_n(r['n'])}" for r in rows]
+    if sev:
+        out.append("By severity: " + ", ".join(f"{r['s'] or 'n/a'} {_n(r['n'])}" for r in sev))
+    return "\n".join(out)
+
+
+def crop_health(conn, args: Dict[str, Any]) -> str:
+    water = _rows(conn, "SELECT water_condition AS k, count(*) AS n FROM trackwick_visits WHERE water_condition IS NOT NULL GROUP BY k ORDER BY n DESC LIMIT 6")
+    stage = _rows(conn, "SELECT crop_stage AS k, count(*) AS n FROM trackwick_visits WHERE crop_stage IS NOT NULL GROUP BY k ORDER BY n DESC LIMIT 8")
+    low = _rows(conn, "SELECT count(*) AS n FROM trackwick_visits WHERE crop_condition_score < 5")
+    avg = _rows(conn, "SELECT ROUND(AVG(crop_condition_score)::numeric, 2) AS a FROM trackwick_visits WHERE crop_condition_score IS NOT NULL")
+    if not (water or stage):
+        return "No visit/crop-health data found."
+    out = ["Crop health from field visits:"]
+    if avg and avg[0]["a"] is not None:
+        out.append(f"- Avg condition score: {avg[0]['a']} (visits scoring under 5: {_n(low[0]['n']) if low else '0'})")
+    if water:
+        out.append("- Water: " + ", ".join(f"{r['k']} {_n(r['n'])}" for r in water))
+    if stage:
+        out.append("- Crop stage: " + ", ".join(f"{r['k']} {_n(r['n'])}" for r in stage))
+    return "\n".join(out)
+
+
 # name -> (description with args, function)
 TOOLS: Dict[str, Dict[str, Any]] = {
     "farmer_lookup": {"desc": "Find a specific farmer by name or code. args: {query}", "run": farmer_lookup},
@@ -147,6 +203,9 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "worker_leaderboard": {"desc": "Field workers ranked by days present. args: {limit}", "run": worker_leaderboard},
     "task_breakdown": {"desc": "Task counts grouped by status or type. args: {by: status|type}", "run": task_breakdown},
     "input_usage": {"desc": "How often each input/product was applied. args: {product (optional filter)}", "run": input_usage},
+    "officer_performance": {"desc": "Field officers ranked by task load and completions. args: {limit, order: desc|asc}", "run": officer_performance},
+    "field_findings": {"desc": "Field issues/observations officers logged, by kind and severity (pest/disease/crop). args: {kind (optional filter)}", "run": field_findings},
+    "crop_health": {"desc": "Crop health & field conditions from visits — avg condition score, low-scoring/at-risk count, water status (flooded/wet/dry), and crop growth stage. Use for any water/flooding/drought/crop-stage/risk question. args: {}", "run": crop_health},
 }
 
 
