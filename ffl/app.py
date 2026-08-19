@@ -305,6 +305,13 @@ def create_app(database_path: Optional[str] = None, communication_provider=None,
         portal_hostname = hostname_from_host_header(request.headers.get("host"))
         portal_host = portal_host_is_under_base(portal_hostname, app.state.portal_base_domain)
         webhook = path == "/api/v1/communications/loopmessage/webhook" and request.method == "POST"
+        # Machine endpoints authenticate themselves (webhook authorization header,
+        # cron secrets) and must never sit behind the human launch/portal shell,
+        # regardless of which subdomain they arrive on. Exempt them first so a
+        # portal base domain that also covers the API host cannot 401 the
+        # provider webhook.
+        if webhook or path in {"/api/v1/communications/cron", "/api/v1/trackwick/cron-refresh"}:
+            return await call_next(request)
         public_paths = {
             "/",
             "/health",
