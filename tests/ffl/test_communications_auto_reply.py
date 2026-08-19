@@ -1,0 +1,182 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ffl.app import create_app
+from ffl.communications import auto_reply
+from ffl.communications.fake import FakeLoopMessageProvider
+from ffl.persistence import repository
+
+
+MANAGER_TOKEN = "test-manager-token"
+
+
+@pytest.fixture
+def client(tmp_path: Path):
+    provider = FakeLoopMessageProvider()
+    app = create_app(
+        str(tmp_path / "auto_reply.db"),
+        communication_provider=provider,
+        manager_api_token=MANAGER_TOKEN,
+        communication_receipt_key="test-receipt-key",
+    )
+    with TestClient(app, headers={"X-FFL-Manager-Token": MANAGER_TOKEN}) as test_client:
+        manager = repository.create_person(app.state.conn, "Rules Admin", "farm_manager")
+        app.state.manager_person_id = manager.id
+        app.state.conn.commit()
+        test_client.provider = provider  # type: ignore[attr-defined]
+        yield test_client
+
+
+def _inbound(client, *, text, event_id="evt-1", message_id="msg-1", contact="+15550000001"):
+    return client.post(
+        "/api/v1/communications/loopmessage/webhook",
+        json={
+            "event": "message_inbound", "contact": contact, "text": text,
+            "message_id": message_id, "webhook_id": event_id, "sender": "fake-whatsapp-sender",
+        },
+        headers={"Authorization": client.provider.webhook_authorization},
+    )
+
+
+# --- rule matching (pure) -------------------------------------------------
+
+def test_match_reply_respects_type_order_and_enabled(ffl_db):
+    from ffl.communications.persistence import create_communications_schema
+
+    create_communications_schema(ffl_db)
+    auto_reply.create_rule(ffl_db, match_type="exact", pattern="hi", reply_text="Exact hi")
+    auto_reply.create_rule(ffl_db, match_type="starts_with", pattern="order", reply_text="About your order")
+    auto_reply.create_rule(ffl_db, match_type="contains", pattern="price", reply_text="Pricing info")
+    catch_all = auto_reply.create_rule(ffl_db, match_type="any", pattern=None, reply_text="Default reply")
+
+    assert auto_reply.match_reply(ffl_db, "HI") == "Exact hi"
+    assert auto_reply.match_reply(ffl_db, "Order #42 status?") == "About your order"
+    assert auto_reply.match_reply(ffl_db, "what is the price today") == "Pricing info"
+    # No specific rule matches -> the catch-all wins.
+    assert auto_reply.match_reply(ffl_db, "something unrelated") == "Default reply"
+
+    auto_reply.update_rule(ffl_db, catch_all["id"], is_enabled=False)
+    assert auto_reply.match_reply(ffl_db, "something unrelated") is None
+
+
+def test_rule_validation_rejects_bad_shapes(ffl_db):
+    from ffl.communications.persistence import create_communications_schema
+
+    create_communications_schema(ffl_db)
+    with pytest.raises(ValueError):
+        auto_reply.create_rule(ffl_db, match_type="contains", pattern="", reply_text="x")
+    with pytest.raises(ValueError):
+        auto_reply.create_rule(ffl_db, match_type="any", pattern="oops", reply_text="x")
+    with pytest.raises(ValueError):
+        auto_reply.create_rule(ffl_db, match_type="unknown", pattern="a", reply_text="x")
+    with pytest.raises(ValueError):
+        auto_reply.create_rule(ffl_db, match_type="exact", pattern="a", reply_text="   ")
+
+
+# --- inbound webhook -> auto reply ---------------------------------------
+
+def test_inbound_message_triggers_single_auto_reply(client):
+    created = client.post(
+        "/api/v1/communications/auto-reply/rules",
+        json={"match_type": "any", "reply_text": "Thanks — Fortune received your message."},
+    )
+    assert created.status_code == 201
+
+    response = _inbound(client, text="Hello fortune")
+    assert response.status_code == 200
+    assert response.json()["auto_replied"] is True
+
+    sent = client.provider.sent
+    assert len(sent) == 1
+    assert sent[0]["contact"] == "+15550000001"
+    assert sent[0]["text"] == "Thanks — Fortune received your message."
+
+
+def test_inbound_without_matching_rule_sends_nothing(client):
+    client.post(
+        "/api/v1/communications/auto-reply/rules",
+        json={"match_type": "exact", "pattern": "STOP", "reply_text": "You are opted out."},
+    )
+    response = _inbound(client, text="just chatting")
+    assert response.status_code == 200
+    assert response.json()["auto_replied"] is False
+    assert client.provider.sent == []
+
+
+def test_duplicate_webhook_does_not_double_reply(client):
+    client.post(
+        "/api/v1/communications/auto-reply/rules",
+        json={"match_type": "any", "reply_text": "Got it."},
+    )
+    first = _inbound(client, text="hi", event_id="dup", message_id="dup-msg")
+    second = _inbound(client, text="hi", event_id="dup", message_id="dup-msg")
+    assert first.json()["auto_replied"] is True
+    assert second.json()["auto_replied"] is False
+    assert len(client.provider.sent) == 1
+
+
+def test_transport_disabled_never_sends(ffl_db):
+    from ffl.communications.persistence import create_communications_schema
+
+    create_communications_schema(ffl_db)
+    auto_reply.create_rule(ffl_db, match_type="any", pattern=None, reply_text="hi")
+    disabled = FakeLoopMessageProvider(whatsapp_capability_enabled=False)
+    payload = {"event": "message_inbound", "contact": "+15550000001", "text": "hello",
+               "message_id": "m", "webhook_id": "w", "sender": "fake-whatsapp-sender"}
+    assert auto_reply.maybe_auto_reply(ffl_db, disabled, payload, created=True) is None
+    assert disabled.sent == []
+
+
+# --- CRUD API -------------------------------------------------------------
+
+def test_rule_crud_roundtrip(client):
+    created = client.post(
+        "/api/v1/communications/auto-reply/rules",
+        json={"match_type": "contains", "pattern": "hours", "reply_text": "We are open 9-5."},
+    )
+    assert created.status_code == 201
+    rule = created.json()
+    assert rule["match_type"] == "contains"
+    assert rule["is_enabled"] is True
+
+    listed = client.get("/api/v1/communications/auto-reply/rules")
+    assert listed.status_code == 200
+    assert [r["id"] for r in listed.json()["rules"]] == [rule["id"]]
+
+    patched = client.patch(
+        "/api/v1/communications/auto-reply/rules/" + rule["id"],
+        json={"reply_text": "We are open 8-6.", "is_enabled": False},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["reply_text"] == "We are open 8-6."
+    assert patched.json()["is_enabled"] is False
+
+    deleted = client.delete("/api/v1/communications/auto-reply/rules/" + rule["id"])
+    assert deleted.status_code == 204
+    assert client.get("/api/v1/communications/auto-reply/rules").json()["rules"] == []
+
+
+def test_create_rule_rejects_invalid_payload(client):
+    response = client.post(
+        "/api/v1/communications/auto-reply/rules",
+        json={"match_type": "contains", "reply_text": "x"},  # missing pattern
+    )
+    assert response.status_code == 422
+
+
+def test_unknown_rule_returns_404(client):
+    assert client.patch(
+        "/api/v1/communications/auto-reply/rules/does-not-exist", json={"reply_text": "x"}
+    ).status_code == 404
+    assert client.delete(
+        "/api/v1/communications/auto-reply/rules/does-not-exist"
+    ).status_code == 404
+
+
+def test_rules_require_manager_auth(client):
+    unauth = client.get(
+        "/api/v1/communications/auto-reply/rules", headers={"X-FFL-Manager-Token": "wrong"}
+    )
+    assert unauth.status_code == 403

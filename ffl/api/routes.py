@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from ffl.persistence import repository
 from ffl.communications import persistence as communications_persistence
 from ffl.communications import service as communications_service
+from ffl.communications import auto_reply as communications_auto_reply
 from ffl.communications.readiness import WhatsAppReadinessConfig, whatsapp_readiness
 from ffl.communications.loopmessage_ingress import decode_loopmessage_webhook
 from ffl.communications.auth import active_portal_principal, require_manager
@@ -547,6 +548,12 @@ async def loopmessage_webhook(request: Request) -> dict:
             event, created = communications_service.receive_webhook(
                 connection, provider, payload, request.app.state.communication_receipt_key,
             )
+            # Best-effort rule-based auto-reply. It never raises, and only sends
+            # when a first receipt matches an admin-configured rule and the
+            # WhatsApp transport is enabled.
+            auto_reply = communications_auto_reply.maybe_auto_reply(
+                connection, provider, payload, created,
+            )
     except ValueError as error:
         with communication_connection(request) as connection:
             communications_persistence.quarantine(
@@ -554,7 +561,82 @@ async def loopmessage_webhook(request: Request) -> dict:
                 raw_body if "raw_body" in locals() else b"",
             )
         return {"status": "quarantined"}
-    return {"status": "accepted" if created else "duplicate", "event_id": event["id"], "candidate_id": event.get("candidate_id")}
+    return {
+        "status": "accepted" if created else "duplicate",
+        "event_id": event["id"],
+        "candidate_id": event.get("candidate_id"),
+        "auto_replied": bool(auto_reply),
+    }
+
+
+class AutoReplyRuleCreateRequest(BaseModel):
+    match_type: str
+    reply_text: str
+    pattern: Optional[str] = None
+
+
+class AutoReplyRuleUpdateRequest(BaseModel):
+    match_type: Optional[str] = None
+    reply_text: Optional[str] = None
+    pattern: Optional[str] = None
+    is_enabled: Optional[bool] = None
+
+
+@router.get("/communications/auto-reply/rules")
+def list_auto_reply_rules(request: Request, manager_id: str = Depends(require_manager)) -> dict:
+    del manager_id
+    _require_internal_communication_configuration(request)
+    return {"rules": communications_auto_reply.list_rules(_connection(request))}
+
+
+@router.post("/communications/auto-reply/rules", status_code=status.HTTP_201_CREATED)
+def create_auto_reply_rule(
+    payload: AutoReplyRuleCreateRequest, request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    _require_internal_communication_configuration(request)
+    try:
+        return communications_auto_reply.create_rule(
+            _connection(request), match_type=payload.match_type, pattern=payload.pattern,
+            reply_text=payload.reply_text, created_by_person_id=manager_id,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(error))
+
+
+@router.patch("/communications/auto-reply/rules/{rule_id}")
+def update_auto_reply_rule(
+    rule_id: str, payload: AutoReplyRuleUpdateRequest, request: Request,
+    manager_id: str = Depends(require_manager),
+) -> dict:
+    del manager_id
+    _require_internal_communication_configuration(request)
+    fields = payload.model_dump(exclude_unset=True)
+    kwargs: Dict[str, Any] = {}
+    for key in ("match_type", "reply_text", "is_enabled"):
+        if key in fields:
+            kwargs[key] = fields[key]
+    if "pattern" in fields:
+        kwargs["pattern"] = fields["pattern"]
+    try:
+        return communications_auto_reply.update_rule(_connection(request), rule_id, **kwargs)
+    except ValueError as error:
+        detail = str(error)
+        code = status.HTTP_404_NOT_FOUND if detail == "auto-reply rule not found" else status.HTTP_422_UNPROCESSABLE_CONTENT
+        raise HTTPException(status_code=code, detail=detail)
+
+
+@router.delete("/communications/auto-reply/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_auto_reply_rule(
+    rule_id: str, request: Request, manager_id: str = Depends(require_manager),
+) -> Response:
+    del manager_id
+    _require_internal_communication_configuration(request)
+    try:
+        communications_auto_reply.delete_rule(_connection(request), rule_id)
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/communications/inbox")

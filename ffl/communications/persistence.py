@@ -789,7 +789,25 @@ def create_communications_schema(conn: sqlite3.Connection) -> None:
                WHERE reflection.status = 'reviewed'
            )""",
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS communication_auto_reply_rules (
+            id TEXT PRIMARY KEY,
+            match_type TEXT NOT NULL CHECK (match_type IN ('any', 'exact', 'contains', 'starts_with')),
+            pattern TEXT,
+            reply_text TEXT NOT NULL CHECK (length(reply_text) BETWEEN 1 AND 1000),
+            is_enabled INTEGER NOT NULL DEFAULT 1,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            created_by_person_id TEXT REFERENCES people(id),
+            CHECK (
+                (match_type = 'any' AND pattern IS NULL)
+                OR (match_type <> 'any' AND pattern IS NOT NULL AND length(pattern) BETWEEN 1 AND 200)
+            )
+        )"""
+    )
     conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communications-v2-security", datetime.now(timezone.utc).isoformat()))
+    conn.execute("INSERT OR IGNORE INTO communication_schema_migrations VALUES (?, ?)", ("communication-auto-reply-rules", datetime.now(timezone.utc).isoformat()))
     conn.commit()
 
 
