@@ -37,14 +37,15 @@ def test_hot_path_never_fetches(tmp_path, monkeypatch):
 
 def test_batch_warmer_spaces_calls(tmp_path, monkeypatch):
     conn = _conn(tmp_path)
+    conn.execute("PRAGMA foreign_keys=OFF")  # isolated seed; parent rows not needed for this test
     cols = ("id", "party_id", "source_id", "provider_location_key", "location_kind",
             "location_confidence", "latitude", "longitude", "observed_at", "source_fingerprint",
             "mapping_version", "data_quality_status", "first_seen_at", "last_seen_at", "created_at")
     for i in range(3):
         conn.execute(
             "INSERT INTO trackwick_location_observations (" + ",".join(cols) + ") VALUES (" + ",".join("?" * len(cols)) + ")",
-            (f"lo{i}", f"pid{i}", "src", f"k{i}", "visit_location", "high", 28.0 + i * 0.01, 78.0,
-             "2026-08-19", "fp", "v1", "ok", "2026-08-19", "2026-08-19", "2026-08-19"),
+            (f"lo{i}", f"pid{i}", "src", f"k{i}", "visit_location", "observed", 28.0 + i * 0.01, 78.0,
+             "2026-08-19", "a" * 64, "v1", "valid", "2026-08-19", "2026-08-19", "2026-08-19"),
         )
     conn.commit()
     monkeypatch.setattr(sentinel, "ndvi_for_point", lambda lat, lon, timeout=45.0: {"ndvi_mean": 0.4, "ndvi_class": "healthy", "window_to": "2026-08-19"})
